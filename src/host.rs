@@ -2031,6 +2031,14 @@ impl Host {
             match (&job.target_cfg, cache.as_deref()) {
                 (Ok(c), Some(cache)) => {
                     crate::sweep::sweep_target_caches(cache, c, probe, &mut trep).await;
+                    // Reviewers' private targets in their Claude scratchpads (#484).
+                    crate::sweep::sweep_scratch_targets(
+                        &crate::transcripts::scratch_root(),
+                        c,
+                        probe,
+                        &mut trep,
+                    )
+                    .await;
                 }
                 (Err(e), _) => {
                     eprintln!("agent-fleet host: [sweep]: {e}");

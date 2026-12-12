@@ -741,6 +741,127 @@ async fn sweep_target_caches_with(
     }
 }
 
+/// How deep under Claude's scratch root a cargo target is looked for: `s/<id>/scratchpad/<dir>/
+/// target` is five down.
+const SCRATCH_DEPTH: usize = 6;
+
+/// The line cargo's `CACHEDIR.TAG` carries.
+const CARGO_TAG: &str = "# This file is a cache directory tag created by cargo.";
+
+/// A target lies inside a scratchpad at least: `s/<id>/scratchpad/<target>` is four down. The
+/// root, `s`, a session dir or a scratchpad itself is never taken, notes and all.
+const SCRATCH_MIN_DEPTH: usize = 4;
+
+/// Whether `m` (an lstat) is a real directory of this user that no one else may write in: no
+/// other user can then rename or replace it, or anything in a path made only of such dirs.
+fn private_dir(m: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // SAFETY: getuid only reads the process's real user id.
+    m.is_dir() && m.uid() == unsafe { libc::getuid() } && m.permissions().mode() & 0o022 == 0
+}
+
+/// The cargo targets under `dir` (itself private, `level` down from the scratch root), down to
+/// `SCRATCH_DEPTH`: directories from `SCRATCH_MIN_DEPTH` holding cargo's `CACHEDIR.TAG` and the
+/// `.rustc_info.json` only a target root has (cargo tags its registry and git caches too, which
+/// are not build output). A target is not descended into. The walk enters only private dirs
+/// (`private_dir`), never a symlink: every path it returns stays what it was until the reap,
+/// whatever another user does.
+fn cargo_targets(dir: &Path, level: usize, out: &mut Vec<PathBuf>) {
+    let tagged = std::fs::read_to_string(dir.join("CACHEDIR.TAG"))
+        .is_ok_and(|t| t.lines().any(|l| l.trim_end() == CARGO_TAG))
+        && dir.join(".rustc_info.json").is_file();
+    if tagged && level >= SCRATCH_MIN_DEPTH {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    if level >= SCRATCH_DEPTH {
+        return;
+    }
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.metadata().is_ok_and(|m| private_dir(&m)) {
+            cargo_targets(&e.path(), level + 1, out);
+        }
+    }
+}
+
+/// #484: the cargo targets agents built in their Claude scratchpads (under `root`, Claude's
+/// per-uid scratch root): reviewers keep a private one so their gates do not queue on the
+/// shared target's lock, and nothing else ever removes it. Under the same pressure as the
+/// target caches (`[sweep] target_cache_free_gb`, checked again before each), a target nothing
+/// in which was touched for `TARGET_IDLE` goes when nothing has it open. Build output only:
+/// a wrong guess costs a rebuild.
+pub async fn sweep_scratch_targets(
+    root: &Path,
+    cfg: &crate::setup::SweepConfig,
+    probe: Prober,
+    rep: &mut Report,
+) {
+    sweep_scratch_targets_with(root, cfg, probe, rep, free_gb).await;
+}
+
+async fn sweep_scratch_targets_with(
+    root: &Path,
+    cfg: &crate::setup::SweepConfig,
+    probe: Prober,
+    rep: &mut Report,
+    free: impl Fn(&Path) -> Result<f64, String>,
+) {
+    let short = |rep: &mut Report| match free(root) {
+        Ok(f) => f < cfg.target_cache_free_gb,
+        Err(e) => {
+            rep.kept.push((
+                root.display().to_string(),
+                0,
+                format!("scratch targets skipped: {e}"),
+            ));
+            false
+        }
+    };
+    // The root is a name in world-writable /tmp: only one this user made and no one else may
+    // write in is walked, or another user could plant or swap what it deletes.
+    let mine = std::fs::symlink_metadata(root).is_ok_and(|m| private_dir(&m));
+    if !mine {
+        if root.exists() {
+            rep.kept.push((
+                root.display().to_string(),
+                0,
+                "scratch targets skipped: not a private directory of this user".into(),
+            ));
+        }
+        return;
+    }
+    if !short(rep) {
+        return;
+    }
+    let walk = root.to_path_buf();
+    let mut targets = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        cargo_targets(&walk, 0, &mut out);
+        out
+    })
+    .await
+    .unwrap_or_default();
+    targets.sort();
+    for t in targets {
+        if !short(rep) {
+            return;
+        }
+        let fresh = SystemTime::now() - TARGET_IDLE;
+        let walk = t.clone();
+        let newest = tokio::task::spawn_blocking(move || newest_under(&walk, fresh))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        match newest {
+            Some(n) if n <= fresh => reap_target(&t, probe, None, rep).await,
+            Some(_) => {}
+            None => rep
+                .kept
+                .push((t.display().to_string(), 0, "age unproven".into())),
+        }
+    }
+}
+
 /// A connected repo's own cleanup, `[sweep] clean` in its committed `.agent-fleet/fleet.toml`
 /// (#430): the disk sweep runs it in the checkout, at most once a pressure interval.
 const REPO_CLEAN_LIMIT: Duration = Duration::from_secs(15 * 60);
@@ -1793,6 +1914,177 @@ mod tests {
         assert!(
             cache.join(".c-target").exists(),
             "a dot-name is never taken"
+        );
+    }
+
+    /// #484: under disk pressure, a cargo target an agent left in its Claude scratchpad goes once
+    /// it is idle; a fresh or busy one, a directory cargo did not tag and anything while the disk
+    /// has room stay.
+    #[tokio::test]
+    async fn the_scratch_sweep_takes_idle_cargo_targets_left_in_scratchpads() {
+        let root = tmp("t484");
+        let tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+        let mk = |rel: &str, tag: Option<&str>, aged: bool| {
+            let d = root.join(rel);
+            std::fs::create_dir_all(d.join("debug")).unwrap();
+            std::fs::write(d.join("debug/f"), vec![0u8; 100]).unwrap();
+            if let Some(t) = tag {
+                std::fs::write(d.join("CACHEDIR.TAG"), t).unwrap();
+                std::fs::write(d.join(".rustc_info.json"), "{}").unwrap();
+            }
+            if aged {
+                for f in ["debug/f", "debug", "CACHEDIR.TAG", ".rustc_info.json", ""] {
+                    let f = d.join(f);
+                    if f.exists() {
+                        ancient(&f);
+                    }
+                }
+            }
+            d
+        };
+        let idle = mk("s/1/scratchpad/target", Some(tag), true);
+        let deep = mk("s/2/scratchpad/pr480/target", Some(tag), true);
+        let fresh = mk("s/3/scratchpad/target", Some(tag), false);
+        let untagged = mk("s/4/scratchpad/target", None, true);
+        let other = mk(
+            "s/5/scratchpad/cache",
+            Some("Signature: 8a477f597d28d172789f06886806bc55\n# a browser cache\n"),
+            true,
+        );
+        // A scratchpad that is itself a target (CARGO_TARGET_DIR=<scratchpad>) is never taken.
+        let pad = mk("s/10/scratchpad", Some(tag), true);
+        // cargo tags its registry too: no `.rustc_info.json`, not build output.
+        let registry = mk("s/8/scratchpad/cargo-home/registry", Some(tag), true);
+        std::fs::remove_file(registry.join(".rustc_info.json")).unwrap();
+        ancient(&registry);
+        let c = cfg28();
+        let short = |_: &Path| Ok(1.0);
+        let roomy = |_: &Path| Ok(1e6);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // A root others may write in is never walked.
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let mut rep = Report::default();
+            sweep_scratch_targets_with(&root, &c, idle_probe(), &mut rep, short).await;
+            assert!(idle.exists(), "a shared root: {rep:?}");
+            assert!(rep.kept[0].2.contains("not a private directory"), "{rep:?}");
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let mut rep = Report::default();
+        sweep_scratch_targets_with(&root, &c, idle_probe(), &mut rep, roomy).await;
+        assert!(idle.exists() && rep.removed.is_empty(), "the disk has room");
+        sweep_scratch_targets_with(&root, &c, busy_probe(), &mut rep, short).await;
+        assert!(idle.exists() && deep.exists(), "busy: {rep:?}");
+        let mut rep = Report::default();
+        sweep_scratch_targets_with(&root, &c, idle_probe(), &mut rep, short).await;
+        assert!(!idle.exists() && !deep.exists(), "{rep:?}");
+        assert!(fresh.exists(), "touched within the hour");
+        assert!(untagged.exists(), "no cargo tag: not a target");
+        assert!(other.exists(), "another program's cache");
+        assert!(registry.exists(), "cargo's registry is no target");
+        assert!(
+            pad.join("debug/f").exists(),
+            "a scratchpad itself is no target"
+        );
+        assert_eq!(rep.removed.len(), 2, "{rep:?}");
+        assert_eq!(
+            rep.freed,
+            2 * (100 + tag.len() as u64 + 2),
+            "the files and the tags"
+        );
+        // It stops once there is room: short for the gate, the fresh s/3 and s/6 only.
+        let a = mk("s/6/scratchpad/target", Some(tag), true);
+        let b = mk("s/7/scratchpad/target", Some(tag), true);
+        let calls = std::cell::Cell::new(0);
+        let free = |_: &Path| {
+            calls.set(calls.get() + 1);
+            Ok(if calls.get() <= 3 { 1.0 } else { 1e6 })
+        };
+        let mut rep = Report::default();
+        sweep_scratch_targets_with(&root, &c, idle_probe(), &mut rep, free).await;
+        assert!(
+            !a.exists() && b.exists(),
+            "stopped once above the limit: {rep:?}"
+        );
+    }
+
+    /// #485 review: a dir others may write in is never walked, so no part of a found path can be
+    /// swapped before the reap. Here another user swaps a parent for a symlink between the walk
+    /// and the reap: the untagged directory outside the root it points to stays.
+    #[tokio::test]
+    async fn the_scratch_sweep_never_walks_a_dir_others_may_write_in() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("t485swap");
+        let outside = tmp("t485outside");
+        let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m));
+        mode(&root, 0o700).unwrap();
+        let pad = root.join("s/9/scratchpad");
+        let planted = pad.join("evil/victim");
+        std::fs::create_dir_all(&planted).unwrap();
+        std::fs::write(
+            planted.join("CACHEDIR.TAG"),
+            format!("Signature: 8a477f597d28d172789f06886806bc55\n{CARGO_TAG}\n"),
+        )
+        .unwrap();
+        std::fs::write(planted.join(".rustc_info.json"), "{}").unwrap();
+        let victim = outside.join("victim");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("data"), "keep me").unwrap();
+        for p in [
+            planted.join("CACHEDIR.TAG"),
+            planted.join(".rustc_info.json"),
+            planted.clone(),
+            victim.join("data"),
+            victim.clone(),
+        ] {
+            ancient(&p);
+        }
+        mode(&pad, 0o777).unwrap();
+        let calls = std::cell::Cell::new(0);
+        let free = |_: &Path| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 2 {
+                // After the walk, before the reap: `evil` now points outside the root.
+                std::fs::rename(pad.join("evil"), pad.join("evil.old")).unwrap();
+                std::os::unix::fs::symlink(&outside, pad.join("evil")).unwrap();
+            }
+            Ok(1.0)
+        };
+        let mut rep = Report::default();
+        sweep_scratch_targets_with(&root, &cfg28(), idle_probe(), &mut rep, free).await;
+        assert!(victim.join("data").exists(), "{rep:?}");
+        assert!(rep.removed.is_empty(), "{rep:?}");
+        assert!(planted.exists(), "a dir others may write in is not walked");
+        // A private target whose age cannot be read stays, and says so.
+        let t = root.join("s/11/scratchpad/target");
+        let locked = t.join("locked");
+        std::fs::create_dir_all(&locked).unwrap();
+        std::fs::write(
+            t.join("CACHEDIR.TAG"),
+            format!("Signature: 8a477f597d28d172789f06886806bc55\n{CARGO_TAG}\n"),
+        )
+        .unwrap();
+        std::fs::write(t.join(".rustc_info.json"), "{}").unwrap();
+        for p in [
+            t.join("CACHEDIR.TAG"),
+            t.join(".rustc_info.json"),
+            locked.clone(),
+            t.clone(),
+        ] {
+            ancient(&p);
+        }
+        mode(&locked, 0o000).unwrap();
+        let mut rep = Report::default();
+        sweep_scratch_targets_with(&root, &cfg28(), idle_probe(), &mut rep, |_: &Path| Ok(1.0))
+            .await;
+        mode(&locked, 0o755).unwrap();
+        assert!(t.exists(), "{rep:?}");
+        assert!(
+            rep.kept
+                .iter()
+                .any(|(p, _, w)| p.ends_with("s/11/scratchpad/target") && w == "age unproven"),
+            "{rep:?}"
         );
     }
 

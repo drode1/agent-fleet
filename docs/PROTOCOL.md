@@ -927,7 +927,17 @@ the host re-reads it each minute.
   `"2d"`, `<n>d` or `<n>h`, at least 1h), and that nothing has open or runs from (the orphan sweep's
   check). Free disk is checked again before each removal, which stops once there is room. Symlinks, dot-names and anything else under the cache root stay; one whose age cannot be read stays. A process running a binary from, or mapping a library of, a cache counts as using it (Linux). A kept cache is told once, not every sweep. The removals and GB freed go
   in the INFO tell to the coordinator and in `report` of `sweep-last.json` (rewritten at every sweep). Low disk by this
-  knob also starts a sweep, at most every 30 min.
+  knob also starts a sweep, at most every 30 min. Under the same pressure the sweep also takes the
+  cargo targets agents built in their Claude scratchpads (#484: reviewers keep a private one so
+  their gates do not queue on a shared target's lock): a directory four to six levels under
+  Claude's per-uid scratch root (`/tmp/claude-<uid>`), so inside a scratchpad and never a
+  scratchpad itself, holding cargo's `CACHEDIR.TAG` line and the `.rustc_info.json` only a
+  target root has (never cargo's registry or git cache), untouched for 1 h and that nothing has
+  open, free disk again checked before each; one whose age cannot be read stays and is told.
+  The walk enters only real directories of this user that no one else may write in, the root
+  included, so no other user can swap a part of a path between the walk and the removal. cargo
+  tags a target only when it creates the directory: a `CARGO_TARGET_DIR` made beforehand has
+  no tag and is never taken.
 - `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
   also retires a dead agent's own worktree — one a spawn record or the marker names, never a
   tree the fleet did not make — once every agent the record or marker names has been down that
