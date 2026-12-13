@@ -40,6 +40,15 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # target_cache_free_gb = 15      # removed only while free disk is under this
 # target_cache_max_age = "2d"    # and nothing inside was touched for this long (<n>d or <n>h)
 # target_cache_globs = ["*-target"]   # names under ~/.cache that may go; unused ones only
+# dead_tree_after = "6h"         # a dead agent's own worktree retires once it is down this long
+# detached_tree_globs = []       # dir names of detached check trees the orphan sweep may take
+#                                # outside the scratch and temp roots, e.g. ["merge-gate.*",
+#                                # "*-check.*"]; only clean, pushed (or a closed PR's head),
+#                                # 6 h idle trees nothing has open
+# docker_prune = false           # true: when the disk under Docker's data root is short,
+#                                # prune stopped containers and unused images over a day old
+#                                # (never volumes); machine-wide, local builds are lost
+#
 #                                # (a checkout's own .agent-fleet/fleet.toml may also set
 #                                # `clean = ["./dev", "clean", "--yes"]`: its own cleanup, read
 #                                # as committed on the default branch and run by the disk sweep

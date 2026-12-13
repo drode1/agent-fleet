@@ -1846,6 +1846,30 @@ impl Host {
                     .as_ref()
                     .is_ok_and(|c| c.short_on_disk(h.disk_free, h.disk_total))
         });
+        // Every filesystem the fleet writes to, not only the one the host reports (#515): a
+        // full `/` under /tmp and /var/tmp starts a sweep though home has room.
+        let fleet_roots: Vec<PathBuf> = directories::BaseDirs::new()
+            .map(|b| b.home_dir().to_path_buf())
+            .into_iter()
+            .chain(crate::cache::root())
+            .chain([
+                std::env::temp_dir(),
+                PathBuf::from("/tmp"),
+                PathBuf::from("/var/tmp"),
+                self.cfg.data_dir.clone(),
+            ])
+            .chain(repos.iter().map(PathBuf::from))
+            .chain(herdr_root.iter().map(PathBuf::from))
+            .collect();
+        let short = crate::sweep::short_filesystems(
+            &fleet_roots,
+            crate::state::Limits::default().min_disk_free,
+            crate::sweep::real_fs,
+        );
+        // Only the host's own figure runs the repos' `[sweep] clean`: a short `/` or `/tmp`
+        // is not the checkouts' to free.
+        let home_disk = disk;
+        let disk = disk || !short.is_empty();
         let now = Utc::now().timestamp();
         // The newest retire this host answered: its leftovers are swept soon, not next day.
         let retired = state
@@ -1873,7 +1897,7 @@ impl Host {
         let clean = why.is_some()
             && !checkouts.is_empty()
             && sw.clean_job.is_none()
-            && sw.schedule.clean_due(disk, now, &self.cfg.data_dir);
+            && sw.schedule.clean_due(home_disk, now, &self.cfg.data_dir);
         if clean && let Some(w) = why {
             let dirs = checkouts.clone();
             let host = self.clone();
@@ -1951,6 +1975,7 @@ impl Host {
             ),
             transcript_roots,
             transcript_claimed,
+            short,
             // herdr's and every spawn's trees are never orphans, however their HEAD stands:
             // a lead's tree may be detached (#226).
             not_orphans: herdr_root,
@@ -2069,11 +2094,18 @@ impl Host {
                 crate::sweep::real_pr_head,
             )
             .await;
+            rep.short = job.short.clone();
             // What the target-cache sweep keeps is told once, like a retired agent's kept tree:
             // an unchanged line is not repeated every 30 minutes.
             let mut trep = crate::sweep::Report::default();
             match (&job.target_cfg, cache.as_deref()) {
                 (Ok(c), Some(cache)) => {
+                    // Opt-in, and only for a short Docker disk; its kept lines are told
+                    // once, like the caches' (#515).
+                    if c.docker_prune {
+                        let floor = crate::state::Limits::default().min_disk_free;
+                        crate::sweep::docker_prune(&mut trep, floor).await;
+                    }
                     crate::sweep::sweep_target_caches(cache, c, probe, &mut trep).await;
                     // Reviewers' private targets in their Claude scratchpads (#484).
                     crate::sweep::sweep_scratch_targets(
@@ -5310,6 +5342,8 @@ struct SweepJob {
     transcript_roots: Vec<PathBuf>,
     /// Folder names a live agent's tree still claims — never leftovers (#443).
     transcript_claimed: HashSet<String>,
+    /// The fleet's filesystems under the floor when the sweep was claimed (#515).
+    short: Vec<String>,
     /// herdr's worktree dir: no tree under it is an orphan (#226).
     not_orphans: Option<String>,
     /// Every spawn's tree, requested or made, canonical: never an orphan (#226).

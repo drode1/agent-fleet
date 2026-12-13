@@ -299,6 +299,11 @@ pub struct SweepConfig {
     /// and temp roots (#226), e.g. `merge-gate.*`; `*` matches any run of characters.
     #[serde(default)]
     pub detached_tree_globs: Vec<String>,
+    /// Prune Docker's stopped containers and unused images, over a day old, when the disk under
+    /// its data root is short (#515). Off unless set: it is machine-wide, and a locally built
+    /// image is gone for good.
+    #[serde(default)]
+    pub docker_prune: bool,
 }
 
 fn default_target_cache_free_gb() -> f64 {
@@ -326,6 +331,7 @@ impl Default for SweepConfig {
             clean: Vec::new(),
             dead_tree_after: default_dead_tree_after(),
             detached_tree_globs: Vec::new(),
+            docker_prune: false,
         }
     }
 }
