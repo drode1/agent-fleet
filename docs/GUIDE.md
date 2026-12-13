@@ -475,9 +475,10 @@ A named instance adds `--instance <name>` after `tick` (in the plist, one more `
 The coordinator runs for days and its context grows. `agent-fleet coordinator rotate` hands the
 role to a fresh session in the same herdr pane under the same name. When the machine's fleet.toml
 sets `[coordinator] rotate_at_tokens` (off unless set), the host watches the context size the
-claude statusline hook reports and tells the coordinator to rotate once it crosses the threshold —
-once per claude session, so a coordinator that stays put is not nagged again, and the fresh session
-the rotation starts may trigger anew when its own turn comes. The coordinator first writes
+claude statusline hook reports and tells the coordinator to rotate once it crosses the threshold.
+It also tells it after 3 automatic compactions in one session, once its turn is over. A
+coordinator that does not rotate, or whose rotation failed and left it in place, is told again
+after its next compaction or 6 h; the fresh session a rotation starts counts anew. The coordinator first writes
 a handover (open asks, in-flight work, decisions pending, standing leads) to
 `coordinator-handover.md` in the config dir; rotate refuses one that is missing, empty or over 30
 minutes old, any caller that does not hold the role, and a coordinator with no herdr name
@@ -491,11 +492,14 @@ progress goes to `coordinator-rotate.log` in the config dir. While a rotation ru
 is `coordinator-handover.md.rotating` and a second rotate is refused; once the swap is done it
 becomes `coordinator-handover.md.used`. When the swap fails (the session never rests or never
 leaves, or the new one does not start after three tries), the handover goes back to
-`coordinator-handover.md`, and a `BLOCKED` tell to `coordinator` says why and how to restart by
+`coordinator-handover.md`, a `rotate.failed` event records why (a `doctor` `rotate` finding until
+a new session of the coordinator comes up), and a `BLOCKED` tell to `coordinator` says why and how to restart by
 hand, with the tail of the pane's screen when the old session did not leave; a dialog still up then
 gets `esc`, so the pane takes prompts again. That tell waits for the next holder of the role.
 A start try that fails (herdr can answer `timeout` while claude is still starting) counts as
-started once herdr sees an agent in the pane. A try that answers `agent_pane_busy` ends the tries:
+started once herdr sees an agent in the pane. The first try waits up to five minutes for the
+pane's shell to be back in its foreground: herdr starts no agent while the old claude still runs
+its exit hooks there. A try that answers `agent_pane_busy` ends the tries:
 rotate waits up to two minutes for herdr to see the agent there, and if it does not, the tell says
 to look at the pane and gives no start command.
 Other levels are `domain-lead`, `implementation-lead` and `implementer`, each with a `--lead`.

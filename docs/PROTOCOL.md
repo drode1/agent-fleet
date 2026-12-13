@@ -124,6 +124,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `agent.signal` | agent, program, signal, detail? — `prompt`/`turn_end` clear the agent's stored signal; a signal of an agent that is not up is dropped | | agent, host |
 | update | `update.requested` | host? — every host (or only `host`) pulls, then rebuilds and restarts when the pulled commits change the binary; written by `agent-fleet self-update` as `host:<this machine>`, and by a host's own timer for itself | | host |
 | | `update.result` | host, ok, commit?, error? — folded only from the host actor it names, first answer per host | re = the request | host |
+| rotate | `rotate.failed` | agent, reason — `agent-fleet coordinator rotate` could not hand the root coordinator `agent` to a fresh session (#458); folded only from `agent` itself, into `State.rotate_failed`, which stands (a `doctor` `rotate` finding) until a new incarnation of `agent` comes up | | agent |
 
 `ask.answered` closes an `ask.raised` from the board's Inbox. The hub writes it together with the
 `msg.sent` (kind `ANSWER`, or `APPROVED` when `approve` is true; `ref` = the ask) that rings the
@@ -1076,17 +1077,24 @@ also drops the session's live context size (`context_window.used_percentage` of
 not the live size, and is never read) into `claude-context/<agent>.json` in the instance's data
 dir, keyed by the pane's agent id so a rotation under the same name replaces its own snapshot.
 
-When the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (off unless set), the host
-reads that snapshot once a minute: the up root coordinator on its own host, a `claude`, whose
-snapshot is fresh (written in the last 10 minutes) and at or over the threshold gets one
+Once a minute the host checks whether the up root coordinator on its own host, a `claude`, is due
+to rotate. It is due when the machine's fleet.toml sets `[coordinator] rotate_at_tokens` (off
+unless set) and its snapshot is fresh (written in the last 10 minutes) and at or over the
+threshold, or (#458) when it was compacted automatically 3 times this incarnation (the #457 count,
+`State.compactions`) and its turn is over (`idle` or `done`). A due coordinator gets one
 `msg.sent` of kind `ROTATE` telling it to write the handover and run `agent-fleet coordinator
-rotate`. Once per claude session — the nudged session ids are kept in
-`claude-rotate-nudged.json` in the data dir — so a coordinator that stays put is not nagged
-again, while the fresh session a rotation starts may trigger anew. `ROTATE` is never folded into a
+rotate`. The fold keeps when it was last sent (`State.rotate_nudged`, cleared on the agent's
+`agent.down`): a coordinator that did not rotate, or whose rotation failed and left it in place,
+is asked again after its next compaction or 6 h, whichever comes first (a rotation that failed
+with the pane at its shell leaves no coordinator to ask: its `BLOCKED` tell carries the start
+command), and the fresh session a rotation starts counts
+anew. No nudge goes while a rotation is in flight (`coordinator-handover.md.rotating` exists). `ROTATE` is never folded into a
 coordinator digest: the tell rings even a busy coordinator at once, under its own id.
 `agent-fleet coordinator rotate` retires the rotating session: it writes a `msg.read` for each
 `ROTATE` tell to that agent that is still unread, and adds the session (from its snapshot) to
-`claude-rotate-nudged.json`. A nudge belongs to the session that rotates: it is never
+`claude-rotate-nudged.json` in the data dir, whose sessions never count against the threshold
+again unless that rotation failed (`State.rotate_failed`) and the session is still the
+coordinator. A nudge belongs to the session that rotates: it is never
 retransmitted into the fresh session under the same name, and the old session's snapshot, which
 stays until the fresh session's first statusline, never nudges the fresh one. Other unread
 tells carry over.

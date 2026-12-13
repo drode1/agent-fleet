@@ -312,6 +312,17 @@ pub enum Known {
     UpdateRequested(UpdateRequested),
     #[serde(rename = "update.result")]
     UpdateResult(UpdateResult),
+    #[serde(rename = "rotate.failed")]
+    RotateFailed(RotateFailed),
+}
+
+/// #458: `agent-fleet coordinator rotate` failed to hand the root coordinator `agent` to a fresh
+/// session, for `reason`. Written by the rotation, under the rotating coordinator's id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotateFailed {
+    pub agent: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1398,6 +1409,7 @@ impl Known {
             Self::AgentSignal(_) => "agent.signal",
             Self::UpdateRequested(_) => "update.requested",
             Self::UpdateResult(_) => "update.result",
+            Self::RotateFailed(_) => "rotate.failed",
         }
     }
 
@@ -1438,7 +1450,8 @@ impl Known {
             | Self::Handoff(_)
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
-            | Self::ReviewVerdict(_) => &[Agent],
+            | Self::ReviewVerdict(_)
+            | Self::RotateFailed(_) => &[Agent],
             Self::AgentSignal(_) => &[Agent, Host],
             Self::AskAnswered(_) => &[Human],
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],

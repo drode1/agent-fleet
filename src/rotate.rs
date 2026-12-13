@@ -22,7 +22,8 @@ pub const PROMPT_FILE: &str = "coordinator-prompt.rotated.md";
 /// The kind of the host's nudge to rotate. The session that rotates acks it: it is that
 /// session's, and the next one, under the same name, must never be rung with it (#414).
 pub const NUDGE_KIND: &str = "ROTATE";
-/// The claude sessions the host nudged to rotate, or that rotated: never nudged again.
+/// The claude sessions that started a rotation: their leftover snapshot never nudges the next
+/// session, unless the rotation failed (`State.rotate_failed`) and the session stays.
 pub const NUDGED: &str = "claude-rotate-nudged.json";
 /// A handover older than this is a previous rotation's, not this one's.
 const FRESH: Duration = Duration::from_secs(30 * 60);
@@ -118,12 +119,17 @@ pub struct Waits {
     pub retry: Duration,
     /// For herdr to see the new session in a pane a try found busy with it.
     pub seen: Duration,
+    /// For the pane's shell to be back in its foreground once herdr saw the old session leave:
+    /// the old claude still runs its exit hooks there, and herdr starts no agent until it is
+    /// gone (#458).
+    pub shell: Duration,
 }
 
 pub const WAITS: Waits = Waits {
     exit: Duration::from_secs(60 * 60),
     retry: Duration::from_secs(5),
     seen: Duration::from_secs(120),
+    shell: Duration::from_secs(5 * 60),
 };
 const START_TRIES: usize = 3;
 const REST_TRIES: usize = 5;
@@ -288,6 +294,9 @@ async fn swap(sock: &Path, pane: &str, name: &str, start: &[String], w: &Waits) 
     // worked.
     let mut last = String::new();
     let mut probe = Ok(false);
+    // Only before the first try: after a try herdr timed out on, the new session holds the
+    // foreground, and the busy path below names it.
+    shell_back(sock, pane, w.shell).await;
     for _ in 0..START_TRIES {
         match tokio::process::Command::new(&start[0])
             .args(&start[1..])
@@ -343,6 +352,37 @@ async fn swap(sock: &Path, pane: &str, name: &str, start: &[String], w: &Waits) 
         cmd.join(" ")
     ))
     .into())
+}
+
+/// Wait up to `wait` for `pane`'s shell to be its foreground process group, as herdr requires
+/// of a pane it starts an agent in. Past the wait, or when herdr cannot say, the start is tried
+/// anyway and reports what herdr answers.
+async fn shell_back(sock: &Path, pane: &str, wait: Duration) {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match herdr_call(sock, "pane.process_info", json!({ "pane_id": pane })).await {
+            Ok(got) => {
+                let info = &got["process_info"];
+                if info["shell_pid"].as_u64().is_some()
+                    && info["shell_pid"] == info["foreground_process_group_id"]
+                {
+                    return;
+                }
+            }
+            Err(e) => {
+                eprintln!("agent-fleet: rotate: read {pane}'s processes: {e:#}");
+                return;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            eprintln!(
+                "agent-fleet: rotate: {pane}'s shell is not back in its foreground after {}s; starting anyway",
+                wait.as_secs()
+            );
+            return;
+        }
+        tokio::time::sleep((wait / 10).min(Duration::from_millis(500))).await;
+    }
 }
 
 /// Whether herdr describes an agent in `pane`; a pane at its shell is `agent_not_found` or, when
@@ -521,21 +561,27 @@ pub fn read_context(data_dir: &Path, agent: &str) -> Option<ContextSnapshot> {
     })
 }
 
-/// A rotation the host should nudge: which coordinator, in which claude session, at how many
-/// context tokens.
+/// A rotation the host should nudge: which coordinator, and why.
 pub struct Due {
     pub agent: String,
-    pub session: String,
-    pub tokens: u64,
+    pub why: String,
 }
 
-/// The root coordinator on `host` whose context snapshot reached `threshold`, if any. Only a
-/// claude coordinator rotates; the role holder on another host is that host's business.
+/// #458: a nudge the coordinator did not act on is repeated after this long, or sooner after a
+/// later compaction.
+pub const RENUDGE: chrono::Duration = chrono::Duration::hours(6);
+
+/// The root coordinator on `host` that should rotate now, if any. Only a claude coordinator
+/// rotates; the role holder on another host is that host's business. It is due when its fresh
+/// context snapshot reached `threshold` (a session that already rotated never counts), or when
+/// it was compacted automatically `stuck::COMPACTIONS` times this incarnation and its turn is
+/// over (#458). A nudge already sent this incarnation holds it back until a later compaction
+/// or `RENUDGE`.
 pub fn due(
     state: &State,
     host: &str,
     data_dir: &Path,
-    threshold: u64,
+    threshold: Option<u64>,
     now: DateTime<Utc>,
 ) -> Option<Due> {
     let coord = state.coordinator()?;
@@ -543,30 +589,52 @@ pub fn due(
     if a.host != host || a.kind.as_deref() != Some("claude") {
         return None;
     }
-    let snap = read_context(data_dir, coord)?;
-    if now - snap.read_at > SNAPSHOT_FRESH {
+    let compacted = state.compactions.get(coord);
+    if let Some(sent) = state.rotate_nudged.get(coord)
+        && now - *sent < RENUDGE
+        && compacted.is_none_or(|c| c.last <= *sent)
+    {
         return None;
     }
-    (snap.tokens >= threshold).then(|| Due {
+    let by_tokens = threshold.and_then(|threshold| {
+        let snap = read_context(data_dir, coord)?;
+        let fresh = now - snap.read_at <= SNAPSHOT_FRESH;
+        // A session that started a rotation is retired, unless that rotation failed: then it
+        // is still the coordinator, and asked again.
+        let retired = crate::signal::reported(&data_dir.join(NUDGED), &snap.session)
+            && !state.rotate_failed.contains_key(coord);
+        (fresh && !retired && snap.tokens >= threshold).then(|| {
+            format!(
+                "your context is at {} tokens, past the fleet.toml threshold of {threshold}",
+                snap.tokens
+            )
+        })
+    });
+    let at_rest = matches!(
+        a.state,
+        crate::event::AgentState::Idle | crate::event::AgentState::Done
+    );
+    let by_compactions = compacted
+        .filter(|c| c.count >= crate::stuck::COMPACTIONS && at_rest)
+        .map(|c| format!("your context was compacted {} times this session", c.count));
+    Some(Due {
         agent: coord.to_string(),
-        session: snap.session,
-        tokens: snap.tokens,
+        why: by_tokens.or(by_compactions)?,
     })
 }
 
-/// The one tell the host sends the coordinator at the threshold: write the handover, rotate,
+/// The tell the host sends the coordinator when a rotation is due: write the handover, rotate,
 /// end the turn. The kind is not a calm one, so a busy coordinator is rung now rather than
 /// after the digest window.
-pub fn nudge_tell(due: &Due, threshold: u64) -> MsgSent {
+pub fn nudge_tell(due: &Due) -> MsgSent {
     MsgSent {
         to: due.agent.clone(),
         kind: NUDGE_KIND.into(),
         reference: "coordinator-rotate".into(),
         text: format!(
-            "Your context is at {} tokens, past the fleet.toml threshold of {threshold}. \
-                Write the handover (open asks, in-flight work, decisions pending, standing leads), \
-                run `agent-fleet coordinator rotate`, and end the turn.",
-            due.tokens
+            "Rotate: {}. Write the handover (open asks, in-flight work, decisions pending, \
+                standing leads), run `agent-fleet coordinator rotate`, and end the turn.",
+            due.why
         ),
         closes: vec![],
         group: None,
@@ -692,6 +760,11 @@ mod tests {
         unseen: Mutex<usize>,
         /// Every read after the start fails.
         blind: bool,
+        /// `pane.process_info` reads that still find a command in the pane's foreground (the old
+        /// claude winding down) before its shell is back (#458).
+        winding_down: Mutex<usize>,
+        /// Created once the pane's foreground is its shell: the start script refuses before.
+        shell_back: Mutex<Option<PathBuf>>,
     }
 
     impl Pane {
@@ -884,6 +957,28 @@ mod tests {
                         fake.prompts.lock().unwrap().push(text);
                         json!({ "agent": { "agent_status": "working" } })
                     }
+                    "pane.process_info" => {
+                        // The new session, once started, holds the foreground.
+                        let up = fake
+                            .started
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|f| f.exists());
+                        let mut left = fake.winding_down.lock().unwrap();
+                        let fg = if up {
+                            9
+                        } else if *left > 0 {
+                            *left -= 1;
+                            7
+                        } else {
+                            if let Some(f) = fake.shell_back.lock().unwrap().as_ref() {
+                                std::fs::write(f, "").unwrap();
+                            }
+                            1
+                        };
+                        json!({ "process_info": { "shell_pid": 1, "foreground_process_group_id": fg, "pane_id": "w:1" } })
+                    }
                     "agent.get" if fake.bad_shape => json!({ "pane": "w:1" }),
                     "agent.get" => fake.get(),
                     "agent.read" => fake.read(),
@@ -922,6 +1017,7 @@ mod tests {
         exit: Duration::from_millis(1500),
         retry: Duration::from_millis(10),
         seen: Duration::from_millis(300),
+        shell: Duration::from_secs(1),
     };
 
     /// A fake pane, a taken handover, and a start command that appends a line to `started` and
@@ -1035,6 +1131,48 @@ mod tests {
         std::fs::read_to_string(d.join("started"))
             .map(|s| s.lines().count())
             .unwrap_or(0)
+    }
+
+    /// #458, the third 4 Dec failure: herdr reports the old session gone while the old claude
+    /// still holds the pane's foreground (its exit hooks run), and refuses `agent start` there
+    /// with `agent_pane_busy`. The start waits for the shell to be back in the foreground.
+    #[tokio::test]
+    async fn the_start_waits_for_the_shell_in_the_panes_foreground() {
+        let (d, fake, sock, _) = rig(Pane::default(), 0).await;
+        *fake.winding_down.lock().unwrap() = 5;
+        let back = d.path().join("shell-back");
+        *fake.shell_back.lock().unwrap() = Some(back.clone());
+        let (f, b) = (d.path().join("started"), back.display());
+        let busy = r#"{"error":{"code":"agent_pane_busy","message":"agent target pane w:1 is not an available shell"},"id":"cli:agent:start"}"#;
+        let script = format!(
+            "if [ -e '{b}' ]; then echo up >> '{}'; else echo '{busy}'; exit 1; fi",
+            f.display()
+        );
+        let start = vec!["sh".into(), "-c".into(), script];
+        let lock = rotating_path(d.path());
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+            .await
+            .unwrap();
+        assert_eq!(starts(d.path()), 1, "started once, at the shell");
+        assert_eq!(*fake.winding_down.lock().unwrap(), 0);
+    }
+
+    /// #458: a retry after a start herdr timed out on (#411) finds the new claude in the
+    /// foreground: it must not wait for the shell again, or the new session runs unnamed.
+    #[tokio::test]
+    async fn only_the_first_start_waits_for_the_shell() {
+        let unseen = Pane {
+            unseen: Mutex::new(1),
+            ..Pane::default()
+        };
+        let (d, fake, sock, start) = rig_slow_start(unseen).await;
+        let lock = rotating_path(d.path());
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+            .await
+            .unwrap();
+        let calls = fake.calls.lock().unwrap().clone();
+        let waits = calls.iter().filter(|c| *c == "pane.process_info").count();
+        assert_eq!(waits, 1, "{calls:?}");
     }
 
     #[tokio::test]
@@ -1342,44 +1480,42 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         snapshot(d.path(), "agent:h/s/coordinator", "sess-1", 75.5);
         let s = coordinator_state("h", Some("claude"));
-        let found =
-            due(&s, "h", d.path(), 150_000, Utc::now()).expect("over the threshold on this host");
+        let found = due(&s, "h", d.path(), Some(150_000), Utc::now())
+            .expect("over the threshold on this host");
         assert_eq!(found.agent, "agent:h/s/coordinator");
-        assert_eq!(found.session, "sess-1");
-        assert_eq!(found.tokens, 151_000);
+        assert!(found.why.contains("151000 tokens"), "{}", found.why);
         assert!(
-            due(&s, "h", d.path(), 151_001, Utc::now()).is_none(),
+            due(&s, "h", d.path(), Some(151_001), Utc::now()).is_none(),
             "under the threshold"
         );
         assert!(
-            due(&s, "other", d.path(), 150_000, Utc::now()).is_none(),
+            due(&s, "other", d.path(), Some(150_000), Utc::now()).is_none(),
             "another host's coordinator"
         );
         let not_claude = coordinator_state("h", Some("codex"));
-        assert!(due(&not_claude, "h", d.path(), 150_000, Utc::now()).is_none());
+        assert!(due(&not_claude, "h", d.path(), Some(150_000), Utc::now()).is_none());
         let mut no_role = coordinator_state("h", Some("claude"));
         no_role.roles.clear();
-        assert!(due(&no_role, "h", d.path(), 150_000, Utc::now()).is_none());
+        assert!(due(&no_role, "h", d.path(), Some(150_000), Utc::now()).is_none());
         let empty = tempfile::tempdir().unwrap();
         assert!(
-            due(&s, "h", empty.path(), 150_000, Utc::now()).is_none(),
+            due(&s, "h", empty.path(), Some(150_000), Utc::now()).is_none(),
             "no snapshot, nothing due"
         );
         // A snapshot the hook stopped refreshing is a dead pane's, not a context size.
         let stale = Utc::now() + chrono::Duration::minutes(11);
-        assert!(due(&s, "h", d.path(), 150_000, stale).is_none(), "stale");
+        assert!(
+            due(&s, "h", d.path(), Some(150_000), stale).is_none(),
+            "stale"
+        );
     }
 
     #[test]
     fn the_nudge_tell_goes_to_the_coordinator_with_the_rotation_steps() {
-        let nudge = nudge_tell(
-            &Due {
-                agent: "agent:h/s/coordinator".into(),
-                session: "sess-1".into(),
-                tokens: 151_234,
-            },
-            150_000,
-        );
+        let nudge = nudge_tell(&Due {
+            agent: "agent:h/s/coordinator".into(),
+            why: "your context is at 151234 tokens".into(),
+        });
         assert_eq!(nudge.to, "agent:h/s/coordinator");
         assert!(
             ![
@@ -1407,6 +1543,228 @@ mod tests {
         );
         assert!(nudge.text.contains("handover"), "{nudge:?}");
         assert!(nudge.text.contains("151234"), "the token count: {nudge:?}");
+    }
+
+    /// #458: the root coordinator rotates after 3 automatic compactions this incarnation, at a
+    /// turn boundary; a nudge it did not act on is repeated after a later compaction or 6 h,
+    /// and a new incarnation starts the count anew.
+    #[test]
+    fn a_coordinator_compacted_three_times_is_due_at_its_turn_boundary_and_asked_again() {
+        let d = tempfile::tempdir().unwrap();
+        let c = "agent:h/s/coordinator";
+        let t0 = Utc::now() - chrono::Duration::hours(12);
+        let at = |mins: i64, actor: &str, body| {
+            let mut e = Envelope::new(
+                Actor {
+                    kind: if actor.starts_with("host:") {
+                        ActorKind::Host
+                    } else {
+                        ActorKind::Agent
+                    },
+                    id: actor.into(),
+                },
+                "p",
+                body,
+            )
+            .into_event();
+            e.ts = t0 + chrono::Duration::minutes(mins);
+            e
+        };
+        let up = |mins| {
+            at(
+                mins,
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: c.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Working,
+                    pane: Some("w:1".into()),
+                }),
+            )
+        };
+        let role = |mins| {
+            at(
+                mins,
+                c,
+                Known::AgentRole(AgentRole {
+                    agent: c.into(),
+                    level: Some(Level::RootCoordinator),
+                    lead: None,
+                    domain: None,
+                }),
+            )
+        };
+        let compact = |mins| {
+            at(
+                mins,
+                c,
+                Known::AgentSignal(AgentSignal {
+                    agent: c.into(),
+                    program: "claude".into(),
+                    signal: "compacting".into(),
+                    detail: None,
+                }),
+            )
+        };
+        let turn = |mins, st| {
+            at(
+                mins,
+                "host:h",
+                Known::AgentState(AgentStateChanged {
+                    agent: c.into(),
+                    state: st,
+                    session: None,
+                }),
+            )
+        };
+        let nudge = |mins| {
+            let n = nudge_tell(&Due {
+                agent: c.into(),
+                why: "t".into(),
+            });
+            at(mins, "host:h", Known::MsgSent(n))
+        };
+        let now = |mins| t0 + chrono::Duration::minutes(mins);
+        let due_at = |log: &[Event], mins| due(&State::fold(log), "h", d.path(), None, now(mins));
+        let mut log = vec![up(0), role(0), compact(10), compact(20)];
+        log.push(turn(21, AgentState::Idle));
+        assert!(due_at(&log, 22).is_none(), "two compactions");
+        log.push(turn(29, AgentState::Working));
+        log.push(compact(30));
+        assert!(
+            due_at(&log, 31).is_none(),
+            "mid-turn: nothing in flight is cut"
+        );
+        log.push(turn(32, AgentState::Idle));
+        let found = due_at(&log, 33).expect("3 compactions, its turn over");
+        assert_eq!(found.agent, c);
+        assert!(found.why.contains("3 times"), "{}", found.why);
+        assert!(
+            due(&State::fold(&log), "other", d.path(), None, now(33)).is_none(),
+            "another host's coordinator"
+        );
+        log.push(nudge(33));
+        assert!(due_at(&log, 34).is_none(), "nudged");
+        assert!(due_at(&log, 33 + 5 * 60).is_none(), "under 6 h");
+        assert!(due_at(&log, 33 + 6 * 60).is_some(), "asked again after 6 h");
+        log.push(compact(40));
+        log.push(turn(41, AgentState::Done));
+        assert!(
+            due_at(&log, 42).is_some(),
+            "asked again after a later compaction"
+        );
+        log.push(nudge(42));
+        assert!(due_at(&log, 43).is_none());
+        // The rotation: the old session leaves the pane, the fresh one comes up under the name.
+        log.push(at(
+            50,
+            "host:h",
+            Known::AgentDown(AgentDown {
+                agent: c.into(),
+                reason: Some("agent left the pane".into()),
+                session: None,
+            }),
+        ));
+        log.push(up(51));
+        log.push(role(51));
+        log.push(turn(52, AgentState::Idle));
+        assert!(
+            due_at(&log, 53 + 7 * 60).is_none(),
+            "a fresh session counts anew"
+        );
+    }
+
+    /// #458: a session that started a rotation which then failed is still the coordinator: its
+    /// snapshot counts against the threshold again, so the host asks again.
+    #[test]
+    fn a_failed_rotation_leaves_the_session_due_by_its_tokens() {
+        let d = tempfile::tempdir().unwrap();
+        let c = "agent:h/s/coordinator";
+        snapshot(d.path(), c, "sess-1", 80.0);
+        retire_session(d.path(), c);
+        let mut s = coordinator_state("h", Some("claude"));
+        assert!(
+            due(&s, "h", d.path(), Some(150_000), Utc::now()).is_none(),
+            "it started a rotation"
+        );
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: c.into(),
+                },
+                "p",
+                Known::RotateFailed(RotateFailed {
+                    agent: c.into(),
+                    reason: "the old session never stayed at rest".into(),
+                }),
+            )
+            .into_event(),
+        );
+        assert!(
+            due(&s, "h", d.path(), Some(150_000), Utc::now()).is_some(),
+            "the rotation failed: the same session is due again"
+        );
+    }
+
+    /// #458: a failed rotation stands until a new incarnation of the coordinator comes up; only
+    /// its own report counts.
+    #[test]
+    fn a_failed_rotation_stands_until_a_new_session_comes_up() {
+        let c = "agent:h/s/coordinator";
+        let mut s = coordinator_state("h", Some("claude"));
+        let failed = |by: &str| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: by.into(),
+                },
+                "p",
+                Known::RotateFailed(RotateFailed {
+                    agent: c.into(),
+                    reason: "the old session did not leave".into(),
+                }),
+            )
+            .into_event()
+        };
+        s.apply(&failed("agent:h/s/other"));
+        assert!(s.rotate_failed.is_empty(), "someone else's report");
+        s.apply(&failed(c));
+        assert_eq!(s.rotate_failed[c].reason, "the old session did not leave");
+        let host = |body| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                body,
+            )
+            .into_event()
+        };
+        let up = || {
+            host(Known::AgentUp(AgentUp {
+                agent: c.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }))
+        };
+        s.apply(&up());
+        assert!(
+            s.rotate_failed.contains_key(c),
+            "a re-up of the same session"
+        );
+        s.apply(&host(Known::AgentDown(AgentDown {
+            agent: c.into(),
+            reason: Some("agent left the pane".into()),
+            session: None,
+        })));
+        assert!(s.rotate_failed.contains_key(c), "the pane at its shell");
+        s.apply(&up());
+        assert!(s.rotate_failed.is_empty(), "a new session came up");
     }
 
     #[test]

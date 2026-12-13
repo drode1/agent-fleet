@@ -187,6 +187,14 @@ pub struct State {
     /// `compacting`): how many, and when the latest began. Gone when the agent goes down.
     #[serde(default)]
     pub compactions: BTreeMap<String, Compactions>,
+    /// #458: when the host last nudged each up agent to rotate (a `msg.sent` of kind `ROTATE`
+    /// to it) this incarnation. Gone when the agent goes down.
+    #[serde(default)]
+    pub rotate_nudged: BTreeMap<String, DateTime<Utc>>,
+    /// #458: each agent's latest `rotate.failed`, standing until a new incarnation of it comes
+    /// up (the rotation, or a start by hand, worked).
+    #[serde(default)]
+    pub rotate_failed: BTreeMap<String, RotateFailure>,
     /// Events this binary cannot fold (an unknown type, or a known type at a newer `v`): kept in
     /// the log, skipped here.
     pub unknown: u64,
@@ -835,6 +843,13 @@ pub struct Delivered {
 pub struct Compactions {
     pub count: u32,
     pub last: DateTime<Utc>,
+}
+
+/// #458: a failed `coordinator rotate`: why, and when.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RotateFailure {
+    pub reason: String,
+    pub at: DateTime<Utc>,
 }
 
 /// An agent's last `msg.sent`.
@@ -1972,6 +1987,10 @@ impl State {
                     self.delivered.insert(d.agent.clone(), was.clone());
                 }
                 let old = self.agents.get(&d.agent);
+                // A new incarnation is the rotation (or a start by hand) that worked.
+                if old.is_none() && self.rotate_failed.get(&d.agent).is_some_and(|f| f.at <= ts) {
+                    self.rotate_failed.remove(&d.agent);
+                }
                 if old.is_none() {
                     // A new incarnation owes nothing to a previous one's ask.
                     clear_asks(
@@ -2186,6 +2205,7 @@ impl State {
                 self.told.remove(&d.agent);
                 self.delivered.remove(&d.agent);
                 self.compactions.remove(&d.agent);
+                self.rotate_nudged.remove(&d.agent);
                 self.lead_idled.remove(&d.agent);
                 if d.reason.as_deref() == Some("agent left the pane") {
                     self.left_pane.insert(d.agent.clone(), ts);
@@ -2465,6 +2485,10 @@ impl State {
                 }
             }
             Known::MsgSent(d) => {
+                if d.kind == crate::rotate::NUDGE_KIND && self.agents.contains_key(&d.to) {
+                    let t = self.rotate_nudged.entry(d.to.clone()).or_insert(ts);
+                    *t = (*t).max(ts);
+                }
                 match e.actor.kind {
                     ActorKind::Agent => {
                         let window = crate::broadcast::LOOP_WINDOW;
@@ -3115,6 +3139,18 @@ impl State {
                     && let Some(u) = self.updates.get_mut(re)
                 {
                     u.results.entry(d.host.clone()).or_insert_with(|| d.clone());
+                }
+            }
+            // Only the rotating coordinator's own report counts.
+            Known::RotateFailed(d) => {
+                if e.actor.id == d.agent {
+                    self.rotate_failed.insert(
+                        d.agent.clone(),
+                        RotateFailure {
+                            reason: d.reason.clone(),
+                            at: ts,
+                        },
+                    );
                 }
             }
         }

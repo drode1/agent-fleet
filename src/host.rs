@@ -3236,10 +3236,10 @@ impl Host {
         }
     }
 
-    /// Every `QUOTA_EVERY`: when the machine's fleet.toml sets `[coordinator] rotate_at_tokens`,
-    /// nudge the root coordinator on this host to rotate once its claude session's context
-    /// snapshot reaches it. Once per session: the rotation keeps the agent's name but never its
-    /// claude session, so the next one may trigger anew. Off when the switch is unset.
+    /// Every `QUOTA_EVERY`: nudge the root coordinator on this host to rotate when it is due
+    /// (`rotate::due`): its claude context snapshot reached the machine fleet.toml's
+    /// `[coordinator] rotate_at_tokens`, or it was compacted 3 times this incarnation and its turn
+    /// is over (#458). Never while a rotation is in flight.
     async fn rotate_once(&self, cfg_warned: &mut bool) {
         let Some(dir) = self.cfg.config_dir.as_deref() else {
             return;
@@ -3254,7 +3254,9 @@ impl Host {
                 None
             }
         };
-        let Some(threshold) = threshold else { return };
+        if crate::rotate::rotating_path(dir).exists() {
+            return;
+        }
         let Ok(view) = self.view() else { return };
         let Some(due) = crate::rotate::due(
             &view.state,
@@ -3265,18 +3267,13 @@ impl Host {
         ) else {
             return;
         };
-        let file = self.cfg.data_dir.join(crate::rotate::NUDGED);
-        if crate::signal::reported(&file, &due.session) {
-            return;
-        }
         if self
-            .publish(self.presence(Known::MsgSent(crate::rotate::nudge_tell(&due, threshold))))
+            .publish(self.presence(Known::MsgSent(crate::rotate::nudge_tell(&due))))
             .await
         {
-            crate::signal::remember(&file, &due.session);
             eprintln!(
-                "agent-fleet host: coordinator nudged to rotate at {} context tokens",
-                due.tokens
+                "agent-fleet host: coordinator nudged to rotate: {}",
+                due.why
             );
         }
     }
@@ -7830,6 +7827,35 @@ pub(crate) mod tests {
             1,
             "the same session is not nudged twice"
         );
+        // The rotation: the old session leaves the pane, the fresh one comes up under the name.
+        let by_host = |body| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                body,
+            )
+            .into_event()
+        };
+        for e in [
+            by_host(Known::AgentDown(crate::event::AgentDown {
+                agent: root.into(),
+                reason: Some("agent left the pane".into()),
+                session: None,
+            })),
+            by_host(Known::AgentUp(crate::event::AgentUp {
+                agent: root.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Working,
+                pane: Some("w:1".into()),
+            })),
+            coordinator_role(root).into_event(),
+        ] {
+            host.replica.lock().unwrap().append(&e).unwrap();
+        }
         crate::rotate::store_context(
             dir.path(),
             root,
@@ -7891,6 +7917,48 @@ pub(crate) mod tests {
             1,
             "the fresh session may trigger"
         );
+    }
+
+    /// #458: a rotation in flight (its handover taken as the lock) is never nudged again.
+    #[tokio::test]
+    async fn no_rotation_nudge_while_a_rotation_is_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(
+            cfgdir.join("fleet.toml"),
+            "[coordinator]\nrotate_at_tokens = 150000\n",
+        )
+        .unwrap();
+        let (host, _fake, _) = fake_host_cfg(
+            dir.path(),
+            "working",
+            "claude",
+            ("> ", true),
+            Some(cfgdir.clone()),
+        )
+        .await;
+        let root = "agent:h/s/a";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        crate::rotate::store_context(
+            dir.path(),
+            root,
+            &json!({
+                "session_id": "sess-1",
+                "context_window": { "used_percentage": 95.0, "context_window_size": 200_000 }
+            }),
+        );
+        let lock = crate::rotate::rotating_path(&cfgdir);
+        std::fs::write(&lock, "handover").unwrap();
+        host.rotate_once(&mut false).await;
+        assert!(rotate_nudges(&host).is_empty(), "a rotation is in flight");
+        std::fs::remove_file(&lock).unwrap();
+        host.rotate_once(&mut false).await;
+        assert_eq!(rotate_nudges(&host).len(), 1);
     }
 
     #[tokio::test]

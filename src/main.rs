@@ -1630,6 +1630,17 @@ async fn main() -> Result<()> {
                     Err(e) => e,
                 };
                 eprintln!("agent-fleet: rotate: {e:#}");
+                // #458: on the record, for `doctor` and the host's next nudge.
+                let failed = Known::RotateFailed(event::RotateFailed {
+                    agent: me.id.clone(),
+                    reason: format!("{e:#}"),
+                });
+                if let Err(w) = ctx
+                    .write(Envelope::new(me.clone(), &ctx.cli.project, failed))
+                    .await
+                {
+                    eprintln!("agent-fleet: rotate: write rotate.failed: {w:#}");
+                }
                 // The pane at its shell has no coordinator to read a tell: the standing leads
                 // hear of it (the log only, when none is up). Otherwise the old session still
                 // holds the role.

@@ -76,7 +76,7 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `breach`,
-    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `host`, `path`, `target`, `bug`.
+    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `host`, `path`, `target`, `rotate`, `bug`.
     /// `orphan-pr`, `tmp`, `unknown-pane` and `path` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
@@ -805,6 +805,19 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             out.push(finding("host", name, detail));
         }
     }
+    // #458: a failed coordinator rotation, until a new session of it comes up.
+    for (id, f) in &s.rotate_failed {
+        out.push(finding(
+            "rotate",
+            id,
+            format!(
+                "coordinator rotate failed {} ago: {}; the host asks the coordinator again after its next compaction or {} h, and a pane left at its shell needs a start by hand (the BLOCKED tell has the command)",
+                ago(now, f.at),
+                f.reason,
+                crate::rotate::RENUDGE.num_hours()
+            ),
+        ));
+    }
     for (id, w) in &s.waiting {
         if s.agents
             .get(id)
@@ -1465,6 +1478,29 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
 
 #[cfg(test)]
 mod tests {
+    /// #458: a failed coordinator rotation is one `rotate` finding naming why.
+    #[test]
+    fn a_failed_rotation_is_one_finding() {
+        use super::*;
+        let now = Utc::now();
+        let mut s = State::default();
+        assert!(!findings(&s, now).iter().any(|f| f.kind == "rotate"));
+        s.rotate_failed.insert(
+            "agent:h/s/coordinator".into(),
+            crate::state::RotateFailure {
+                reason: "agent_pane_busy".into(),
+                at: now - chrono::Duration::minutes(5),
+            },
+        );
+        let f: Vec<_> = findings(&s, now)
+            .into_iter()
+            .filter(|f| f.kind == "rotate")
+            .collect();
+        assert_eq!(f.len(), 1, "{f:?}");
+        assert_eq!(f[0].subject, "agent:h/s/coordinator");
+        assert!(f[0].detail.contains("agent_pane_busy"), "{}", f[0].detail);
+    }
+
     #[test]
     fn a_herdr_agent_the_hub_lacks_is_a_finding_with_the_adopt_command() {
         use crate::event::AgentState;

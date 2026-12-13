@@ -1710,6 +1710,24 @@
           ],
           "type": "object"
         },
+        "RotateFailed": {
+          "additionalProperties": false,
+          "description": "session, for `reason`. Written by the rotation, under the rotating coordinator's id.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "reason"
+          ],
+          "title": "458: `agent-fleet coordinator rotate` failed to hand the root coordinator `agent` to a fresh",
+          "type": "object"
+        },
         "SpawnQueued": {
           "additionalProperties": false,
           "description": "A spawn refused because its host is over its load, disk, memory or swap limit, kept for the\nhost it was asked on to start once the limits allow (`queued::serve`). The actor is the\nrequester: the start is written as it, and its lead hears of one that cannot start.",
@@ -3219,6 +3237,22 @@
             },
             "type": {
               "const": "update.result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/RotateFailed"
+            },
+            "type": {
+              "const": "rotate.failed",
               "type": "string"
             }
           },
@@ -4792,6 +4826,23 @@
           ],
           "type": "object"
         },
+        "RotateFailure": {
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "reason",
+            "at"
+          ],
+          "title": "458: a failed `coordinator rotate`: why, and when.",
+          "type": "object"
+        },
         "Service": {
           "description": "A process a service manager runs: a member of a systemd `*.service` cgroup or a\nlaunchd job, or a descendant of one. Intentional, never an orphan.",
           "properties": {
@@ -6100,6 +6151,25 @@
           },
           "default": {},
           "description": "Declared roles by agent id; kept apart from `agents`, so a role survives `agent.down`.",
+          "type": "object"
+        },
+        "rotate_failed": {
+          "additionalProperties": {
+            "$ref": "#/$defs/RotateFailure"
+          },
+          "default": {},
+          "description": "up (the rotation, or a start by hand, worked).",
+          "title": "458: each agent's latest `rotate.failed`, standing until a new incarnation of it comes",
+          "type": "object"
+        },
+        "rotate_nudged": {
+          "additionalProperties": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "default": {},
+          "description": "to it) this incarnation. Gone when the agent goes down.",
+          "title": "458: when the host last nudged each up agent to rotate (a `msg.sent` of kind `ROTATE`",
           "type": "object"
         },
         "services": {
