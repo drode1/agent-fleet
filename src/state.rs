@@ -2191,7 +2191,11 @@ impl State {
                 }
             }
             // A late `agent.down` of an older session leaves the current one up (#455).
-            Known::AgentDown(d) if !self.same_session(&d.agent, d.session.as_deref()) => {}
+            // An agent that is not up is already down: a late or repeated down of an older
+            // session must not release what was given to the id since (#502).
+            Known::AgentDown(d)
+                if !self.agents.contains_key(&d.agent)
+                    || !self.same_session(&d.agent, d.session.as_deref()) => {}
             Known::AgentDown(d) => {
                 // The trees whose last worker this was start their agentless clock.
                 let worked = crate::doctor::workers(self);
@@ -2784,6 +2788,11 @@ impl State {
                     self.queued.remove(re);
                 }
             }
+            // Only its own host may report or clear these: they are kill proof (#506).
+            Known::AgentUnmanaged(crate::event::AgentUnmanaged { host, .. })
+            | Known::ProcessOrphaned(crate::event::ProcessOrphaned { host, .. })
+                if e.actor.kind != crate::event::ActorKind::Host
+                    || e.actor.id != format!("host:{host}") => {}
             Known::AgentUnmanaged(d) => {
                 let key = format!("{}:{}", d.host, d.pid);
                 match &d.program {
@@ -3003,10 +3012,13 @@ impl State {
                     self.hung.remove(&key);
                 }
             }
+            // Only the host it names may answer, once, for the agent it asked for (#503).
             Known::SpawnResult(d) => {
                 if let Some(re) = &e.re
                     && let Some(s) = self.spawns.get_mut(re)
                     && s.result.is_none()
+                    && e.actor.id == format!("host:{}", s.request.host)
+                    && d.agent == s.request.agent
                 {
                     if d.ok {
                         self.spawned.insert(s.request.agent.clone());
@@ -3033,6 +3045,7 @@ impl State {
                     && let Some(r) = self.retires.get_mut(re)
                     && r.result.is_none()
                     && e.actor.id == format!("host:{}", r.request.host)
+                    && d.agent == r.request.agent
                 {
                     r.result = Some(d.clone());
                     true
@@ -4517,6 +4530,179 @@ mod tests {
         assert_eq!(a.since, t0 + chrono::Duration::minutes(30));
     }
 
+    /// The host's `agent.up` for `agent`: a down folds only for an agent that is up (#502).
+    fn up_ev(agent: &str) -> Event {
+        ev(
+            ActorKind::Host,
+            Known::AgentUp(crate::event::AgentUp {
+                agent: agent.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        )
+        .into_event()
+    }
+
+    fn from(id: &str, body: Known) -> Envelope<Known> {
+        let kind = match id.starts_with("host:") {
+            true => ActorKind::Host,
+            false => ActorKind::Agent,
+        };
+        Envelope::new(
+            Actor {
+                kind,
+                id: id.into(),
+            },
+            "p",
+            body,
+        )
+    }
+
+    #[test]
+    fn only_the_spawns_own_host_answers_it_for_its_own_agent() {
+        // #503: any host's result closed any spawn, first one wins.
+        let mut s = State::default();
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let req = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(request))).into_event();
+        let id = req.id.clone();
+        s.apply(&req);
+        let result = |agent: &str| {
+            Known::SpawnResult(SpawnResult {
+                agent: agent.into(),
+                ok: true,
+                pane: None,
+                worktree: Some("/w".into()),
+                error: None,
+            })
+        };
+        s.apply(
+            &from("host:g", result("agent:h/s/dv-1"))
+                .re(&id)
+                .into_event(),
+        );
+        assert!(s.spawns[&id].result.is_none(), "another host");
+        s.apply(
+            &from("host:h", result("agent:h/s/dv-2"))
+                .re(&id)
+                .into_event(),
+        );
+        assert!(s.spawns[&id].result.is_none(), "another agent");
+        s.apply(
+            &from("host:h", result("agent:h/s/dv-1"))
+                .re(&id)
+                .into_event(),
+        );
+        assert!(s.spawns[&id].result.as_ref().is_some_and(|r| r.ok));
+        assert!(s.spawned.contains("agent:h/s/dv-1"));
+    }
+
+    #[test]
+    fn a_kill_proof_or_unmanaged_report_comes_only_from_its_own_host() {
+        // #506: these records are the kill proof; hog, hung and service already had the guard.
+        let mut s = State::default();
+        let orphan = |host: &str| {
+            Known::ProcessOrphaned(ProcessOrphaned {
+                host: host.into(),
+                pid: 7,
+                cwd: Some("/w".into()),
+                why: Some("parent gone".into()),
+                since: None,
+                started: None,
+            })
+        };
+        let unmanaged = |host: &str| {
+            Known::AgentUnmanaged(AgentUnmanaged {
+                host: host.into(),
+                pid: 8,
+                program: Some("claude".into()),
+                cwd: None,
+                since: None,
+            })
+        };
+        s.apply(&from("host:h", orphan("g")).into_event());
+        s.apply(&from("host:h", unmanaged("g")).into_event());
+        s.apply(&from("agent:g/s/a", orphan("g")).into_event());
+        assert!(s.orphans.is_empty() && s.unmanaged.is_empty());
+        s.apply(&from("host:g", orphan("g")).into_event());
+        s.apply(&from("host:g", unmanaged("g")).into_event());
+        assert!(s.orphans.contains_key("g:7") && s.unmanaged.contains_key("g:8"));
+    }
+
+    #[test]
+    fn a_retire_answer_acts_only_for_the_agent_it_was_asked_about() {
+        // #507: the side effects used the answer's agent, never compared with the request's.
+        let mut s = State::default();
+        s.apply(
+            &agent_ev(Known::TaskAssigned(TaskAssigned {
+                agent: "agent:h/s/b".into(),
+                lead: None,
+                expect: None,
+            }))
+            .into_event(),
+        );
+        let req = ev(
+            ActorKind::Agent,
+            Known::RetireRequested(RetireRequested {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            }),
+        )
+        .into_event();
+        let re = req.id.clone();
+        s.apply(&req);
+        let answer = |agent: &str| {
+            Known::RetireResult(RetireResult {
+                agent: agent.into(),
+                ok: true,
+                text: "done".into(),
+            })
+        };
+        s.apply(&from("host:h", answer("agent:h/s/b")).re(&re).into_event());
+        assert_eq!(
+            s.tasks["task:p/1"].owner.as_deref(),
+            Some("agent:h/s/b"),
+            "b was not asked about"
+        );
+        assert!(s.retires[&re].result.is_none());
+    }
+
+    #[test]
+    fn a_second_down_of_an_agent_that_is_not_up_changes_nothing() {
+        // #502: same_session passed for an agent that is not up, so a late or repeated down ran
+        // the whole down branch again, releasing tasks assigned to the id meanwhile.
+        let mut s = State::default();
+        s.apply(
+            &agent_ev(Known::TaskAssigned(TaskAssigned {
+                agent: "agent:h/s/n".into(),
+                lead: None,
+                expect: None,
+            }))
+            .into_event(),
+        );
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: "agent:h/s/n".into(),
+                    reason: Some("agent left the pane".into()),
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert_eq!(s.tasks["task:p/1"].owner.as_deref(), Some("agent:h/s/n"));
+        assert!(!s.left_pane.contains_key("agent:h/s/n"));
+    }
+
     #[test]
     fn an_unmanaged_report_folds_and_clears() {
         let mut s = State::default();
@@ -5074,6 +5260,7 @@ mod tests {
         s.apply(&clear);
         assert!(!s.detached.contains_key("h:10"));
         assert!(s.job_sessions.contains_key("h:500"));
+        s.apply(&up_ev(a));
         s.apply(
             &ev(
                 ActorKind::Host,
@@ -7185,6 +7372,7 @@ mod tests {
             .into_event()
         };
         let events: Vec<Event> = [
+            up_ev(owner),
             agent_ev(Known::TaskAssigned(TaskAssigned {
                 expect: None,
                 agent: owner.into(),
@@ -7271,6 +7459,7 @@ mod tests {
     fn an_implementation_leads_task_is_released_on_down() {
         let owner = "agent:h/s/lead";
         let events: Vec<Event> = [
+            up_ev(owner),
             role(owner, Level::ImplementationLead),
             agent_ev(Known::TaskAssigned(TaskAssigned {
                 expect: None,
@@ -7382,6 +7571,7 @@ mod tests {
     #[test]
     fn releasing_a_dead_owners_task_clears_its_assignment_age() {
         let mut s = State::default();
+        s.apply(&up_ev("agent:h/s/gone"));
         s.apply(
             &agent_ev(Known::TaskAssigned(TaskAssigned {
                 expect: None,

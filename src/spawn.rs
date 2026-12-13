@@ -4188,6 +4188,14 @@ profile = "devin"
         }
     }
 
+    /// The spawn's own host: the only writer whose `spawn.result` folds (#503).
+    fn host_actor() -> Actor {
+        Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        }
+    }
+
     fn cfg(src: &str) -> Result<FleetConfig> {
         FleetConfig::parse(src)
     }
@@ -7587,7 +7595,7 @@ profile = "devin"
             Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
         s.apply(&req_ev);
         let res = Envelope::new(
-            actor(),
+            host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
                 agent: "agent:h/s/dv-7".into(),
@@ -7659,7 +7667,7 @@ profile = "devin"
         s.apply(&ev);
         assert!(replacement_open(&s, "agent:h/s/dv-7"));
         let res = Envelope::new(
-            actor(),
+            host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
                 agent: "agent:h/s/dv-7".into(),
@@ -7674,7 +7682,7 @@ profile = "devin"
         s.apply(&res);
         assert!(!replacement_open(&s, "agent:h/s/dv-7"));
         let ok = Envelope::new(
-            actor(),
+            host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
                 agent: "agent:h/s/dv-7".into(),
@@ -10591,7 +10599,7 @@ profile = "devin"
         r.worktree = Some("/w/a".into());
         let req_ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
         let mut res_ev = Envelope::new(
-            actor(),
+            host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
                 agent: "agent:h/s/a".into(),
@@ -11288,7 +11296,7 @@ profile = "devin"
         r.name = "a".into();
         let req_ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
         let mut res_ev = Envelope::new(
-            actor(),
+            host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
                 agent: "agent:h/s/a".into(),
@@ -11368,7 +11376,7 @@ profile = "devin"
         r.name = "a".into();
         let req_ev = Envelope::new(stray(), "p", Known::SpawnRequested(Box::new(r))).into_event();
         let mut res_ev = Envelope::new(
-            stray(),
+            host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
                 agent: "agent:h/s/a".into(),
@@ -11411,7 +11419,7 @@ profile = "devin"
         r.name = "a".into();
         let req_ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
         let mut res_ev = Envelope::new(
-            actor(),
+            host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
                 agent: "agent:h/s/a".into(),
@@ -11504,7 +11512,7 @@ profile = "devin"
         r.worktree = Some("/w/a".into());
         let req_ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
         let mut res_ev = Envelope::new(
-            actor(),
+            host_actor(),
             "p",
             Known::SpawnResult(SpawnResult {
                 agent: "agent:h/s/a".into(),
