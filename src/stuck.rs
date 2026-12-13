@@ -591,10 +591,18 @@ pub(crate) fn devin_screen(
     if !(input.is_empty() || input.starts_with("Ask Devin to build features")) {
         return None;
     }
-    // The last block above the box: the program's notice opens it with an alert icon.
+    // The last block above the box: the program's notice opens it with an alert icon. Newer
+    // Devins draw the working directory (`● ~/…`) between it and the box.
+    let cwd = |l: &str| {
+        l.trim_start()
+            .strip_prefix('●')
+            .is_some_and(|p| p.trim_start().starts_with(['~', '/']))
+    };
     let block: Vec<&str> = lines[..top]
         .iter()
         .rev()
+        .skip_while(|l| l.trim().is_empty())
+        .skip_while(|l| cwd(l))
         .skip_while(|l| l.trim().is_empty())
         .take_while(|l| !l.trim().is_empty())
         .copied()
@@ -2319,6 +2327,23 @@ mod tests {
         assert!(same_reset(r, r) && same_reset(r + Duration::days(1), r));
         assert!(same_reset(r + Duration::minutes(1), r));
         assert!(!same_reset(r + Duration::hours(3), r), "a new limit");
+    }
+
+    #[test]
+    fn a_devin_rate_limit_above_its_working_directory_line_is_blocked() {
+        // Devin 2026-12 draws the working directory between its last block and the box.
+        let s = " \u{25b2} Something went wrong\n   Reached free model rate limit. Upgrade to Max for higher limits, or switch to a different model. Your limit will reset in 49 minutes (at 15:01 UTC). Send a message to retry\n\n \u{25cf} ~/worktrees/app/dv-1\n────────────────────\n\u{276d} Ask Devin to build features, fix bugs, or work on your code\n────────────────────\nSWE-2.1 Medium \u{b7} bypass";
+        assert_eq!(
+            devin_screen(s, utc(14, 12)),
+            Some((AgentState::Blocked, Some(utc(15, 1)), true))
+        );
+        // The line alone is a pane at its prompt.
+        let idle =
+            " \u{25cf} /work/app/dv-1\n────────────────────\n\u{276d} \n────────────────────";
+        assert_eq!(
+            devin_screen(idle, utc(14, 12)),
+            Some((AgentState::Idle, None, false))
+        );
     }
 
     #[test]

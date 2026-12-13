@@ -869,6 +869,23 @@ pub(crate) fn quota_block_reason(
     kind: &str,
     now: DateTime<Utc>,
 ) -> Option<String> {
+    // Devin's free-model rate limit, read off one agent's screen, is the host's login: every
+    // devin there waits for its reset (#297). Another program's `rate_limit` is its turn's.
+    let limited = state
+        .agents
+        .iter()
+        .filter(|(_, a)| kind == "devin" && a.host == host && a.kind.as_deref() == Some(kind))
+        .filter_map(|(id, _)| state.signals.get(id))
+        .filter(|g| g.signal == "rate_limit")
+        .map(crate::stuck::recorded_reset)
+        .filter(|r| *r > now)
+        .max();
+    if let Some(until) = limited {
+        return Some(format!(
+            "{kind} rate limited until {} UTC",
+            until.format("%H:%M")
+        ));
+    }
     let q = state.quotas.get(&format!("{host}:{kind}"));
     if kind == "agy" && q.is_none() {
         return Some("no agy quota/login report on this host".into());
@@ -2314,13 +2331,20 @@ pub(crate) fn claude_ready(screen: &str) -> bool {
 /// an inline table keys the path whole, where a dotted `-c` key splits it at its dots. The table
 /// replaces codex's own `projects` for the run, so the path is keyed as given and as resolved:
 /// codex looks up its cwd, which is the real path when the given one runs through a symlink.
-fn codex_trust_args(worktree: &str) -> [String; 2] {
+/// An outdated codex also asks to update before its prompt, and the brief would wait on that
+/// dialog until the spawn times out: the check is off for the run.
+fn codex_start_args(worktree: &str) -> [String; 4] {
     let keys: BTreeSet<String> = [worktree.to_string(), crate::scan::real(worktree)].into();
     let table: Vec<String> = keys
         .into_iter()
         .map(|k| format!("{}={{trust_level=\"trusted\"}}", toml::Value::String(k)))
         .collect();
-    ["-c".into(), format!("projects={{{}}}", table.join(","))]
+    [
+        "-c".into(),
+        format!("projects={{{}}}", table.join(",")),
+        "-c".into(),
+        "check_for_update_on_startup=false".into(),
+    ]
 }
 
 /// An MCP server whose name, command, args or url holds one of these (any case) is a browser.
@@ -2918,7 +2942,7 @@ async fn run_spawn(
     .await
     .context("ctrl-c before agent.start")?;
     if prof.kind == "codex" {
-        prof.args.extend(codex_trust_args(&wt));
+        prof.args.extend(codex_start_args(&wt));
     }
     prof.args
         .extend(coordinator_name_args(&prof.kind, r.level, &prof.args));
@@ -4686,6 +4710,50 @@ host = ["rule-a", "rule-b"]
         mixed.exhausted = true;
         s.quotas.insert("h:agy".into(), mixed);
         assert_eq!(quota_block_reason(&s, "h", "agy", now), None);
+    }
+
+    #[test]
+    fn a_devin_rate_limit_blocks_devin_on_its_host_until_its_reset() {
+        let now = Utc::now();
+        let mut s = State::default();
+        let agent = |host: &str| crate::state::Agent {
+            host: host.into(),
+            kind: Some("devin".into()),
+            pane: None,
+            state: AgentState::Blocked,
+            since: now,
+            worked: None,
+            finished: None,
+            session: String::new(),
+            usage: None,
+        };
+        s.agents.insert("agent:h/s/dv-1".into(), agent("h"));
+        s.agents.insert("agent:g/s/dv-2".into(), agent("g"));
+        s.signals.insert(
+            "agent:h/s/dv-1".into(),
+            crate::state::Signal {
+                signal: "rate_limit".into(),
+                detail: Some("rate limit resets in 30 minutes (at 15:01 UTC)".into()),
+                program: "devin".into(),
+                since: now,
+            },
+        );
+        // The free-model limit is the host's login: every devin there waits for its reset.
+        let reason = quota_block_reason(&s, "h", "devin", now).unwrap();
+        assert!(reason.contains("devin rate limited"), "{reason}");
+        assert_eq!(quota_block_reason(&s, "g", "devin", now), None);
+        assert_eq!(quota_block_reason(&s, "h", "codex", now), None);
+        let after = now + chrono::Duration::minutes(31);
+        assert_eq!(quota_block_reason(&s, "h", "devin", after), None);
+        // Claude's 429 at a turn's end is that turn's, not the login's: claude spawns go on.
+        let mut claude = agent("h");
+        claude.kind = Some("claude".into());
+        s.agents.insert("agent:h/s/c-1".into(), claude);
+        let mut sig = s.signals["agent:h/s/dv-1"].clone();
+        sig.program = "claude".into();
+        sig.detail = None;
+        s.signals.insert("agent:h/s/c-1".into(), sig);
+        assert_eq!(quota_block_reason(&s, "h", "claude", now), None);
     }
 
     #[test]
@@ -7162,6 +7230,8 @@ profile = "devin"
                 args[2]
             );
         }
+        // An outdated codex asks to update before its prompt: the brief would wait on it.
+        assert_eq!(args[3..5], ["-c", "check_for_update_on_startup=false"]);
     }
 
     #[tokio::test]

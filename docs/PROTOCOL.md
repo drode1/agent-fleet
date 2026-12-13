@@ -517,9 +517,12 @@ retries with backoff instead of misreading events; replica sync and delivery kee
 - A Devin pane's screen overrides herdr's status, which stays `working` (or turns `done`) after a
   rate-limit notice while the pane waits at its input box. Each pass of the host's 5 s loop reads
   every Devin pane: the notice (`▲` … `rate limit` … `reset in N minutes (at HH:MM UTC)`) as the
-  last block above an idle box is `blocked` until the reset, with one `agent.signal` `rate_limit`
-  per episode whose `detail` names it; an idle box (`Ask Devin to build features` or empty, no
-  spinner), the reset past, is `idle`, so its pending tells are typed in; a spinner or `Guide Devin
+  last block above an idle box (past the working-directory line `● <path>` newer Devins draw
+  there) is `blocked` until the reset, with one `agent.signal` `rate_limit` per episode whose
+  `detail` names it. While that reset is ahead no devin spawn goes to that host (the limit is
+  its login's): a multi-profile rule takes its next profile, a fallback walk moves on, and an
+  explicit `--profile` is refused, as for an exhausted quota. Only Devin's signal does this. An idle box (`Ask Devin
+  to build features` or empty, no spinner), the reset past, is `idle`, so its pending tells are typed in; a spinner or `Guide Devin
   while it works` is `working`. Text typed in the box, or a dialog, leaves herdr's status alone; a block
   this loop set ends at its recorded reset even then. A countdown with no clock time counts from
   the first sighting (the signal's time), never from each read. A doorbell typed into such a pane
@@ -1644,7 +1647,9 @@ Every codex spawn is launched with `-c projects={"<worktree>"={trust_level="trus
 asks "Trust this folder?" in each directory its config does not list, and a fresh worktree never
 is, so the brief would land on the dialog. The override holds for that run only and replaces
 codex's `projects` table for it, so the path is keyed both as given and with symlinks resolved
-(codex looks up its real cwd); `~/.codex/config.toml` is not written. When an agent never goes
+(codex looks up its real cwd); `~/.codex/config.toml` is not written. It also carries `-c
+check_for_update_on_startup=false`: an outdated codex otherwise opens on its update prompt, and
+the brief waits on it until the spawn times out. When an agent never goes
 idle or done, or never takes the brief, the failed `spawn.result` ends with the last non-blank
 lines of the pane's visible screen.
 
@@ -1729,8 +1734,9 @@ never run. A profile at `cap`
 (live agents of the profile for this repo plus pending requests) has no seat: the spawn is
 refused, never moved to another profile. A profile whose kind's quota on the target host is
 exhausted — while a 100% window's reset is still ahead or the `exhausted` read is under 30 min
-old — passes to its `fallback`, unless `--profile` named it: an explicit profile is started as
-named or refused. Every step lands in `why`. The brief renders in one pass over the template: tokens
+old, or a devin profile on a host where a devin's recorded `rate_limit` reset is still ahead —
+passes to its `fallback`, unless `--profile` named it: an explicit profile is started as named
+or refused. Every step lands in `why`. The brief renders in one pass over the template: tokens
 NAME, KIND (the profile name), PROGRAM (the kind), SLUG, ISSUE, TITLE, BRANCH, SCOPE, HOST,
 LEVEL, LEAD (`coordinator` when the lead is the root coordinator, else the lead's agent id),
 HANDOFF (empty unless a handoff), the `[vars]` and `--set KEY=VALUE`; a value is
