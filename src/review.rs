@@ -212,7 +212,7 @@ pub(crate) fn reviewer_host(
     };
     let why = |h: &str| {
         format!(
-            "Claude Code would ask to trust {repo} on {h}, and the fleet never answers: the operator trusts it once there (start claude in the checkout and accept)"
+            "Claude Code would ask to trust {repo} on {h}, and the fleet never answers: the operator trusts it once there (start claude in a worktree of it and accept 'Yes, I trust this folder and its repository')"
         )
     };
     if let Some(pin) = pin {

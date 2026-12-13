@@ -2386,10 +2386,13 @@ fn agent_config(
     }
 }
 
-/// Whether Claude Code reading `config` (its `.claude.json`) starts in `dir` without asking
-/// "Is this a project you trust?": `dir` or a folder above it is trusted there
-/// (`hasTrustDialogAccepted`). Claude reads a worktree as its main checkout, so a repository's
-/// checkout stands for every worktree of it. A missing or unreadable config trusts nothing.
+/// Whether Claude Code reading `config` (its `.claude.json`) starts in a worktree of the checkout
+/// `dir` without asking "Is this a project you trust?": `dir` itself is trusted there
+/// (`hasTrustDialogAccepted`), under the path given or its real one. Claude takes the main
+/// checkout by its exact key only; a trusted folder above it counts for the checkout's own
+/// tree, never for a worktree elsewhere (Claude Code 2.1.346, #489). A worktree under a trusted
+/// folder of its own is trusted too, which this does not see: it may call such a repository
+/// untrusted, never the reverse. A missing or unreadable config trusts nothing.
 pub(crate) fn claude_trusts(config: &Path, dir: &Path) -> bool {
     let Some(v) = std::fs::read_to_string(config)
         .ok()
@@ -2401,7 +2404,6 @@ pub(crate) fn claude_trusts(config: &Path, dir: &Path) -> bool {
     [Some(dir), real.as_deref()]
         .into_iter()
         .flatten()
-        .flat_map(Path::ancestors)
         .any(|d| v["projects"][d.to_string_lossy().as_ref()]["hasTrustDialogAccepted"] == true)
 }
 
@@ -2569,7 +2571,7 @@ pub(crate) const HOOK_REVIEW_CAUSE: &str = "codex wants a hook reviewed before i
 
 /// Why Claude Code's folder-trust dialog holds an agent (#487): trusting a folder is the
 /// operator's decision, never the fleet's.
-pub(crate) const CLAUDE_TRUST_CAUSE: &str = "claude asks whether to trust this folder: the operator decides (start claude once in the repository's checkout on this host and accept), the fleet never answers";
+pub(crate) const CLAUDE_TRUST_CAUSE: &str = "claude asks whether to trust this folder: the operator decides (start claude once in a worktree of the repository on this host and accept 'Yes, I trust this folder and its repository'), the fleet never answers";
 
 /// Why codex's "Approaching rate limits" model-switch picker holds an agent (#385).
 pub(crate) const SWITCH_PICKER_CAUSE: &str = "codex asks to switch models before its rate limit";
@@ -6443,8 +6445,10 @@ profile = "devin"
     /// codex 0.172's first startup dialog for a new or changed hook (#368).
     const HOOKS_DIALOG: &str = "  Hooks need review\n\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n  enter confirm · esc skip\n";
 
-    /// #487: the repositories `host.health` reports Claude Code would ask to trust: a checkout
-    /// with no trusted folder at or above it, in the config the repo's claude profile reads.
+    /// #487, #489: the repositories `host.health` reports Claude Code would ask to trust: a
+    /// checkout not trusted under its own key, in the config the repo's claude profile reads. A
+    /// trusted folder above the checkout does not count: Claude walks up from the worktree, and
+    /// takes the main checkout only by its exact key (checked against Claude Code 2.1.346).
     #[test]
     fn claude_untrusted_lists_the_checkouts_claude_would_ask_about() {
         let t = tempfile::tempdir().unwrap();
@@ -6460,9 +6464,14 @@ profile = "devin"
         };
         let stock = "[profiles.p]\nkind = \"claude\"\nunset_env = [\"CLAUDE_CONFIG_DIR\"]\n";
         let co = |n: &str| t.path().join("projects").join(n);
+        // `o/real` is reached through a symlink.
+        std::fs::create_dir_all(t.path().join("disk/real")).unwrap();
+        std::fs::create_dir_all(co("")).unwrap();
+        std::os::unix::fs::symlink(t.path().join("disk/real"), co("real")).unwrap();
         let checkouts = BTreeMap::from([
-            ("o/above".to_string(), fleet(&co("above"), stock)),
-            ("o/under".to_string(), fleet(&co("under"), stock)),
+            ("o/parent".to_string(), fleet(&co("parent"), stock)),
+            ("o/exact".to_string(), fleet(&co("exact"), stock)),
+            ("o/real".to_string(), fleet(&co("real"), stock)),
             (
                 "o/asks".to_string(),
                 fleet(&t.path().join("else/asks"), stock),
@@ -6504,6 +6513,9 @@ profile = "devin"
             &home,
             &[
                 (t.path().join("projects"), true),
+                (co("exact"), true),
+                // Claude keys a checkout reached through a symlink by its real path.
+                (std::fs::canonicalize(co("real")).unwrap(), true),
                 (t.path().join("else/declined"), false),
             ],
         );
@@ -6511,13 +6523,13 @@ profile = "devin"
         let env = |v: &str| (v == "CLAUDE_CONFIG_DIR").then(|| other.clone().into_os_string());
         assert_eq!(
             claude_untrusted(&checkouts, None, &home, env),
-            ["o/asks", "o/cfgdir", "o/declined"],
-            "above, under: a trusted parent; devin: no claude profile; cfgdir: \
-             its pane reads $CLAUDE_CONFIG_DIR, which trusts nothing"
+            ["o/asks", "o/cfgdir", "o/declined", "o/parent"],
+            "exact, real: trusted under their own key; parent: only a folder above it is; devin: \
+             no claude profile; cfgdir: its pane reads $CLAUDE_CONFIG_DIR, which trusts nothing"
         );
         // A home with no config at all: claude asks everywhere.
         let bare = t.path().join("bare");
-        assert_eq!(claude_untrusted(&checkouts, None, &bare, |_| None).len(), 5);
+        assert_eq!(claude_untrusted(&checkouts, None, &bare, |_| None).len(), 6);
     }
 
     /// Claude Code 2.1's input box at rest, as a fresh pane shows it.
