@@ -379,13 +379,17 @@ impl SweepConfig {
 
 /// `[coordinator]` in the machine's fleet.toml: the root coordinator's own upkeep. The trigger
 /// is fleet-wide, not per project, so only the machine's file sets it; everything is off unless set.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct CoordinatorConfig {
     /// Context tokens at which the host tells the coordinator to rotate. Off when absent: the
     /// coordinator prompt still asks for a rotation at about 150k, but nothing enforces it.
     #[serde(default)]
     pub rotate_at_tokens: Option<u64>,
+    /// The model every coordinator session starts on (`--model`), by hand or by a rotation.
+    /// Absent: the program's own default, which the operator's settings may set to another.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 impl CoordinatorConfig {
@@ -519,15 +523,24 @@ pub fn lock_notify(dir: &Path) -> Result<BTreeMap<String, Vec<String>>> {
 /// The machine's coordinator rotation threshold in context tokens, when `[coordinator]`
 /// sets one; no fleet.toml or no section is off.
 pub fn coordinator_rotate_at_tokens(dir: &Path) -> Result<Option<u64>> {
+    Ok(coordinator_config(dir)?.rotate_at_tokens)
+}
+
+/// The machine's `[coordinator] model`, or none when unset or there is no fleet.toml.
+pub fn coordinator_model(dir: &Path) -> Result<Option<String>> {
+    Ok(coordinator_config(dir)?.model)
+}
+
+fn coordinator_config(dir: &Path) -> Result<CoordinatorConfig> {
     let p = dir.join("fleet.toml");
     let src = match std::fs::read_to_string(&p) {
         Ok(src) => src,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Default::default()),
         Err(e) => return Err(e).with_context(|| format!("read {}", p.display())),
     };
     let m: Machine = toml::from_str(&src).with_context(|| format!("{}", p.display()))?;
     m.coordinator.check()?;
-    Ok(m.coordinator.rotate_at_tokens)
+    Ok(m.coordinator)
 }
 
 /// The machine's coordinator tick configuration, or its default when there is no fleet.toml.
@@ -816,20 +829,25 @@ pub fn coordinator_argv(
     prompt_file: &Path,
     pane: Option<(&str, &str)>,
     opening: &str,
+    model: Option<&str>,
 ) -> Result<Vec<String>> {
     if program != "claude" {
         bail!("coordinator: `{program}` is not supported yet; only `claude` takes a system prompt");
     }
     let file = prompt_file.to_string_lossy();
     // The session's display name (#466): every coordinator session is `coordinator`.
-    let args = [
+    let mut args: Vec<String> = [
         "--name",
         "coordinator",
         "--append-system-prompt-file",
         &file,
-        opening,
     ]
-    .map(String::from);
+    .map(String::from)
+    .into();
+    if let Some(m) = model {
+        args.extend(["--model".into(), m.into()]);
+    }
+    args.push(opening.into());
     let mut argv: Vec<String> = match pane {
         Some((p, name)) => [
             "herdr", "agent", "start", name, "--kind", program, "--pane", p, "--",
@@ -961,6 +979,25 @@ mod tests {
         let n = lock_notify(d.path()).unwrap();
         assert_eq!(n.len(), 1);
         assert_eq!(n["mac-sim"], ["build-slot", "repo:o/r"]);
+    }
+
+    #[test]
+    fn the_coordinator_starts_on_the_model_the_machine_names() {
+        let dir = tempfile::tempdir().unwrap();
+        // Unset: claude's own default model, whatever the operator's settings say.
+        assert_eq!(coordinator_model(dir.path()).unwrap(), None);
+        std::fs::write(
+            dir.path().join("fleet.toml"),
+            "[coordinator]\nrotate_at_tokens = 400000\nmodel = \"opus\"\n",
+        )
+        .unwrap();
+        let model = coordinator_model(dir.path()).unwrap();
+        assert_eq!(model.as_deref(), Some("opus"));
+        let f = Path::new("/cfg/coordinator-prompt.md");
+        let a = coordinator_argv("claude", f, Some(("p1", "c")), "GO", model.as_deref()).unwrap();
+        assert_eq!(a[a.len() - 3..], ["--model", "opus", "GO"]);
+        let a = coordinator_argv("claude", f, None, "GO", None).unwrap();
+        assert!(!a.iter().any(|x| x == "--model"), "{a:?}");
     }
 
     #[test]
@@ -1370,7 +1407,7 @@ digest_sec = 0
     #[test]
     fn coordinator_argv_passes_the_prompt_by_file_and_in_a_pane_through_herdr() {
         let f = Path::new("/cfg/coordinator-prompt.md");
-        let a = coordinator_argv("claude", f, None, COORDINATOR_OPENING).unwrap();
+        let a = coordinator_argv("claude", f, None, COORDINATOR_OPENING, None).unwrap();
         // Every coordinator session is named `coordinator` (#466): /resume and the app list it so.
         let file = [
             "--name",
@@ -1381,7 +1418,7 @@ digest_sec = 0
         assert_eq!(a[0], "claude");
         assert_eq!(a[1..5], file);
         assert_eq!(a[5], COORDINATOR_OPENING);
-        let a = coordinator_argv("claude", f, Some(("p1", "coordinator")), "GO").unwrap();
+        let a = coordinator_argv("claude", f, Some(("p1", "coordinator")), "GO", None).unwrap();
         let head = [
             "herdr",
             "agent",
@@ -1396,11 +1433,11 @@ digest_sec = 0
         assert_eq!(a[..9], head);
         assert_eq!(a[9..13], file);
         assert_eq!(a[13..], ["GO"]);
-        assert!(coordinator_argv("codex", f, None, "GO").is_err());
+        assert!(coordinator_argv("codex", f, None, "GO", None).is_err());
         // herdr 0.9.5 refuses an agent argument with a newline (#402); tried live, it takes
         // quotes, backticks, `;` and spaces. No argument may carry one.
         for opening in [COORDINATOR_OPENING, crate::rotate::ROTATED_OPENING] {
-            let a = coordinator_argv("claude", f, Some(("p1", "c")), opening).unwrap();
+            let a = coordinator_argv("claude", f, Some(("p1", "c")), opening, None).unwrap();
             assert!(a.iter().all(|x| !x.contains('\n')), "{a:?}");
         }
     }

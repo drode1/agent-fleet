@@ -115,6 +115,9 @@ pub struct Waits {
     /// For the old session to leave the pane after `/exit`. Long: a doorbell's turn can still
     /// run first, and once `/exit` is queued, giving up would let it empty the pane later.
     pub exit: Duration,
+    /// Past `exit`, how long the swap still waits for a session with no exit dialog up to leave:
+    /// one that leaves later empties the pane, and the new session must start then.
+    pub gone: Duration,
     /// Between tries of the start.
     pub retry: Duration,
     /// For herdr to see the new session in a pane a try found busy with it.
@@ -127,6 +130,7 @@ pub struct Waits {
 
 pub const WAITS: Waits = Waits {
     exit: Duration::from_secs(60 * 60),
+    gone: Duration::from_secs(24 * 60 * 60),
     retry: Duration::from_secs(5),
     seen: Duration::from_secs(120),
     shell: Duration::from_secs(5 * 60),
@@ -137,7 +141,8 @@ const REST_TRIES: usize = 5;
 /// The detached second half, once `rotate` has returned: wait until the old session in `pane`
 /// ends its turn, ask it to `/exit`, wait for the pane's shell, run `start` there. The `lock`
 /// (the taken handover) becomes `.used` on success and the handover again on failure, so a
-/// retry finds it.
+/// retry finds it. A session still in the pane when the exit wait runs out is reported on
+/// `late` while the swap waits on.
 pub async fn finish(
     sock: &Path,
     pane: &str,
@@ -145,8 +150,9 @@ pub async fn finish(
     start: &[String],
     lock: &Path,
     w: &Waits,
+    late: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> Result<()> {
-    let done = swap(sock, pane, name, start, w).await;
+    let done = swap(sock, pane, name, start, w, late).await;
     let back = match &done {
         Ok(()) => lock.with_extension("used"),
         Err(_) => lock.with_extension(""),
@@ -163,9 +169,17 @@ pub async fn finish(
 
 /// Wait for the old session to leave `pane` after `/exit`, answering claude's "Background work
 /// is running" dialog once with option 1 (exit and stop tasks): the new session sets up its own
-/// schedule from its brief and handover.
-async fn leave(sock: &Path, pane: &str, w: &Waits) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + w.exit;
+/// schedule from its brief and handover. Past `w.exit` with no dialog up, the stall is said once
+/// on `late` and the wait goes on for `w.gone`: the session may still leave (13 Dec).
+async fn leave(
+    sock: &Path,
+    pane: &str,
+    w: &Waits,
+    late: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Result<()> {
+    let begun = tokio::time::Instant::now();
+    let (deadline, cap) = (begun + w.exit, begun + w.exit + w.gone);
+    let mut told = false;
     let mut answered = false;
     // The first failed screen read is logged; herdr is asked again every turn of the loop.
     let mut unread = false;
@@ -207,14 +221,36 @@ async fn leave(sock: &Path, pane: &str, w: &Waits) -> Result<()> {
                 Err(_) => {}
             }
         }
-        if tokio::time::Instant::now() >= deadline {
-            let why = failed.map(|e| format!("; herdr's last answer: {e}"));
-            bail!(
-                "the old session in {pane} did not leave after /exit; no new session started{}",
-                why.unwrap_or_default()
-            );
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            let why = failed
+                .as_ref()
+                .map(|e| format!("; herdr's last answer: {e}"));
+            let why = why.unwrap_or_default();
+            // A dialog it could not answer goes back to the old session, which keeps the role.
+            let dialog = matches!(screen(sock, pane).await, Ok(t) if exit_dialog(&t));
+            if dialog || now >= cap {
+                bail!(
+                    "the old session in {pane} did not leave after /exit; no new session started{why}"
+                );
+            }
+            if !told {
+                told = true;
+                if let Some(tx) = late {
+                    let _ = tx.send(format!(
+                        "the old session in {pane} did not leave within {} min of /exit{why}; the new session starts once it does (waiting up to {} h)",
+                        w.exit.as_secs() / 60,
+                        w.gone.as_secs() / 3600
+                    ));
+                }
+            }
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // Past the exit wait the session may take hours: look every retry, not ten times a second.
+        let pause = match told {
+            true => w.retry,
+            false => Duration::from_millis(100),
+        };
+        tokio::time::sleep(pause).await;
     }
 }
 
@@ -241,7 +277,14 @@ pub fn standing_leads(s: &State) -> Vec<String> {
         .collect()
 }
 
-async fn swap(sock: &Path, pane: &str, name: &str, start: &[String], w: &Waits) -> Result<()> {
+async fn swap(
+    sock: &Path,
+    pane: &str,
+    name: &str,
+    start: &[String],
+    w: &Waits,
+    late: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Result<()> {
     // A doorbell can start a turn between the wait and `/exit`: rest again until the session is
     // seen at rest, so `/exit` is not queued behind a long turn.
     let mut resting = false;
@@ -270,7 +313,7 @@ async fn swap(sock: &Path, pane: &str, name: &str, start: &[String], w: &Waits) 
     )
     .await
     .context("ask the old session to /exit; it is still the coordinator")?;
-    if let Err(e) = leave(sock, pane, w).await {
+    if let Err(e) = leave(sock, pane, w, late).await {
         // Leave the pane usable: a dialog still up would hold every later prompt.
         let (tail, esc) = match screen(sock, pane).await {
             Ok(t) => {
@@ -430,16 +473,17 @@ pub(crate) fn sh_quote(a: &str) -> String {
 /// Whether `screen` shows claude's "Background work is running" dialog, which `/exit` raises
 /// while a scheduled task or a background job lives. Its own lines, not the words in prose, and
 /// at the bottom of the screen: a copy quoted above the prompt (a tell, this issue) is not it.
+/// The footer's case changes between claude versions.
 fn exit_dialog(screen: &str) -> bool {
     let bottom = screen
         .lines()
         .rev()
         .filter(|l| !l.trim().is_empty())
         .take(3);
-    if !bottom
-        .into_iter()
-        .any(|l| l.trim() == "Enter to confirm · Esc to cancel")
-    {
+    if !bottom.into_iter().any(|l| {
+        l.trim()
+            .eq_ignore_ascii_case("Enter to confirm · Esc to cancel")
+    }) {
         return false;
     }
     let line = |want: &str| {
@@ -847,7 +891,7 @@ mod tests {
         };
         let (d, _fake, sock, start) = rig(named, 0).await;
         let lock = rotating_path(d.path());
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
             .await
             .unwrap();
         assert_eq!(starts(d.path()), 1);
@@ -857,7 +901,7 @@ mod tests {
     async fn the_started_pane_keeps_the_coordinators_name_so_its_tells_are_signed_by_it() {
         let (d, fake, sock, start) = rig(Pane::default(), 0).await;
         let lock = rotating_path(d.path());
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
             .await
             .unwrap();
         assert_eq!(
@@ -870,7 +914,7 @@ mod tests {
     async fn a_failed_start_after_the_old_session_left_is_at_shell_one_that_never_left_is_not() {
         let (d, _fake, sock, start) = rig(Pane::default(), 3).await;
         let lock = rotating_path(d.path());
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
             .await
             .unwrap_err();
         assert!(err.downcast_ref::<AtShell>().is_some(), "{err:#}");
@@ -884,7 +928,7 @@ mod tests {
             exit: Duration::from_millis(300),
             ..FAST
         };
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits)
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits, None)
             .await
             .unwrap_err();
         assert!(err.downcast_ref::<AtShell>().is_none(), "{err:#}");
@@ -1022,6 +1066,7 @@ mod tests {
 
     const FAST: Waits = Waits {
         exit: Duration::from_millis(1500),
+        gone: Duration::from_millis(1500),
         retry: Duration::from_millis(10),
         seen: Duration::from_millis(300),
         shell: Duration::from_secs(1),
@@ -1065,7 +1110,7 @@ mod tests {
     async fn a_start_herdr_timed_out_on_that_did_start_is_a_rotation_not_a_failure() {
         let (d, fake, sock, start) = rig_slow_start(Pane::default()).await;
         let lock = rotating_path(d.path());
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
             .await
             .unwrap();
         assert_eq!(starts(d.path()), 1, "no second start over a live session");
@@ -1085,7 +1130,7 @@ mod tests {
         };
         let (d, fake, sock, start) = rig_slow_start(slow).await;
         let lock = rotating_path(d.path());
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1105,7 +1150,7 @@ mod tests {
         };
         let (d, _fake, sock, start) = rig_slow_start(unseen).await;
         let lock = rotating_path(d.path());
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
             .await
             .unwrap_err();
         assert!(err.downcast_ref::<AtShell>().is_some(), "{err:#}");
@@ -1126,7 +1171,7 @@ mod tests {
         };
         let (d, _fake, sock, start) = rig_slow_start(blind).await;
         let lock = rotating_path(d.path());
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
             .await
             .unwrap_err()
             .to_string();
@@ -1157,7 +1202,7 @@ mod tests {
         );
         let start = vec!["sh".into(), "-c".into(), script];
         let lock = rotating_path(d.path());
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
             .await
             .unwrap();
         assert_eq!(starts(d.path()), 1, "started once, at the shell");
@@ -1174,7 +1219,7 @@ mod tests {
         };
         let (d, fake, sock, start) = rig_slow_start(unseen).await;
         let lock = rotating_path(d.path());
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
             .await
             .unwrap();
         let calls = fake.calls.lock().unwrap().clone();
@@ -1192,7 +1237,7 @@ mod tests {
         *fake.busy.lock().unwrap() = 1;
         let lock = rotating_path(d.path());
 
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
             .await
             .unwrap();
 
@@ -1225,7 +1270,7 @@ mod tests {
             exit: Duration::from_millis(300),
             ..FAST
         };
-        let err = format!("{:#}", leave(&sock, "w:1", &waits).await.unwrap_err());
+        let err = format!("{:#}", leave(&sock, "w:1", &waits, None).await.unwrap_err());
         assert!(err.contains("herdr's last answer"), "{err}");
         assert!(err.contains("try again"), "{err}");
     }
@@ -1242,7 +1287,7 @@ mod tests {
             exit: Duration::from_millis(300),
             ..FAST
         };
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits)
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits, None)
             .await
             .unwrap_err();
         assert!(err.to_string().contains("/exit"), "{err}");
@@ -1255,6 +1300,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_old_session_that_leaves_late_is_reported_then_replaced() {
+        // 13 Dec: the session stayed for hours past the exit wait, then left an empty pane.
+        let late = Pane {
+            leave_after: Mutex::new(40),
+            ..Pane::default()
+        };
+        let (d, _fake, sock, start) = rig(late, 0).await;
+        let lock = rotating_path(d.path());
+        let waits = Waits {
+            exit: Duration::from_millis(300),
+            gone: Duration::from_secs(30),
+            ..FAST
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        finish(
+            &sock,
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &waits,
+            Some(&tx),
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        let said = rx
+            .recv()
+            .await
+            .expect("the stall is reported while it lasts");
+        assert!(said.contains("did not leave"), "{said}");
+        assert!(rx.recv().await.is_none(), "once");
+        assert_eq!(
+            starts(d.path()),
+            1,
+            "the new session starts once the pane is free"
+        );
+        assert!(lock.with_extension("used").exists());
+    }
+
+    #[tokio::test]
     async fn the_background_work_dialog_is_answered_once_and_the_new_session_starts() {
         let dialog = Pane {
             dialog: true,
@@ -1264,7 +1350,7 @@ mod tests {
         *fake.leave_after.lock().unwrap() = 2;
         let lock = rotating_path(d.path());
 
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
             .await
             .unwrap();
 
@@ -1286,7 +1372,7 @@ mod tests {
             ..FAST
         };
 
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits)
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits, None)
             .await
             .unwrap_err();
 
@@ -1318,7 +1404,7 @@ mod tests {
             ..FAST
         };
 
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits)
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits, None)
             .await
             .unwrap_err();
 
@@ -1356,7 +1442,26 @@ mod tests {
             exit_dialog(&format!("{EXIT_DIALOG}\n\n")),
             "trailing blank rows"
         );
+        // Claude 2.1 of 13 Dec draws its footer in lower case: the swap missed it, the dialog
+        // stayed up for hours and the old session then left an empty pane.
+        let live = format!("{}\n{EXIT_DIALOG_LIVE}", "▔".repeat(40));
+        assert!(exit_dialog(&live) && exit_chosen(&live));
     }
+
+    /// The dialog as the 13 Dec rotation's screen showed it.
+    const EXIT_DIALOG_LIVE: &str = "\
+  Background work is running
+  The following will stop when you exit:
+
+  scheduled task · 7,27,47 * * * * · Coordinator tick: agent-fleet read, ps, doctor; r…
+  scheduled task · runs once in 18m · Devin limit on kir reset at 17:01. Check `agent-f…
+
+  ❯ 1. Exit and stop tasks
+    2. Move to background and exit
+    3. Stay
+
+  enter to confirm · esc to cancel
+";
 
     #[tokio::test]
     async fn a_reply_without_the_agent_is_not_an_empty_pane() {
@@ -1367,7 +1472,7 @@ mod tests {
         let (d, _fake, sock, start) = rig(bad, 0).await;
         let lock = rotating_path(d.path());
         assert!(
-            finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+            finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
                 .await
                 .is_err()
         );
@@ -1378,7 +1483,7 @@ mod tests {
     async fn a_failing_start_is_retried_then_reported_with_its_error() {
         let (d, _fake, sock, start) = rig(Pane::default(), 3).await;
         let lock = rotating_path(d.path());
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST)
+        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
             .await
             .unwrap_err()
             .to_string();

@@ -485,8 +485,14 @@ minutes old, any caller that does not hold the role, and a coordinator with no h
 (`agent-fleet adopt <pane> coordinator` names it). Then the coordinator ends its turn. Once
 it is idle it gets `/exit`, and a new session starts in the pane with the coordinator prompt plus
 the handover. If claude answers `/exit` with its "Background work is running" dialog (a scheduled
-task or a background job is alive), rotate picks option 1, exit and stop tasks: the tick probe runs
-outside the session, so there is no in-session schedule to rebuild. The role and the unread
+task or a background job is alive; its footer's case varies by claude version), rotate picks
+option 1, exit and stop tasks: the tick probe runs outside the session, so there is no in-session
+schedule to rebuild. An old session still in the pane an hour after `/exit` with no dialog up is
+reported at once (a `rotate.failed` and a `BLOCKED` tell to the standing leads), and the swap
+waits up to 24 h more: when that session leaves, the new one starts, as rotate exists to make
+sure a coordinator runs. `[coordinator] model` in the machine's fleet.toml is the model every
+coordinator session starts on (`--model`, by hand or by a rotation); unset, claude's own default,
+which the operator's settings may point elsewhere. The role and the unread
 tells belong to the name, so both carry over; the swap's
 progress goes to `coordinator-rotate.log` in the config dir. While a rotation runs, the handover
 is `coordinator-handover.md.rotating` and a second rotate is refused; once the swap is done it

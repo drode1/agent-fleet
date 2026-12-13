@@ -48,6 +48,8 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # [coordinator]                  # the root coordinator's own upkeep; only this machine file sets it
 # rotate_at_tokens = 150000      # context tokens at which the host tells the coordinator to rotate
 #                                # (once per claude session); off when absent
+# model = "opus"                 # the model every coordinator session starts on (--model);
+#                                # claude's own default when absent
 
 # [coordinator_tick]             # the scheduler-run probe that wakes the coordinator only on change
 # prs = true                     # include open PR state for every connected repository

@@ -1374,6 +1374,7 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
                 &setup::write_prompt(&dir, setup::PROMPT_FILE, &prompt)?,
                 pane.as_deref().map(|p| (p, COORDINATOR)),
                 setup::COORDINATOR_OPENING,
+                setup::coordinator_model(&dir)?.as_deref(),
             )?;
             if setup::registered(&dir)?.is_empty() {
                 eprintln!(
@@ -1602,15 +1603,80 @@ async fn main() -> Result<()> {
                         &file,
                         Some((pane, name)),
                         rotate::ROTATED_OPENING,
+                        setup::coordinator_model(&dir)?.as_deref(),
                     )?;
                     Ok((name, argv))
                 };
                 eprintln!("{now}: rotating {} in {pane}", me.id);
+                // #458: on the record, for `doctor` and the host's next nudge; told to `to`.
+                let report = async |reason: String, to: Vec<String>, over: bool| {
+                    eprintln!("agent-fleet: rotate: {reason}");
+                    let failed = Known::RotateFailed(event::RotateFailed {
+                        agent: me.id.clone(),
+                        reason: reason.clone(),
+                    });
+                    if let Err(w) = ctx
+                        .write(Envelope::new(me.clone(), &ctx.cli.project, failed))
+                        .await
+                    {
+                        eprintln!("agent-fleet: rotate: write rotate.failed: {w:#}");
+                    }
+                    let text = match over {
+                        true => format!(
+                            "coordinator rotate failed: {reason}. The handover is back at {}; log: {}",
+                            rotate::handover_path(&dir).display(),
+                            log_path.display()
+                        ),
+                        false => format!(
+                            "coordinator rotate stalled: {reason}. Look at the pane; log: {}",
+                            log_path.display()
+                        ),
+                    };
+                    for to in to {
+                        let body = Known::MsgSent(MsgSent {
+                            to: to.clone(),
+                            kind: "BLOCKED".into(),
+                            reference: "coordinator-rotate".into(),
+                            text: text.clone(),
+                            closes: Vec::new(),
+                            group: None,
+                        });
+                        if let Err(w) = ctx
+                            .write(Envelope::new(me.clone(), &ctx.cli.project, body))
+                            .await
+                        {
+                            eprintln!("agent-fleet: rotate: tell {to}: {w:#}");
+                        }
+                    }
+                };
                 let done = match prep() {
                     Ok((name, argv)) => {
-                        rotate::finish(&sock, pane, name, &argv, &lock, &rotate::WAITS)
+                        // A session stuck past the exit wait cannot read a tell: the standing
+                        // leads hear of it while the swap waits on.
+                        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                        let swap = async move {
+                            rotate::finish(
+                                &sock,
+                                pane,
+                                name,
+                                &argv,
+                                &lock,
+                                &rotate::WAITS,
+                                Some(&tx),
+                            )
                             .await
-                            .map(|()| name)
+                        };
+                        let stalls = async {
+                            while let Some(why) = rx.recv().await {
+                                let leads = match ctx.state().await {
+                                    Ok(s) => rotate::standing_leads(&s),
+                                    Err(_) => Vec::new(),
+                                };
+                                report(why, leads, false).await;
+                            }
+                        };
+                        let (done, ()) = tokio::join!(swap, stalls);
+                        done.map(|()| name)
                     }
                     Err(e) => {
                         if let Err(r) = std::fs::rename(&lock, rotate::handover_path(&dir)) {
@@ -1629,18 +1695,6 @@ async fn main() -> Result<()> {
                     }
                     Err(e) => e,
                 };
-                eprintln!("agent-fleet: rotate: {e:#}");
-                // #458: on the record, for `doctor` and the host's next nudge.
-                let failed = Known::RotateFailed(event::RotateFailed {
-                    agent: me.id.clone(),
-                    reason: format!("{e:#}"),
-                });
-                if let Err(w) = ctx
-                    .write(Envelope::new(me.clone(), &ctx.cli.project, failed))
-                    .await
-                {
-                    eprintln!("agent-fleet: rotate: write rotate.failed: {w:#}");
-                }
                 // The pane at its shell has no coordinator to read a tell: the standing leads
                 // hear of it (the log only, when none is up). Otherwise the old session still
                 // holds the role.
@@ -1648,27 +1702,7 @@ async fn main() -> Result<()> {
                     Some(_) => rotate::standing_leads(&ctx.state().await?),
                     None => vec![COORDINATOR.to_string()],
                 };
-                let text = format!(
-                    "coordinator rotate failed: {e:#}. The handover is back at {}; log: {}",
-                    rotate::handover_path(&dir).display(),
-                    log_path.display()
-                );
-                for to in to {
-                    let body = Known::MsgSent(MsgSent {
-                        to: to.clone(),
-                        kind: "BLOCKED".into(),
-                        reference: "coordinator-rotate".into(),
-                        text: text.clone(),
-                        closes: Vec::new(),
-                        group: None,
-                    });
-                    if let Err(w) = ctx
-                        .write(Envelope::new(me.clone(), &ctx.cli.project, body))
-                        .await
-                    {
-                        eprintln!("agent-fleet: rotate: tell {to}: {w:#}");
-                    }
-                }
+                report(format!("{e:#}"), to, true).await;
                 return Err(e);
             }
             let state = ctx.state().await?;
