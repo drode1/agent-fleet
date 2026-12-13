@@ -490,6 +490,7 @@ mod tests {
             machine: None,
             disk: None,
             repos: Vec::new(),
+            claude_untrusted: None,
             stats: Some(HostStats {
                 uptime_s,
                 ..Default::default()

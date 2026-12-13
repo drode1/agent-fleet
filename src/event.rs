@@ -397,6 +397,13 @@ pub struct HostHealth {
     /// tell whether another host can take a spawn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<String>,
+    /// Of those, the ones whose checkout Claude Code would ask to trust ("Is this a project you
+    /// trust?") for one of the repository's claude profiles: the fleet never answers it, so no
+    /// claude reviewer of that repository is placed on this host (#487). Sent by every host that
+    /// can read its config, empty or not: absent (an older host) proves nothing, so no reviewer
+    /// is moved there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_untrusted: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stats: Option<HostStats>,
     /// The commit the host's binary was built from; absent when built outside a git checkout.

@@ -3144,11 +3144,16 @@ impl Host {
             let cached = breakdown.lock().unwrap().clone();
             let agents = self.panes.lock().unwrap().len() as u32;
             let behind_since = *self.behind_since.lock().unwrap();
-            let repos = self
-                .cfg
-                .checkouts_now()
-                .map(|c| c.keys().cloned().collect())
-                .unwrap_or_default();
+            let checkouts = self.cfg.checkouts_now().unwrap_or_default();
+            let repos = checkouts.keys().cloned().collect();
+            let claude_untrusted = directories::BaseDirs::new().map(|b| {
+                crate::spawn::claude_untrusted(
+                    &checkouts,
+                    self.cfg.config_dir.as_deref(),
+                    b.home_dir(),
+                    |v| std::env::var_os(v),
+                )
+            });
             self.publish(self.presence(Known::HostHealth(Box::new(HostHealth {
                 host: self.cfg.host.clone(),
                 disk_free,
@@ -3161,6 +3166,7 @@ impl Host {
                     breakdown: cached.map(|(_, entries)| entries).unwrap_or_default(),
                 }),
                 repos,
+                claude_untrusted,
                 stats: Some(self.stats()),
                 commit: crate::update::COMMIT.map(str::to_string),
                 behind_since,
@@ -8091,6 +8097,7 @@ pub(crate) mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    claude_untrusted: None,
                     stats: None,
                     commit: None,
                     behind_since: None,

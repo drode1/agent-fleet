@@ -2189,8 +2189,17 @@ async fn brief_send(
             bail!("a blocking startup screen holds the agent");
         }
     }
+    // claude gets no key until its own input box shows (#487): not a known dialog's absence,
+    // which a new wording defeats, but the ready prompt's presence. Checked before every key.
+    let claude = kind == "claude";
+    if claude {
+        claude_ready_wait(sock, pane).await?;
+    }
     if prompt(30_000).await.is_ok() {
         return Ok(());
+    }
+    if claude {
+        claude_ready_wait(sock, pane).await?;
     }
     let _ = herdr_call(
         sock,
@@ -2200,6 +2209,9 @@ async fn brief_send(
     .await;
     if wait(&["working", "blocked"], 15_000).await.is_ok() {
         return Ok(());
+    }
+    if claude {
+        claude_ready_wait(sock, pane).await?;
     }
     prompt(30_000)
         .await
@@ -2246,6 +2258,55 @@ async fn screen_text(sock: &Path, pane: &str) -> Result<String> {
         .as_str()
         .map(str::to_string)
         .context("no read.text in herdr's reply")
+}
+
+/// How long claude may take to show its input box once herdr calls it idle or done, and how
+/// often the pane is read meanwhile.
+const CLAUDE_READY_WAIT: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 30_000 });
+const CLAUDE_READY_POLL: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 1000 });
+
+/// Wait for claude's own input box (`claude_ready`). Anything else, a dialog or not, is not
+/// ready: it fails the spawn with a cause, the trust dialog's when it shows
+/// (`blocking_screen`, a label only), and the caller adds the screen.
+async fn claude_ready_wait(sock: &Path, pane: &str) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + CLAUDE_READY_WAIT;
+    loop {
+        let screen = screen_text(sock, pane)
+            .await
+            .context("cannot read the screen before the brief")?;
+        if claude_ready(&screen) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!(
+                "{}",
+                blocking_screen(Some("claude"), &screen).unwrap_or(
+                    "claude never showed its input prompt: the operator decides what holds it"
+                )
+            );
+        }
+        tokio::time::sleep(CLAUDE_READY_POLL).await;
+    }
+}
+
+/// Claude Code's own input box, ready for a brief: its top edge (a rule of `─`, which may carry
+/// the session's `--name` near its end, as `──── coordinator ─`), a line starting with the
+/// prompt glyph right below it, and a plain rule further down (the box's bottom edge).
+pub(crate) fn claude_ready(screen: &str) -> bool {
+    let rule = |l: &str| {
+        let t = l.trim();
+        t.chars().count() >= 10 && t.chars().all(|c| c == '─')
+    };
+    let top = |l: &str| {
+        let t = l.trim();
+        t.starts_with(&"─".repeat(10)) && t.ends_with('─')
+    };
+    let lines: Vec<&str> = screen.lines().collect();
+    (1..lines.len()).any(|i| {
+        top(lines[i - 1])
+            && lines[i].trim_start().starts_with(['❯', '>'])
+            && lines[i + 1..].iter().any(|l| rule(l))
+    })
 }
 
 /// codex asks "Trust this folder?" in every directory its config does not list, and a fresh
@@ -2323,6 +2384,51 @@ fn agent_config(
         ),
         _ => None,
     }
+}
+
+/// Whether Claude Code reading `config` (its `.claude.json`) starts in `dir` without asking
+/// "Is this a project you trust?": `dir` or a folder above it is trusted there
+/// (`hasTrustDialogAccepted`). Claude reads a worktree as its main checkout, so a repository's
+/// checkout stands for every worktree of it. A missing or unreadable config trusts nothing.
+pub(crate) fn claude_trusts(config: &Path, dir: &Path) -> bool {
+    let Some(v) = std::fs::read_to_string(config)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+    else {
+        return false;
+    };
+    let real = std::fs::canonicalize(dir).ok();
+    [Some(dir), real.as_deref()]
+        .into_iter()
+        .flatten()
+        .flat_map(Path::ancestors)
+        .any(|d| v["projects"][d.to_string_lossy().as_ref()]["hasTrustDialogAccepted"] == true)
+}
+
+/// The repositories of `checkouts` (slug → checkout) that Claude Code would ask to trust for one
+/// of the repository's claude profiles, each read with the config its pane sees
+/// (`agent_config`). `host.health` reports them so no claude agent is placed there (#487).
+pub(crate) fn claude_untrusted(
+    checkouts: &BTreeMap<String, PathBuf>,
+    machine: Option<&Path>,
+    home: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<String> {
+    checkouts
+        .iter()
+        .filter(|(_, dir)| {
+            load_in(dir, machine).is_ok_and(|(cfg, _)| {
+                cfg.profiles
+                    .values()
+                    .filter(|p| p.kind == "claude")
+                    .any(|p| {
+                        agent_config("claude", &p.unset_env, home, &env)
+                            .is_some_and(|c| !claude_trusts(&c, dir))
+                    })
+            })
+        })
+        .map(|(slug, _)| slug.clone())
+        .collect()
 }
 
 /// Profile arguments that would undo `browser_off_args`: claude's MCP and Chrome switches, a
@@ -2461,15 +2567,21 @@ fn browser_off_args(kind: &str, config: &Path, wt: &str, scratch: &Path) -> Resu
 /// Why codex's unreviewed-hook startup screen blocks an agent (#368).
 pub(crate) const HOOK_REVIEW_CAUSE: &str = "codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or remove the hook)";
 
+/// Why Claude Code's folder-trust dialog holds an agent (#487): trusting a folder is the
+/// operator's decision, never the fleet's.
+pub(crate) const CLAUDE_TRUST_CAUSE: &str = "claude asks whether to trust this folder: the operator decides (start claude once in the repository's checkout on this host and accept), the fleet never answers";
+
 /// Why codex's "Approaching rate limits" model-switch picker holds an agent (#385).
 pub(crate) const SWITCH_PICKER_CAUSE: &str = "codex asks to switch models before its rate limit";
 
-/// Startup screens that hold an agent before its brief, beside the trust dialog above: for each
-/// entry, every phrase set must show together on one of the screen's last lines (case ignored),
-/// and its cause names who must act. Answering one is a security decision for the operator: the
-/// fleet never types into it — no brief, no `t`, no Enter.
-const BLOCKING_SCREENS: &[(&[&[&str]], &str)] = &[
+/// Startup screens that hold an agent before its brief: for each entry, the program it shows
+/// in, and every phrase set must show together on one of the screen's last lines (case
+/// ignored); its cause names who must act. Answering one is a security decision for the
+/// operator: the fleet never types into it — no brief, no `t`, no Enter. Claude's trust dialog
+/// is matched by its layout instead (`claude_trust_dialog`).
+const BLOCKING_SCREENS: &[(&str, &[&[&str]], &str)] = &[
     (
+        "codex",
         &[
             &["⚠", "hook", "review before"],
             &["t trust all", "enter review"],
@@ -2478,6 +2590,7 @@ const BLOCKING_SCREENS: &[(&[&[&str]], &str)] = &[
     ),
     // codex 0.172's first startup dialog for a new or changed hook.
     (
+        "codex",
         &[
             &["hooks need review"],
             &["trust all and continue"],
@@ -2488,23 +2601,53 @@ const BLOCKING_SCREENS: &[(&[&[&str]], &str)] = &[
 ];
 
 /// The cause of a known blocking startup screen on a `kind` agent's `screen`, if one shows.
-/// Every known screen is codex's: another program's pane quoting the words is never one.
+/// Each screen is one program's: another program's pane quoting the words is never one.
 pub(crate) fn blocking_screen(kind: Option<&str>, screen: &str) -> Option<&'static str> {
-    if kind != Some("codex") {
-        return None;
-    }
+    let kind = kind?;
     let lines: Vec<String> = screen.lines().map(str::to_lowercase).collect();
+    // Claude draws its trust dialog from the top of a fresh pane: on a tall one it sits above
+    // a run of blank rows, so the whole pane is read, the dialog anchored to its layout.
+    if kind == "claude" {
+        return claude_trust_dialog(&lines).then_some(CLAUDE_TRUST_CAUSE);
+    }
     let tail = &lines[lines.len().saturating_sub(15)..];
-    if switch_picker(tail) {
+    if kind == "codex" && switch_picker(tail) {
         return Some(SWITCH_PICKER_CAUSE);
     }
     BLOCKING_SCREENS
         .iter()
-        .find(|(sets, _)| {
-            sets.iter()
-                .all(|set| tail.iter().any(|l| set.iter().all(|p| l.contains(p))))
+        .find(|(k, sets, _)| {
+            *k == kind
+                && sets
+                    .iter()
+                    .all(|set| tail.iter().any(|l| set.iter().all(|p| l.contains(p))))
         })
-        .map(|(_, cause)| *cause)
+        .map(|(_, _, cause)| *cause)
+}
+
+/// Claude Code 2.1's folder-trust dialog (#487), in any of its forms: its labels change with
+/// the folder (a plain folder, a folder in a repository, a list of worktrees, settings that
+/// grant permissions or hooks), so it is matched by its shape. A "yes" and a "no" option, each a
+/// line of its own starting `yes, ` / `no, ` after the cursor and an optional `N. `; a line
+/// naming trust; and the dialog's own `Accessing workspace:` title or `enter to confirm` footer
+/// alone on a line. A brief or prose quoting the options lacks the title and footer.
+fn claude_trust_dialog(lines: &[String]) -> bool {
+    let options: Vec<&str> = lines
+        .iter()
+        .map(|l| {
+            let l = l.trim().trim_start_matches(['❯', '>']).trim_start();
+            match l.split_once(". ") {
+                Some((n, rest)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => rest,
+                _ => l,
+            }
+        })
+        .collect();
+    let option = |label: &str| options.iter().any(|o| o.starts_with(label));
+    let frame = lines.iter().any(|l| {
+        let l = l.trim();
+        l == "accessing workspace:" || l.starts_with("enter to confirm")
+    });
+    frame && lines.iter().any(|l| l.contains("trust")) && option("yes, ") && option("no, ")
 }
 
 /// codex 0.172's pre-limit model-switch picker (#385), a blocking screen too: its title alone on
@@ -4044,6 +4187,7 @@ profile = "devin"
             }),
             disk: None,
             repos: vec!["o/r".into()],
+            claude_untrusted: None,
             commit: None,
             behind_since: None,
             ts: Utc::now(),
@@ -4267,6 +4411,7 @@ digest_sec = 0
                 }],
             }),
             repos: vec!["o/r".into()],
+            claude_untrusted: None,
             commit: None,
             behind_since: None,
             ts: Utc::now(),
@@ -5017,7 +5162,9 @@ profile = ["devin", "codex", "agy"]
                         .push((m.clone(), req["params"].clone()));
                     let reply = {
                         let mut sc = f.script.lock().unwrap();
-                        let blank = json!({"result": {"type": "pane_read", "read": {"text": ""}}});
+                        // A ready claude input box: a spawn's screen reads show it unless scripted.
+                        let blank =
+                            json!({"result": {"type": "pane_read", "read": {"text": READY_BOX}}});
                         let q = sc.entry(m.clone()).or_insert_with(|| {
                             vec![if m == "pane.read" || m == "agent.read" {
                                 blank
@@ -6210,6 +6357,8 @@ profile = "devin"
                 "pane.send_keys",
                 "agent.start",
                 "agent.wait",
+                // A claude screen is read before the brief too (#487).
+                "pane.read",
                 "agent.prompt",
                 "pane.read"
             ]
@@ -6294,6 +6443,163 @@ profile = "devin"
     /// codex 0.172's first startup dialog for a new or changed hook (#368).
     const HOOKS_DIALOG: &str = "  Hooks need review\n\n  1 hook is new or changed.\n  Hooks can run outside the sandbox after you trust them.\n\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting (hooks won't run)\n\n  enter confirm · esc skip\n";
 
+    /// #487: the repositories `host.health` reports Claude Code would ask to trust: a checkout
+    /// with no trusted folder at or above it, in the config the repo's claude profile reads.
+    #[test]
+    fn claude_untrusted_lists_the_checkouts_claude_would_ask_about() {
+        let t = tempfile::tempdir().unwrap();
+        let (home, other) = (t.path().join("home"), t.path().join("cfgdir"));
+        let fleet = |dir: &Path, profile: &str| {
+            std::fs::create_dir_all(dir.join(".agent-fleet")).unwrap();
+            std::fs::write(
+                dir.join(".agent-fleet/fleet.toml"),
+                format!("session = \"s\"\nbrief = \"b.md\"\n{profile}[[rules]]\nprofile = \"p\"\n"),
+            )
+            .unwrap();
+            dir.to_path_buf()
+        };
+        let stock = "[profiles.p]\nkind = \"claude\"\nunset_env = [\"CLAUDE_CONFIG_DIR\"]\n";
+        let co = |n: &str| t.path().join("projects").join(n);
+        let checkouts = BTreeMap::from([
+            ("o/above".to_string(), fleet(&co("above"), stock)),
+            ("o/under".to_string(), fleet(&co("under"), stock)),
+            (
+                "o/asks".to_string(),
+                fleet(&t.path().join("else/asks"), stock),
+            ),
+            (
+                "o/declined".to_string(),
+                fleet(&t.path().join("else/declined"), stock),
+            ),
+            (
+                "o/devin".to_string(),
+                fleet(
+                    &t.path().join("else/devin"),
+                    "[profiles.p]\nkind = \"devin\"\n",
+                ),
+            ),
+            (
+                "o/cfgdir".to_string(),
+                fleet(&co("cfgdir"), "[profiles.p]\nkind = \"claude\"\n"),
+            ),
+        ]);
+        let trust = |cfg: &Path, dirs: &[(PathBuf, bool)]| {
+            let projects: serde_json::Map<String, Value> = dirs
+                .iter()
+                .map(|(d, ok)| {
+                    (
+                        d.to_string_lossy().into_owned(),
+                        json!({ "hasTrustDialogAccepted": ok }),
+                    )
+                })
+                .collect();
+            std::fs::create_dir_all(cfg).unwrap();
+            std::fs::write(
+                cfg.join(".claude.json"),
+                json!({ "projects": projects }).to_string(),
+            )
+            .unwrap();
+        };
+        trust(
+            &home,
+            &[
+                (t.path().join("projects"), true),
+                (t.path().join("else/declined"), false),
+            ],
+        );
+        trust(&other, &[]);
+        let env = |v: &str| (v == "CLAUDE_CONFIG_DIR").then(|| other.clone().into_os_string());
+        assert_eq!(
+            claude_untrusted(&checkouts, None, &home, env),
+            ["o/asks", "o/cfgdir", "o/declined"],
+            "above, under: a trusted parent; devin: no claude profile; cfgdir: \
+             its pane reads $CLAUDE_CONFIG_DIR, which trusts nothing"
+        );
+        // A home with no config at all: claude asks everywhere.
+        let bare = t.path().join("bare");
+        assert_eq!(claude_untrusted(&checkouts, None, &bare, |_| None).len(), 5);
+    }
+
+    /// Claude Code 2.1's input box at rest, as a fresh pane shows it.
+    const READY_BOX: &str = " ▐▛███▜▌   Claude Code v2.1\n\n────────────────────────\n❯ Try \"how do I log an error?\"\n────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
+
+    /// Claude Code 2.1's folder-trust dialog, as a fresh untrusted folder shows it (#487).
+    const CLAUDE_TRUST: &str = "────────\n Accessing workspace:\n\n /work/repo\n\n Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source\n project, or work from your team). If not, take a moment to review what's in this folder first.\n\n Claude Code'll be able to read, edit, and execute files here.\n\n Security guide\n\n ❯ No, exit\n   Yes, I trust this folder\n\n enter to confirm · esc to cancel\n";
+
+    #[test]
+    fn claudes_folder_trust_dialog_is_a_blocked_cause_for_the_operator() {
+        assert_eq!(
+            blocking_screen(Some("claude"), CLAUDE_TRUST),
+            Some(CLAUDE_TRUST_CAUSE)
+        );
+        // Another program's pane quoting it is prose; one phrase alone is no dialog.
+        assert_eq!(blocking_screen(Some("codex"), CLAUDE_TRUST), None);
+        assert_eq!(blocking_screen(None, CLAUDE_TRUST), None);
+        let half = "  the dialog says: Yes, I trust this folder\n❯ \n";
+        assert_eq!(blocking_screen(Some("claude"), half), None);
+        // A tall pane: Claude draws from the top, blank rows below. The whole pane is read.
+        let tall = format!("{CLAUDE_TRUST}{}", "\n".repeat(40));
+        assert_eq!(
+            blocking_screen(Some("claude"), &tall),
+            Some(CLAUDE_TRUST_CAUSE)
+        );
+        // Its other forms in Claude Code 2.1: a folder in a repository, numbered options, and
+        // the list of worktrees.
+        for (yes, no) in [
+            (
+                "❯ 1. Yes, I trust this folder and its repository",
+                "  2. No, exit",
+            ),
+            (
+                "  Yes, I trust this folder",
+                "❯ No, continue without trusting the repository",
+            ),
+            (
+                "❯ Yes, trust every listed worktree",
+                "  No, exit Claude Code",
+            ),
+            // Its "no" changes with what the folder's settings grant.
+            (
+                "  1. Yes, I trust this folder and its repository",
+                "❯ 2. No, continue without these permissions",
+            ),
+            (
+                "  Yes, I trust this folder",
+                "❯ No, continue without this folder's plugins and agent hooks",
+            ),
+        ] {
+            let screen = format!(" Accessing workspace:\n\n {yes}\n {no}\n\n enter to confirm\n");
+            assert_eq!(
+                blocking_screen(Some("claude"), &screen),
+                Some(CLAUDE_TRUST_CAUSE),
+                "{screen}"
+            );
+        }
+        // The title or the footer alone frames it; another yes/no select is no trust dialog.
+        let opts = " ❯ 1. Yes, I trust this folder\n   2. No, exit\n";
+        for frame in [
+            " Accessing workspace:\n",
+            " enter to confirm · esc to cancel\n",
+        ] {
+            let screen = format!("{frame}{opts}");
+            assert_eq!(
+                blocking_screen(Some("claude"), &screen),
+                Some(CLAUDE_TRUST_CAUSE),
+                "{screen}"
+            );
+        }
+        let select = " Do you want to proceed?\n ❯ 1. Yes, and don't ask again\n   2. No, tell Claude what to do\n enter to confirm · esc to cancel\n";
+        assert_eq!(blocking_screen(Some("claude"), select), None);
+        // A brief quoting the options as a numbered list, echoed with its lines: no title, no
+        // footer, so no dialog.
+        let listed =
+            "> Claude shows:\n  1. Yes, I trust this folder and its repository\n  2. No, exit\n";
+        assert_eq!(blocking_screen(Some("claude"), listed), None);
+        // A brief quoting both options is prose: neither stands alone on its line.
+        let quoted = "fix #487: the dialog shows ❯ No, exit / Yes, I trust this folder\nit offers \"Yes, I trust this folder\" and \"No, exit\"\n";
+        assert_eq!(blocking_screen(Some("claude"), quoted), None);
+    }
+
     #[test]
     fn only_a_known_startup_screen_blocks() {
         let codex = Some("codex");
@@ -6333,6 +6639,95 @@ profile = "devin"
 
     fn pane_read(text: &str) -> Value {
         json!({"result": {"type": "pane_read", "read": {"text": text}}})
+    }
+
+    /// #487: claude is ready only when its own input box shows; a dialog, a blank or any other
+    /// screen is not, whatever its wording.
+    #[test]
+    fn claude_is_ready_only_at_its_own_input_box() {
+        assert!(claude_ready(READY_BOX));
+        // A session started with `--name` (the root coordinator's) shows it in the top edge,
+        // as Claude Code 2.1.346 draws it.
+        let named = "                     ◐ medium · /effort\n──────────────────────────────────── coordinator ─\n❯ Try \"edit <filepath> to…\"\n────────────────────────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
+        assert!(claude_ready(named));
+        // A brief sitting pasted in the box: still the box.
+        let pasted = "──────────────\n❯ line one of the brief\n  line two\n──────────────\n";
+        assert!(claude_ready(pasted));
+        assert!(!claude_ready(CLAUDE_TRUST));
+        assert!(!claude_ready(""));
+        // A text line that only contains a rule is no top edge.
+        assert!(!claude_ready(
+            "  Pick one ──────────────\n❯ 1. Yes\n──────────────\n"
+        ));
+        // Text framed by rules, but no prompt glyph under the top one: no box.
+        assert!(!claude_ready(
+            "──────────────\n  Choose a theme\n──────────────\n"
+        ));
+        // A select under a rule, its cursor right below, but no bottom edge: no box.
+        assert!(!claude_ready(
+            "──────────────\n❯ 1. Yes, go ahead\n  2. No\n\n enter to confirm\n"
+        ));
+        assert!(!claude_ready(
+            "  Welcome! Please log in.\n ❯ 1. Claude account\n"
+        ));
+    }
+
+    /// #487: a screen that never shows claude's input box gets no key, whatever it says.
+    #[tokio::test]
+    async fn claude_gets_no_key_until_its_input_box_shows() {
+        let login = "  Select login method:\n ❯ 1. Claude account with subscription\n   2. Anthropic Console account\n";
+        let (calls, r) = program_spawn("claude", &[("pane.read", vec![pane_read(login)])]).await;
+        let e = r.error.unwrap();
+        assert!(e.starts_with("claude never showed its input prompt"), "{e}");
+        assert!(
+            e.contains("Select login method"),
+            "the screen rides along: {e}"
+        );
+        let names: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert!(!names.contains(&"agent.prompt"), "{names:?}");
+        assert!(!names.contains(&"agent.send_keys"), "{names:?}");
+        // A slow start: the box shows on a later read, and the brief goes.
+        let (calls, r) = program_spawn(
+            "claude",
+            &[("pane.read", vec![pane_read(""), pane_read(READY_BOX)])],
+        )
+        .await;
+        assert!(r.ok, "{r:?}");
+        assert!(calls.iter().any(|(m, _)| m == "agent.prompt"));
+        // The stall path re-checks: a dialog drawn after the first brief gets no Enter.
+        let (calls, r) = program_spawn(
+            "claude",
+            &[
+                ("agent.prompt", vec![err("agent_prompt_timeout")]),
+                (
+                    "pane.read",
+                    vec![pane_read(READY_BOX), pane_read(CLAUDE_TRUST)],
+                ),
+            ],
+        )
+        .await;
+        assert!(!r.ok);
+        let names: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(
+            names.iter().filter(|m| **m == "agent.prompt").count(),
+            1,
+            "{names:?}"
+        );
+        assert!(!names.contains(&"agent.send_keys"), "{names:?}");
+    }
+
+    /// #487: the brief never lands on Claude's folder-trust dialog, whose Enter would answer it.
+    #[tokio::test]
+    async fn claudes_trust_dialog_fails_the_spawn_before_the_brief_without_a_key() {
+        let (calls, r) =
+            program_spawn("claude", &[("pane.read", vec![pane_read(CLAUDE_TRUST)])]).await;
+        let e = r.error.unwrap();
+        assert!(!r.ok);
+        assert!(e.starts_with(CLAUDE_TRUST_CAUSE), "{e}");
+        let calls: Vec<&str> = calls.iter().map(|(m, _)| m.as_str()).collect();
+        assert!(!calls.contains(&"agent.prompt"), "{calls:?}");
+        assert!(!calls.contains(&"agent.send_keys"), "{calls:?}");
+        assert!(calls.contains(&"pane.close"), "{calls:?}");
     }
 
     #[tokio::test]
@@ -6635,13 +7030,23 @@ profile = "devin"
 
     /// A spawn of profile `codex` (kind codex) with `script`; the stub's calls and the result.
     async fn codex_spawn(script: &[(&str, Vec<Value>)]) -> (Vec<(String, Value)>, SpawnResult) {
+        program_spawn("codex", script).await
+    }
+
+    /// A spawn of profile `kind` (prefix `cx-`) against the stub, `script` after the worktree.
+    async fn program_spawn(
+        kind: &str,
+        script: &[(&str, Vec<Value>)],
+    ) -> (Vec<(String, Value)>, SpawnResult) {
         let dir = tempfile::tempdir().unwrap();
         let co = checkout(dir.path());
         let toml_path = co.join(".agent-fleet/fleet.toml");
         let body = std::fs::read_to_string(&toml_path).unwrap();
         std::fs::write(
             &toml_path,
-            format!("{body}\n[profiles.codex]\nkind = \"codex\"\nprefix = \"cx-\"\n"),
+            format!(
+                "{body}\n[profiles.codex]\nkind = \"{kind}\"\nprefix = \"cx-\"\nbrowser = true\n"
+            ),
         )
         .unwrap();
         let wt = co.join("wt");
@@ -7663,6 +8068,8 @@ profile = "devin"
                 "pane.send_keys",
                 "agent.start",
                 "agent.wait",
+                // A claude screen is read before the brief too (#487).
+                "pane.read",
                 "agent.prompt",
                 "pane.read"
             ]

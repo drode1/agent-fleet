@@ -39,6 +39,8 @@ struct ReviewConfig {
 #[derive(Debug, Clone, Default, Deserialize)]
 struct ReviewProfile {
     #[serde(default)]
+    kind: String,
+    #[serde(default)]
     review: Option<String>,
     #[serde(default)]
     prefix: String,
@@ -594,13 +596,32 @@ fn review_due(
             reviewer.map(|p| p.prefix.as_str()).unwrap_or_default(),
             sha8(sha)
         );
-        let host = reviewer
-            .and_then(|p| p.host.clone())
-            .unwrap_or_else(|| worker.request.host.clone());
-        let agent = format!("agent:{host}/{}/{name}", worker.request.session);
-        let candidate = ReviewDue::Waiting {
-            agent,
-            since: report.since,
+        // The host the worker's host will choose (`review::reviewer_host`), in the PR's
+        // repository when that host serves it, else in the worker's. With none, no reviewer
+        // starts: said at once, not after the READY's hour (#487).
+        let w = &worker.request;
+        let spawn_repo = state
+            .hosts
+            .get(&w.host)
+            .and_then(|h| h.repos.iter().find(|r| r.eq_ignore_ascii_case(repo)))
+            .unwrap_or(&w.repo);
+        let candidate = match crate::review::reviewer_host(
+            state,
+            (
+                reviewer.map(|p| p.kind.as_str()).unwrap_or_default(),
+                reviewer.and_then(|p| p.host.as_deref()),
+            ),
+            &w.host,
+            spawn_repo,
+            now,
+        ) {
+            Ok(host) => ReviewDue::Waiting {
+                agent: format!("agent:{host}/{}/{name}", w.session),
+                since: report.since,
+            },
+            Err(why) => ReviewDue::Gone {
+                why: format!("no reviewer host: {why}"),
+            },
         };
         let replace = match (&due, &candidate) {
             (None, _) => true,
@@ -2223,6 +2244,31 @@ esac
         assert!(e.contains("agent:h/s/s-rv7-01234567"), "{e}");
         assert!(e.contains("2m"), "{e}");
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    /// #487: a claude reviewer no host can take never starts, so the gate says so at once
+    /// instead of waiting the READY's hour on an agent that will not exist.
+    #[tokio::test]
+    async fn a_fresh_ready_whose_claude_reviewer_has_no_host_merges_with_the_missing_note() {
+        let (f, mut state) = worker_ready_state(
+            "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        );
+        let host = serde_json::json!({
+            "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/r"],
+            "claude_untrusted": ["o/r"], "ts": chrono::Utc::now(),
+        });
+        state
+            .hosts
+            .insert("h".into(), serde_json::from_value(host).unwrap());
+        let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(
+            said.iter().any(|l| l.contains("review missing")
+                && l.contains("no reviewer host")
+                && l.contains("trust o/r on h")),
+            "{said:?}"
+        );
+        assert!(f.calls().contains("pr merge"), "{}", f.calls());
     }
 
     #[tokio::test]

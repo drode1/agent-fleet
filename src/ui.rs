@@ -894,6 +894,7 @@ mod tests {
                 }),
                 disk: None,
                 repos: Vec::new(),
+                claude_untrusted: None,
                 commit: None,
                 behind_since: None,
                 ts: now,

@@ -74,7 +74,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `agent.seen` | agent, session (the id of the `agent.up` that opened it), state — the heartbeat of an agent already up in the same pane with the same program; one of any other session, or of an agent that is not up, changes nothing | | host |
 | | `agent.down` | agent, reason?, session? — one naming another session than the agent's current one changes nothing, so a late down of an older incarnation leaves the new one up; one naming none takes the agent down | | host |
 | | `agent.renamed` | agent, pane, from?, rule — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `session`: herdr restored an unnamed pane running the last session (`agent_session.value`) of a known agent that is not up elsewhere, kept per host in `sessions.json` in its data dir — a pane back at its shell holds no agent and is not `agent.up`; if it held a known agent the hub had up, by session or herdr name, that is reported once to its lead (the root coordinator's to every up domain lead) as a `BLOCKED` with the `herdr pane run` command that resumes it, nothing started; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`); written just before the `agent.up` (or, on a re-listing, `agent.seen`) that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
-| | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute) | | host |
+| | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, claude_untrusted[]? (sent, empty or not, by every host that can read its home; those of `repos` whose checkout Claude Code would ask to trust, "Is this a project you trust?", for one of the repository's claude profiles: no trusted folder at or above the checkout in the `.claude.json` that profile's pane reads; Claude reads a worktree as its main checkout), stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute) | | host |
 | | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd? (each scan) | | host |
 | | `agent.role` | agent, level? (`root-coordinator` `domain-lead` `implementation-lead` `implementer`; absent `level` removes the role), lead?, domain? | | agent, host |
 | machine | `worktree.state` | host, path, repo, branch?, head, unpushed, dirty, dirty_submodules? (of dirty, moved submodule pointers), files[] (only what still differs from the default branch), last_commit, in_main?, herdr? (a linked worktree under herdr's worktree directory: `[worktrees] directory` in its config, default `~/.herdr/worktrees`) (on change) | | host |
@@ -732,7 +732,7 @@ state, `doctor` puts it in the `hung`/`stalled` detail, and the push names it to
 | `context_full` | `agent.signal` `context_full` (the statusline wrapper at ≥ 90% context) or `compacting`. |
 | `error` | `agent.signal` `error`. |
 | `account` | `agent.signal` `account` — billing, hold or auth; no retry cures it. |
-| `permission` | `agent.signal` `permission`, or herdr reports `blocked`: a permission or trust prompt waits. Also a known blocking startup screen (codex's hook review) on a codex agent that never worked, in place of `waiting`, `unknown` or a plain `permission`: the one screen read that decides a cause; `detail` names who must act. A never-worked codex agent herdr reports `done` (its fresh screen) is read for it too. |
+| `permission` | `agent.signal` `permission`, or herdr reports `blocked`: a permission or trust prompt waits. Also a known blocking startup screen (codex's hook review, Claude's folder trust) on an agent of that program that never worked, in place of `waiting`, `unknown` or a plain `permission`: the one screen read that decides a cause; `detail` names who must act. A never-worked codex agent herdr reports `done` (its fresh screen) is read for it too. |
 | `resource` | its worktree holds or queues for a resource: "waiting for sim behind the e2e run, ~21m". A legitimate wait, never `hung` or `stalled`. |
 | `held` | its open task is deliberately held: an open `blocker.raised` (with `what`/`owner`/`unblocks_when`) or an unfinished `task.dep`. |
 | `waiting` | idle after it worked, no signal (finished, or asked something) — also `agent.signal` `idle`. |
@@ -1584,7 +1584,14 @@ last `msg.sent`, the reducer's `reports`, which keeps the tell's `ref`) naming `
 writes, once: `spawn.requested`, then (once the hub took it) `task.created` `task:<repo name>/<name>` titled `review <owner/repo>#<pr> at <sha8>`,
 and `task.assigned` to the reviewer with the worker's lead as lead. The spawn is for
 `<review prefix>rv<pr>-<sha8>` of the review profile, on that profile's `host` pin or the worker's
-host, in the PR's repository when it is connected on this host and its fleet.toml has the review
+host. A claude review profile never goes to a host whose last `host.health` lists the spawn's
+repository in `claude_untrusted`: the fleet never answers Claude's trust dialog. An unpinned one
+then goes to the live host (a `host.health` in the last 10 min) serving that repository under
+the same slug, sending `claude_untrusted` (a host that sends none proves nothing) and not
+listing it, with the freshest report; a pinned one, or one with no such host, starts nothing:
+the host logs why and tells the worker's lead `BLOCKED` once (the operator trusts the checkout
+once there, or pins the profile), and `merge` reports the review missing ("no reviewer host")
+at once rather than waiting the READY's hour. It is placed in the PR's repository when it is connected on this host and its fleet.toml has the review
 profile (that profile, prefix and `[idle]` then apply), else in the worker's (the brief
 then fetches the PR from `https://github.com/<owner/repo>.git`), with no issue (the worker keeps its task) and the worker's lead as lead. A `READY` older than
 1 h starts nothing; an existing task, agent or spawn of that name holds off a second one, so a
@@ -1631,17 +1638,27 @@ codex's `projects` table for it, so the path is keyed both as given and with sym
 idle or done, or never takes the brief, the failed `spawn.result` ends with the last non-blank
 lines of the pane's visible screen.
 
-A startup screen the fleet must never answer fails the spawn instead: codex's "Hooks need review"
+A startup screen the fleet must never answer fails the spawn instead: Claude Code's folder-trust
+dialog (`Yes, I trust this folder` / `No, exit`; cause `claude asks whether to trust this folder:
+the operator decides …`), codex's "Hooks need review"
 dialog (`2. Trust all and continue`) and its "1 hook needs review before it can run" screen
 (`t trust all · enter review`) are the operator's security decision. So is codex's
 "Approaching rate limits" model-switch picker (`Keep current model`): the fleet never picks a
 model for an agent.
-For a codex agent the host reads the pane once it is idle or done, before the brief, and again
+A claude agent gets no key (no brief, no Enter, no re-send) until its pane shows Claude's own
+input box: its top edge (a rule of `─`, which may carry the session's `--name` near its end), a line starting with the prompt glyph right below it, and a plain rule
+further down. The host reads the pane before each key, for up to 30 s once herdr calls the
+agent idle or done; any other screen, a dialog or not, fails the spawn with the screen. Its cause
+is Claude's trust dialog when that shows (matched by its shape, best effort: an option line
+starting `Yes, `, one starting `No, `, a line naming trust, and its `Accessing workspace:` title
+or a line starting `enter to confirm`), else `claude never showed its input prompt: the operator
+decides what holds it`. The label names the screen; the input box is the guard.
+For a codex or claude agent the host reads the pane once it is idle or done, before the brief, and again
 after it; a screen it cannot read before the brief fails the spawn too, since the brief might
 land on one. On such a screen it sends no brief and no key, and the failed `spawn.result` names the cause
 (`codex wants a hook reviewed before it runs: the operator decides (trust it in codex once, or
 remove the hook)`) and ends with the screen. The pane closes and the worktree retires as for
-any failed spawn. The known screens are one list in `src/spawn.rs`; the picker is matched on its own layout (its
+any failed spawn. codex's known screens are one list in `src/spawn.rs`, Claude's dialog is matched by its shape (`claude_trust_dialog`); the picker is matched on its own layout (its
 title alone on a line, then a numbered `Keep current model` option), so prose naming it is none.
 
 The machine's rules are `fleet.toml` and its brief in the instance's config directory: the user
@@ -1884,8 +1901,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    READY (under 1 h) at that sha from such a worker is there before its reviewer spawn. A PR
    comment by an owner, member or collaborator whose last line is `REVIEW: <sha or prefix>
    <n> findings` satisfies it, and merge prints `review at <sha8>: <n> findings`. A reviewer gone
-   without one does not block: its spawn failed, its agent was retired, or its task is terminal;
-   merge prints `review missing at <sha8>` with why. Otherwise the merge refuses, naming the
+   without one does not block: its spawn failed, its agent was retired, or its task is terminal,
+   or (a fresh READY with no spawn yet) no host may take its claude reviewer ("no reviewer
+   host", see Reviewer at READY); merge prints `review missing at <sha8>` with why. Otherwise the merge refuses, naming the
    reviewer agent and how long it has run. `--skip-review=<reason>` overrides; the reason is
    printed, carried on `merge.requested`/`merge.done`, and posted on the PR once the merge is
    issued. When the hub itself is unreadable the merge refuses (`cannot read the hub to check

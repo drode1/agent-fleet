@@ -215,6 +215,9 @@ pub struct Host {
     /// Repositories the host says it serves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub repos: Vec<String>,
+    /// Of those, the ones Claude Code would ask to trust there (#487); absent from an older host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_untrusted: Option<Vec<String>>,
     /// The commit its binary was built from, as its last `host.health` said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
@@ -2325,6 +2328,7 @@ impl State {
                         machine: d.machine.clone(),
                         disk: d.disk.clone(),
                         repos: d.repos.clone(),
+                        claude_untrusted: d.claude_untrusted.clone(),
                         commit: d.commit.clone(),
                         behind_since: d.behind_since,
                         ts,
@@ -8118,6 +8122,7 @@ mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    claude_untrusted: None,
                     commit: None,
                     behind_since: None,
                     stats: uptime_s.map(|u| HostStats {
@@ -8206,6 +8211,7 @@ mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    claude_untrusted: None,
                     commit: Some(commit.into()),
                     behind_since: None,
                     stats: None,
@@ -8252,6 +8258,7 @@ mod tests {
                     machine: None,
                     disk: None,
                     repos: Vec::new(),
+                    claude_untrusted: None,
                     commit: Some("aaa".into()),
                     behind_since: None,
                     stats: None,
@@ -8303,6 +8310,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                claude_untrusted: None,
                 commit: None,
                 behind_since: None,
                 stats: None,
@@ -8317,6 +8325,7 @@ mod tests {
             machine: None,
             disk: None,
             repos: Vec::new(),
+            claude_untrusted: None,
             commit: Some(commit.into()),
             behind_since: None,
             ts: now,
@@ -8386,6 +8395,7 @@ mod tests {
                 machine: None,
                 disk: None,
                 repos: Vec::new(),
+                claude_untrusted: None,
                 commit: Some("aaa".into()),
                 behind_since: None,
                 stats: None,
@@ -8452,6 +8462,7 @@ mod tests {
                 }],
             }),
             repos: vec!["o/r".into()],
+            claude_untrusted: None,
             stats: None,
             commit: Some("abc".into()),
             behind_since: None,
