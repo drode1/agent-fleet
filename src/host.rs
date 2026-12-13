@@ -7803,7 +7803,7 @@ pub(crate) mod tests {
             root,
             &json!({
                 "session_id": "sess-1",
-                "context_window": { "used_percentage": 74.5, "context_window_size": 200_000 }
+                "context_window": { "current_usage": { "cache_read_input_tokens": 149000 } }
             }),
         );
         let mut warned = false;
@@ -7814,7 +7814,7 @@ pub(crate) mod tests {
             root,
             &json!({
                 "session_id": "sess-1",
-                "context_window": { "used_percentage": 75.5, "context_window_size": 200_000 }
+                "context_window": { "current_usage": { "cache_read_input_tokens": 151000 } }
             }),
         );
         host.rotate_once(&mut warned).await;
@@ -7861,7 +7861,7 @@ pub(crate) mod tests {
             root,
             &json!({
                 "session_id": "sess-2",
-                "context_window": { "used_percentage": 76.0, "context_window_size": 200_000 }
+                "context_window": { "current_usage": { "cache_read_input_tokens": 152000 } }
             }),
         );
         host.rotate_once(&mut warned).await;
@@ -7898,7 +7898,7 @@ pub(crate) mod tests {
                 root,
                 &json!({
                     "session_id": session,
-                    "context_window": { "used_percentage": pct, "context_window_size": 200_000 }
+                    "context_window": { "current_usage": { "cache_read_input_tokens": (pct * 2000.0) as u64 } }
                 }),
             )
         };
@@ -7949,7 +7949,7 @@ pub(crate) mod tests {
             root,
             &json!({
                 "session_id": "sess-1",
-                "context_window": { "used_percentage": 95.0, "context_window_size": 200_000 }
+                "context_window": { "current_usage": { "cache_read_input_tokens": 190000 } }
             }),
         );
         let lock = crate::rotate::rotating_path(&cfgdir);
@@ -7980,7 +7980,7 @@ pub(crate) mod tests {
             root,
             &json!({
                 "session_id": "sess-1",
-                "context_window": { "used_percentage": 95.0, "context_window_size": 200_000 }
+                "context_window": { "current_usage": { "cache_read_input_tokens": 190000 } }
             }),
         );
         host.rotate_once(&mut false).await;

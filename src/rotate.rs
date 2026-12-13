@@ -511,14 +511,21 @@ fn context_file(data_dir: &Path, agent: &str) -> PathBuf {
         .join(format!("{}.json", safe_name(agent)))
 }
 
-/// The context window's live size in a statusline input: its used percentage of the window.
-/// `total_input_tokens` is the session's cumulative input, not this — a long session passes any
-/// threshold with a small live context. Before the first response the percentage is null, which
-/// is "no data", as is a zero.
+/// The context window's live size in a statusline input: the last request's input
+/// (`current_usage`: uncached, cache-written and cache-read input tokens). `used_percentage` is
+/// not a share of `context_window_size` (18 with a 1M window at 70k tokens, Claude Code 2.1.346,
+/// #458), and `total_input_tokens` is the session's cumulative input; neither is read. Before
+/// the first response `current_usage` is null, which is "no data", as is a zero.
 pub fn context_tokens(input: &Value) -> Option<u64> {
-    let pct = input["context_window"]["used_percentage"].as_f64()?;
-    let size = input["context_window"]["context_window_size"].as_u64()?;
-    let tokens = (pct * size as f64 / 100.0) as u64;
+    let u = input["context_window"]["current_usage"].as_object()?;
+    let tokens: u64 = [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .filter_map(|k| u.get(*k).and_then(Value::as_u64))
+    .sum();
     (tokens > 0).then_some(tokens)
 }
 
@@ -1429,16 +1436,47 @@ mod tests {
         s
     }
 
-    /// A statusline input at `pct` of a 200k window, dropped as the agent's snapshot.
+    /// A statusline input whose last request read `pct` of 200k tokens, dropped as the agent's
+    /// snapshot.
     fn snapshot(dir: &Path, agent: &str, session: &str, pct: f64) {
         store_context(
             dir,
             agent,
             &json!({
                 "session_id": session,
-                "context_window": { "used_percentage": pct, "context_window_size": 200_000 }
+                "context_window": { "current_usage": { "cache_read_input_tokens": (pct * 2000.0) as u64 } }
             }),
         );
+    }
+
+    /// #458: Claude Code 2.1.346's statusline input for an Opus session with a 1M window, one
+    /// reply in. `used_percentage` (18) is not a share of `context_window_size`: 18% of 1M is
+    /// 180k, but the live context is the last request's input, 70517 tokens. Reading the
+    /// percentage nudged a coordinator at "300000 tokens" whose context held 123k.
+    #[test]
+    fn the_context_size_is_the_last_requests_input_not_the_percentage() {
+        let input = json!({
+            "session_id": "sess-1",
+            "context_window": {
+                "total_input_tokens": 70517,
+                "total_output_tokens": 146,
+                "context_window_size": 1_000_000,
+                "current_usage": {
+                    "input_tokens": 2,
+                    "output_tokens": 146,
+                    "cache_creation_input_tokens": 70515,
+                    "cache_read_input_tokens": 0
+                },
+                "used_percentage": 18,
+                "remaining_percentage": 82
+            }
+        });
+        assert_eq!(context_tokens(&input), Some(70_517));
+        // Before the first reply `current_usage` is null: no data, whatever the percentage.
+        let first = json!({
+            "context_window": { "current_usage": null, "used_percentage": 0, "context_window_size": 1_000_000 }
+        });
+        assert_eq!(context_tokens(&first), None);
     }
 
     #[test]
@@ -1446,15 +1484,15 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         snapshot(d.path(), "agent:h/s/coordinator", "sess-1", 75.5);
         let snap = read_context(d.path(), "agent:h/s/coordinator").unwrap();
-        assert_eq!(snap.tokens, 151_000, "75.5% of a 200k window");
+        assert_eq!(snap.tokens, 151_000);
         assert_eq!(snap.session, "sess-1");
-        // No first response yet (a null percentage) stores nothing.
+        // No first response yet (no usage) stores nothing.
         store_context(
             d.path(),
             "agent:h/s/lead",
             &json!({
                 "session_id": "sess-2",
-                "context_window": { "used_percentage": null, "context_window_size": 200_000 }
+                "context_window": { "current_usage": null, "used_percentage": 40 }
             }),
         );
         assert!(read_context(d.path(), "agent:h/s/lead").is_none());
