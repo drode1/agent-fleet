@@ -167,7 +167,15 @@ fn clean_pointer(wt: &Path, line: &str, reviewer: bool) -> bool {
 /// For a `reviewer` a HEAD its remote advertises counts as on it too: a PR head fetched from
 /// `pull/<n>/head` sits under no `refs/remotes`. The remote is asked only when that decides it.
 fn pushed_clean(inner: &Path, reviewer: bool) -> bool {
-    const AHEAD: [&str; 5] = ["rev-list", "--count", "--all", "--not", "--remotes"];
+    // `--reflog`: a commit only a reflog holds is lost with the checkout too (#519, #520).
+    const AHEAD: [&str; 6] = [
+        "rev-list",
+        "--count",
+        "--all",
+        "--reflog",
+        "--not",
+        "--remotes",
+    ];
     let none = |a: &[&str]| git(inner, a).is_some_and(|n| n.trim() == "0");
     status(inner).is_some_and(|s| s.trim().is_empty())
         && (none(&AHEAD)

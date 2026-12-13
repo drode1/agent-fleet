@@ -984,8 +984,15 @@ the host re-reads it each minute.
   file keeps it), its submodules are pushed, and HEAD is on a remote ref or is the head of a
   merged or closed PR (`gh api repos/<slug>/commits/<sha>/pulls`, 20 s at most; a
   squash-merged PR's head is on no branch once the branch is deleted; a lookup that fails
-  keeps the tree as `unpushed; PR lookup failed: <why>`). `git worktree remove` without
-  `--force` removes it; a kept tree is a `kept` line with why. A sweep is due daily, under
+  keeps the tree as `unpushed; PR lookup failed: <why>`). Right before the removal the proof
+  is read again: HEAD unchanged, `status --porcelain --ignore-submodules=none
+  --untracked-files=normal` empty, and every repository `--force` would delete with the tree:
+  the git dirs under its own `modules/` (nested and deinited submodules too) and every `.git`
+  at any depth below its root (an embedded `.git/` directory, or a gitfile and the git dir it
+  names). Each holds no commit that is not on a remote (stash and reflogs included), each
+  checked-out one has a clean status with untracked files shown; anything unreadable keeps it. Then `git worktree remove` removes
+  it, with one `--force` only when it has submodules (git refuses any such tree otherwise;
+  never two, which would also take a locked tree); a kept tree is a `kept` line with why. A sweep is due daily, under
   disk pressure at most every 30 min, and 6 h after a successful retire on this host (when
   the retired agent's trees can be idle) unless a sweep ran since, also at most every 30 min.
 - Every filesystem the fleet writes to (#515): beside the host's own disk figure, each scan
