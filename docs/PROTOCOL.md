@@ -971,6 +971,23 @@ the host re-reads it each minute.
   kept extra tree is never the only copy of its work: unpushed commits and uncommitted
   changes leave first as two fixed-name patches under `retired-patches`, and the kept line
   names them.
+- Orphan trees (#424, #226): a due sweep removes a linked worktree of a connected repo that
+  sits under the Claude scratch root, or, outside it, one with a **detached** HEAD and fleet
+  evidence: it sits under a temp root (`/tmp`, `/var/tmp`, the temp dir, the cache root), or
+  its directory name matches the machine's `[sweep] detached_tree_globs` (default none; `*`
+  any run of characters; only `*`, or a `/`, is refused), e.g. `["merge-gate.*", "*-check.*"]`.
+  A tree on a branch outside the scratch root, a detached checkout with no such evidence (a
+  person's `git worktree add ../w origin/main`), a tree under herdr's worktree dir, a spawn's
+  tree, and one attributed to or marked for a live agent are never candidates. A candidate goes
+  only when its root, `.git`, HEAD, index and reflog are untouched for 6 h, nothing has it
+  open, no rebase or bisect is stopped in it, `git status --porcelain` is empty (an untracked
+  file keeps it), its submodules are pushed, and HEAD is on a remote ref or is the head of a
+  merged or closed PR (`gh api repos/<slug>/commits/<sha>/pulls`, 20 s at most; a
+  squash-merged PR's head is on no branch once the branch is deleted; a lookup that fails
+  keeps the tree as `unpushed; PR lookup failed: <why>`). `git worktree remove` without
+  `--force` removes it; a kept tree is a `kept` line with why. A sweep is due daily, under
+  disk pressure at most every 30 min, and 6 h after a successful retire on this host (when
+  the retired agent's trees can be idle) unless a sweep ran since, also at most every 30 min.
 - `[sweep] clean` (a connected repo's `.agent-fleet/fleet.toml` as committed on its default
   branch, `origin/HEAD`; #430): the repo's own cleanup argv, e.g. `["./dev", "clean",
   "--yes"]`. On a disk-pressure sweep, at most once per 30-minute interval, the host runs it in

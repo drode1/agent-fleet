@@ -295,6 +295,10 @@ pub struct SweepConfig {
     /// the tree (#438): `<n>d` or `<n>h`, at least 1h.
     #[serde(default = "default_dead_tree_after")]
     pub dead_tree_after: String,
+    /// Directory names of detached check trees the orphan sweep may take outside the scratch
+    /// and temp roots (#226), e.g. `merge-gate.*`; `*` matches any run of characters.
+    #[serde(default)]
+    pub detached_tree_globs: Vec<String>,
 }
 
 fn default_target_cache_free_gb() -> f64 {
@@ -321,6 +325,7 @@ impl Default for SweepConfig {
             target_cache_globs: default_target_cache_globs(),
             clean: Vec::new(),
             dead_tree_after: default_dead_tree_after(),
+            detached_tree_globs: Vec::new(),
         }
     }
 }
@@ -335,6 +340,11 @@ impl SweepConfig {
             // A glob of only `*` would name every cache there is, `/` a path outside the root.
             if g.contains('/') || g.chars().all(|c| c == '*') {
                 bail!("sweep.target_cache_globs {g:?}: a name with some literal text, no `/`");
+            }
+        }
+        for g in &self.detached_tree_globs {
+            if g.contains('/') || g.chars().all(|c| c == '*') {
+                bail!("sweep.detached_tree_globs {g:?}: a name with some literal text, no `/`");
             }
         }
         if self.clean.iter().any(|w| w.is_empty()) {
@@ -1087,6 +1097,8 @@ digest_sec = 0
             "dead_tree_after = \"30m\"",
             "target_cache_globs = [\"*\"]",
             "target_cache_globs = [\"../x-*\"]",
+            "detached_tree_globs = [\"*\"]",
+            "detached_tree_globs = [\"a/b-*\"]",
         ] {
             put(&format!("[sweep]\n{bad}\n"));
             assert!(sweep_config(dir.path()).is_err(), "{bad}");

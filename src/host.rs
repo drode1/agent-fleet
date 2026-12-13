@@ -1847,7 +1847,15 @@ impl Host {
                     .is_ok_and(|c| c.short_on_disk(h.disk_free, h.disk_total))
         });
         let now = Utc::now().timestamp();
-        let why = sw.schedule.due(disk, now, &self.cfg.data_dir);
+        // The newest retire this host answered: its leftovers are swept soon, not next day.
+        let retired = state
+            .retires
+            .values()
+            .filter(|r| r.request.host == self.cfg.host)
+            .filter(|r| r.result.as_ref().is_some_and(|x| x.ok))
+            .map(|r| r.since.timestamp())
+            .max();
+        let why = sw.schedule.due(disk, retired, now, &self.cfg.data_dir);
         if gone.is_empty() && why.is_none() {
             return;
         }
@@ -1943,6 +1951,19 @@ impl Host {
             ),
             transcript_roots,
             transcript_claimed,
+            // herdr's and every spawn's trees are never orphans, however their HEAD stands:
+            // a lead's tree may be detached (#226).
+            not_orphans: herdr_root,
+            spawn_trees: spawned_trees
+                .iter()
+                .cloned()
+                .chain(
+                    state
+                        .spawns
+                        .values()
+                        .filter_map(|s| s.request.worktree.as_deref().map(scan::real)),
+                )
+                .collect(),
         };
         let host = self.clone();
         sw.job = Some(tokio::spawn(async move { host.run_sweep(job).await }));
@@ -2015,14 +2036,37 @@ impl Host {
                     made.push((t, repo.clone()));
                 }
             }
+            // Temp roots, canonical: a detached checkout there is disposable (#226).
+            let temp: Vec<PathBuf> = [
+                std::env::temp_dir(),
+                PathBuf::from("/tmp"),
+                PathBuf::from("/var/tmp"),
+            ]
+            .into_iter()
+            .chain(cache.clone())
+            .map(|r| PathBuf::from(scan::real(&r.to_string_lossy())))
+            .collect();
+            let globs = job
+                .target_cfg
+                .as_ref()
+                .map(|c| c.detached_tree_globs.clone())
+                .unwrap_or_default();
+            let trees = crate::sweep::orphan_candidates(
+                &trees,
+                Path::new(&scan::real(&job.scratch.to_string_lossy())),
+                &temp,
+                &globs,
+                job.not_orphans.as_deref(),
+                &job.spawn_trees,
+            );
             let mut rep = crate::sweep::sweep_orphans(
                 &trees,
-                &job.scratch,
                 &job.attr,
                 &job.live,
                 &job.live_names,
                 cache.as_deref(),
                 probe,
+                crate::sweep::real_pr_head,
             )
             .await;
             // What the target-cache sweep keeps is told once, like a retired agent's kept tree:
@@ -5266,6 +5310,10 @@ struct SweepJob {
     transcript_roots: Vec<PathBuf>,
     /// Folder names a live agent's tree still claims — never leftovers (#443).
     transcript_claimed: HashSet<String>,
+    /// herdr's worktree dir: no tree under it is an orphan (#226).
+    not_orphans: Option<String>,
+    /// Every spawn's tree, requested or made, canonical: never an orphan (#226).
+    spawn_trees: HashSet<String>,
 }
 
 /// What a sweep task found, applied by the next scan.
