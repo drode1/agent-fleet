@@ -81,10 +81,11 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #   handoff_min minutes a spawned agent has to reach `working` before its lead is told (default 5)
 #   host        pin this profile to one host; strict unless an explicit --host overrides it.
 #               A handoff keeps the old worktree, so a profile pinned elsewhere cannot take it
-#   browser     true = the agent keeps its browser tools; default false: claude starts with
-#               --no-chrome and only the non-browser servers of its .claude.json
-#               (--strict-mcp-config), codex with each browser server of its config.toml
-#               disabled; other kinds as is. Without it, args may not set those switches
+#   browser     default true: the agent keeps its browser tools (Claude in Chrome, browser MCP
+#               servers). false: claude starts with --no-chrome and only the non-browser
+#               servers of its .claude.json (--strict-mcp-config), codex with each browser
+#               server of its config.toml disabled; other kinds as is. With false, args may
+#               not set those switches
 #
 # The chain below is devin → sonnet → haiku → codex → agy: the implementer a quota-out or a
 # handoff steps down to. opus stands aside — nothing substitutes for it but itself.

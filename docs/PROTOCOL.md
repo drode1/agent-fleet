@@ -1818,8 +1818,8 @@ incremental build then leaves its codegen units' `.o` files in `target/debug/dep
 the old ones (measured: 512 more per build; one worktree's `target/` reached 20.6 GB, ~90% stale
 objects). With `packed` the count stays flat; a rebuild after a one-line edit took 12–16 s instead
 of 3 s. A final
-checked ctrl-c immediately precedes `agent.start`; before it, a profile without
-`browser = true` drops the program's browser tools (Browser tools below). `agent.start` retries `agent_pane_busy` for 10 tries
+checked ctrl-c immediately precedes `agent.start`; before it, a profile with
+`browser = false` drops the program's browser tools (Browser tools below). `agent.start` retries `agent_pane_busy` for 10 tries
 2 s apart. The brief goes out the way that
 works: `agent.wait` for `idle` or `done` (2 min; herdr reports codex's fresh home screen as
 `done`, never `idle`), `agent.prompt` waiting for working|blocked|done (30 s), one Enter and a wait
@@ -1854,9 +1854,11 @@ request that failed does not block a retry.
 
 ### Browser tools
 
-A spawned agent would inherit every MCP server of the operator's agent config, browser ones
-included, and open tabs in the operator's own Chrome nobody can attribute. A profile's
-`browser` key, default `false`, decides. With `browser = false` the host, before `agent.start`:
+A spawned agent inherits every MCP server of the operator's agent config, browser ones
+included: workers read dashboards and consoles in the operator's own Chrome. A profile's
+`browser` key, default `true`, decides; `false` is for a profile with a reason to keep its agents
+out of the browser (their tabs are not attributed). With `browser = false` the host, before
+`agent.start`:
 
 - **claude**: reads the servers claude would load from its `.claude.json` (user scope, and the
   local scope of the agent's worktree; local wins a name), drops every browser server, writes
@@ -1878,10 +1880,11 @@ it, else `~/.claude.json` and `~/.codex/config.toml`. A browser server is one wh
 the operator's Chrome), in any case; the host logs the dropped ones by name. A config file
 that exists but does not parse, or a host with no home or scratch dir, fails the spawn rather
 than starting the agent with no servers at all; a missing file is no servers. A profile
-without `browser = true` may not pass the switches the host sets (claude's `--mcp-config`,
+with `browser = false` may not pass the switches the host sets (claude's `--mcp-config`,
 `--strict-mcp-config`, `--chrome`, `--no-chrome`; a codex `mcp_servers` override): fleet.toml
 fails to load, naming the profile. For claude and codex the brief ends with the line
-`browser tools: off (profile)`. `browser = true` starts the agent as before, with no line.
+`browser tools: off (profile)`. `browser = true`, the default, starts the agent unchanged, with
+no line.
 
 ## Merging
 

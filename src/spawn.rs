@@ -255,9 +255,9 @@ pub struct Profile {
     #[serde(default)]
     pub host: Option<String>,
     /// Browser tools for the agent: its program's browser MCP servers (`BROWSER_MCP`) and, for
-    /// claude, Claude in Chrome. Off by default: a worker that drives the operator's own Chrome
-    /// opens tabs nobody can attribute.
-    #[serde(default)]
+    /// claude, Claude in Chrome. On by default: workers read dashboards in the operator's
+    /// Chrome. `false` drops them for a profile that has a reason to.
+    #[serde(default = "browser_on")]
     pub browser: bool,
     /// For a worker that cannot run review subagents: at its `READY <slug>#<pr> ... <sha>` the
     /// host spawns one reviewer of this profile for that PR and sha (`review::due`).
@@ -2345,6 +2345,10 @@ fn codex_start_args(worktree: &str) -> [String; 4] {
         "-c".into(),
         "check_for_update_on_startup=false".into(),
     ]
+}
+
+fn browser_on() -> bool {
+    true
 }
 
 /// An MCP server whose name, command, args or url holds one of these (any case) is a browser.
@@ -5526,22 +5530,24 @@ profile = ["devin", "codex", "agy"]
             let src = format!(
                 "session = \"s\"\nbrief = \"b.md\"\n[profiles.p]\nkind = \"{kind}\"\nargs = {args}\n[[rules]]\nprofile = \"p\"\n"
             );
-            let e = cfg(&src).unwrap_err().to_string();
+            let off = src.replace("[profiles.p]\n", "[profiles.p]\nbrowser = false\n");
+            let e = cfg(&off).unwrap_err().to_string();
             assert!(e.contains("set browser = true"), "{kind} {args}: {e}");
-            let on = src.replace("[profiles.p]\n", "[profiles.p]\nbrowser = true\n");
             assert!(
-                cfg(&on).is_ok(),
+                cfg(&src).is_ok(),
                 "{kind} {args}: a browser profile chooses its own"
             );
         }
     }
 
     #[test]
-    fn browser_is_a_profile_key_off_by_default() {
+    fn browser_is_a_profile_key_on_by_default() {
+        // Workers read the operator's dashboards in Chrome: off only where a profile says so.
         let c = cfg(CFG).unwrap();
-        assert!(c.profiles.values().all(|p| !p.browser));
-        let on = cfg(&CFG.replace("[profiles.devin]", "[profiles.devin]\nbrowser = true")).unwrap();
-        assert!(on.profiles["devin"].browser);
+        assert!(c.profiles.values().all(|p| p.browser));
+        let off =
+            cfg(&CFG.replace("[profiles.devin]", "[profiles.devin]\nbrowser = false")).unwrap();
+        assert!(!off.profiles["devin"].browser);
     }
 
     #[test]
@@ -8193,25 +8199,14 @@ profile = "devin"
             .1
             .clone();
         assert_eq!(start["kind"], "claude");
-        let mcp = crate::tmpdir::base().unwrap().join("s/s-7/mcp.json");
         assert_eq!(
             start["args"],
-            json!([
-                "--model",
-                "sonnet",
-                "--no-chrome",
-                "--strict-mcp-config",
-                "--mcp-config",
-                mcp
-            ]),
-            "a profile without `browser` starts claude without browser tools"
+            json!(["--model", "sonnet"]),
+            "a profile without `browser` starts claude with its browser tools"
         );
         let prompt = &got.iter().find(|(m, _)| m == "agent.prompt").unwrap().1;
         assert!(
-            prompt["text"]
-                .as_str()
-                .unwrap()
-                .ends_with("\n\nbrowser tools: off (profile)"),
+            !prompt["text"].as_str().unwrap().contains(BROWSER_OFF_NOTE),
             "{prompt}"
         );
         let text = got
