@@ -1,7 +1,8 @@
 //! An independent reviewer at READY (#369), for a worker that cannot run review subagents: a
 //! profile's `review = "<profile>"` makes its agent's `READY <owner/repo>#<pr> ... <sha>` spawn one
-//! reviewer of that profile for the PR at that sha, in the worker's own worktree on its host
-//! (#569): no new tree, no new build. The reviewer posts one PR comment ending
+//! reviewer of that profile for the PR at that sha. It borrows the worker's own worktree when
+//! that tree can hold the PR (#569), and otherwise gets a fresh worktree of the PR head (#616).
+//! The reviewer posts one PR comment ending
 //! `REVIEW: <sha> <n findings>` (never a `VERDICT`), writes the durable `review.posted`, marks
 //! its task done and tells the worker's lead `DONE`; the lead still decides and merges, and
 //! `auto_retire` retires it.
@@ -21,13 +22,13 @@ use crate::state::State;
 pub const GENERIC: &str = "\
 You are @@NAME@@, an independent reviewer: you review pull request @@SLUG@@#@@PR@@ at commit @@SHA@@, opened by @@WORKER@@, and change nothing. Your lead is @@LEAD@@.
 
-You work in @@WORKER@@'s own worktree, which is theirs: they may still be working in it.
+@@TREE@@
 
 1. `git rev-parse HEAD` must print @@SHA@@. If it prints anything else, post one PR comment saying `not reviewed: HEAD of the tree is <what it printed>, not @@SHA8@@` (no `REVIEW:` line), `agent-fleet tell @@LEAD@@ BLOCKED @@SLUG@@#@@PR@@ \"HEAD is <what it printed>, not @@SHA8@@: not reviewed\"`, and stop with your task left open: the lead decides.
 2. Read the PR (`gh pr view @@PR@@ -R @@SLUG@@`), the issue it closes, and the repository's rules (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, whichever exist).
 3. Review the commit, not the working files: `git diff <merge base> @@SHA@@` and `git show @@SHA@@:<path>`. Check correctness, tests, what the issue asks, the repository's rules. Build and run tests only while `git status --porcelain` prints nothing (they reuse the tree's own build output); otherwise say in your comment that they were not run because the tree had uncommitted changes.
 4. Post ONE comment on the PR: the findings ranked, most severe first, each with file:line, what is wrong and why. Its last line is exactly `REVIEW: @@SHA@@ <n findings>`.
-5. Never write a `VERDICT`, never push, never merge: the lead decides. Never check out, switch, commit, stash, reset or edit anything in this tree; leave `git status` as you found it.
+5. Never write a `VERDICT`, never push, never merge: the lead decides.
 6. `agent-fleet task done @@TASK@@`, then `agent-fleet tell @@LEAD@@ DONE @@SLUG@@#@@PR@@ \"review at @@SHA8@@: <n> findings\"`, and stop.
 ";
 
@@ -115,8 +116,8 @@ pub(crate) fn reviewer_name(
 }
 
 /// Whether `sp` is a reviewer that works in its author's tree (#569), or a handoff of one
-/// (`replaces`, followed back through the fold): the tree is the author's, never the
-/// reviewer's to retire or to be counted against.
+/// (`replaces`, followed back through the fold): that borrowed tree is the author's, never the
+/// reviewer's to retire or to be counted against. A fresh reviewer owns its own tree (#616).
 pub fn borrowed(s: &State, sp: &crate::state::Spawn) -> bool {
     let mut at = sp;
     loop {
@@ -418,34 +419,78 @@ pub fn due(
     out
 }
 
-/// The host a reviewer of `prof` goes to: the worker's, where its tree is (#569). A profile
-/// pinned to another host cannot review there. Claude Code asks "Is this a project you trust?"
-/// in a checkout it was never told to trust, and the fleet never answers (#487): a claude
-/// reviewer goes only where the worker host's last `host.health` does not list `repo` in
+/// Where a reviewer goes, and whether it borrows the author's worktree.
+pub(crate) struct Placement {
+    pub host: String,
+    /// True when the reviewer gets a fresh worktree of its own; false when it borrows the author's.
+    pub fresh: bool,
+}
+
+/// The host and tree a reviewer of `prof` gets. The reviewer borrows the author's tree on the
+/// author's host (#569) only when that tree can hold the PR: same repository, no host pin. A pin
+/// elsewhere, or a PR of another repository (a submodule's, say), instead gives the reviewer its
+/// own fresh worktree on the pinned or author's host (#616). Claude Code asks "Is this a project
+/// you trust?" in a checkout it was never told to trust, and the fleet never answers (#487): a
+/// claude reviewer goes only where the target host's last `host.health` does not list `repo` in
 /// `claude_untrusted`.
-pub(crate) fn reviewer_host(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reviewer_place(
     s: &State,
     (kind, pin): (&str, Option<&str>),
     worker_host: &str,
-    repo: &str,
-) -> Result<String, String> {
-    if let Some(pin) = pin.filter(|p| *p != worker_host) {
-        return Err(format!(
-            "the review profile is pinned to {pin}, and the worker's tree is on {worker_host}"
-        ));
+    worker_repo: &str,
+    pr_repo: &str,
+    checkout_repo: &str,
+    tree: bool,
+    worker: &str,
+) -> Result<Placement, String> {
+    let pinned = pin.filter(|p| *p != worker_host);
+    let host = pinned.unwrap_or(worker_host).to_string();
+    let fresh = pinned.is_some() || !pr_repo.eq_ignore_ascii_case(worker_repo);
+    if !fresh && !tree {
+        return Err(format!("{worker} has no worktree of its own to review in"));
+    }
+    // A pinned spawn runs nowhere but its pin. Before writing it, the pin must be known here
+    // and must connect the checkout the request will name; otherwise that host can only fail it.
+    if pinned.is_some() {
+        let Some(report) = s.hosts.get(&host) else {
+            return Err(format!(
+                "the review profile is pinned to {host}, and {host} has not reported its repositories"
+            ));
+        };
+        if !report.repos.iter().any(|r| r == checkout_repo) {
+            return Err(format!(
+                "the review profile is pinned to {host}, and {host} does not connect {checkout_repo}"
+            ));
+        }
     }
     // Slugs compare exactly: the target host finds its checkout by the request's spelling.
     let asks = kind == "claude"
         && s.hosts
-            .get(worker_host)
+            .get(&host)
             .and_then(|x| x.claude_untrusted.as_ref())
-            .is_some_and(|u| u.iter().any(|r| r == repo));
+            .is_some_and(|u| u.iter().any(|r| r == checkout_repo));
     if asks {
         return Err(format!(
-            "Claude Code would ask to trust {repo} on {worker_host}, and the fleet never answers: the operator trusts it once there (start claude in a worktree of it and accept 'Yes, I trust this folder and its repository')"
+            "Claude Code would ask to trust {checkout_repo} on {host}, and the fleet never answers: the operator trusts it once there (start claude in a worktree of it and accept 'Yes, I trust this folder and its repository')"
         ));
     }
-    Ok(worker_host.to_string())
+    Ok(Placement { host, fresh })
+}
+
+/// The worktree paragraph of a reviewer's brief.
+fn tree_brief(fresh: bool, worker: &str, remote: &str, pr: u64, sha: &str, branch: &str) -> String {
+    if fresh {
+        format!(
+            "You work in your own fresh worktree, not {worker}'s.\n\nBefore reviewing, run `git fetch {remote} pull/{pr}/head && git checkout --detach {sha}`. Before closing your task, restore the worktree with `git checkout {branch} && git submodule update --init --recursive`; `git status --short` must print nothing. If instructions below describe the author's tree or forbid every checkout, they were written for a borrowed tree; this paragraph wins for those two commands."
+        )
+    } else {
+        format!(
+            "You work in {worker}'s own worktree, which is theirs: they may still be working in it.
+
+Never check out, switch, commit, stash, reset or edit anything in this tree; leave `git status` as you found it."
+        )
+    }
 }
 
 /// Who hears about `worker`'s review: its current lead, else the READY's, else the coordinator.
@@ -466,10 +511,30 @@ fn want(
 ) -> Result<Want, Skip> {
     let worker = w.id.as_str();
     let repo = &repos[&w.repo];
-    // The reviewer's spawn is in the worker's repository, whose fleet.toml names `rv`.
-    let (spawn_repo, cfg) = (w.repo.clone(), &repo.cfg);
-    let remote = "origin".to_string();
-    let prof = &cfg.profiles[rv];
+    // A fresh reviewer's worktree is in the PR's repository when this host has it with the
+    // review profile (the spawn reads the profile, and `auto_retire` its `[idle]`, from there),
+    // else in the worker's, fetching the PR from its repository. Slugs compare as GitHub's do.
+    let at = repos
+        .iter()
+        .find(|(k, r)| k.eq_ignore_ascii_case(slug) && r.cfg.profiles.contains_key(rv));
+    let (mut spawn_repo, mut cfg) = match at {
+        Some((k, r)) => (k.clone(), &r.cfg),
+        None => (w.repo.clone(), &repo.cfg),
+    };
+    let mut prof = cfg.profiles[rv].clone();
+    // The preference above is for the writing host's checkout. A pinned reviewer runs on its
+    // pin instead; when that host connects the worker's repository but not the PR's, the fresh
+    // worktree belongs in the repository it can actually open and fetches the pull ref there.
+    if let Some(pin) = prof.host.as_deref().filter(|p| *p != w.host)
+        && spawn_repo != w.repo
+        && let Some(report) = s.hosts.get(pin)
+        && !report.repos.iter().any(|r| r == &spawn_repo)
+        && report.repos.iter().any(|r| r == &w.repo)
+    {
+        spawn_repo = w.repo.clone();
+        cfg = &repo.cfg;
+        prof = cfg.profiles[rv].clone();
+    }
     let sha8 = &sha[..sha.len().min(8)];
     let name = reviewer_name(s, &prof.prefix, worker, slug, pr, sha);
     if let Some(why) = name_problem(&name) {
@@ -481,19 +546,33 @@ fn want(
         tell: Some(lead.clone()),
         pr: None,
     };
-    // The author's tree holds the PR's commit only when the PR is in the tree's repository.
-    if !slug.eq_ignore_ascii_case(&w.repo) {
-        return Err(skip(format!(
-            "the PR is in {slug}, and {worker}'s tree is of {}: it cannot be reviewed there",
-            w.repo
-        )));
-    }
-    let (tree, branch) = w
-        .tree
-        .clone()
-        .ok_or_else(|| skip(format!("{worker} has no worktree of its own to review in")))?;
-    let host =
-        reviewer_host(s, (&prof.kind, prof.host.as_deref()), &w.host, &spawn_repo).map_err(skip)?;
+    let place = reviewer_place(
+        s,
+        (&prof.kind, prof.host.as_deref()),
+        &w.host,
+        &w.repo,
+        slug,
+        &spawn_repo,
+        w.tree.is_some(),
+        worker,
+    )
+    .map_err(skip)?;
+    let (tree, branch) = if place.fresh {
+        (None, name.clone())
+    } else {
+        let (tree, branch) = w
+            .tree
+            .clone()
+            .ok_or_else(|| skip(format!("{worker} has no worktree of its own to review in")))?;
+        (Some(tree), branch)
+    };
+    let host = place.host;
+    let remote = if slug.eq_ignore_ascii_case(&spawn_repo) {
+        "origin".to_string()
+    } else {
+        format!("https://github.com/{slug}.git")
+    };
+    let tree_brief = tree_brief(place.fresh, worker, &remote, pr, sha, &branch);
     let agent = format!("agent:{host}/{}/{name}", w.session);
     let task = format!("task:{}/{name}", task_project(&spawn_repo));
     let mut vals = repo.cfg.vars.clone();
@@ -507,11 +586,24 @@ fn want(
         ("WORKER", worker),
         ("LEAD", &lead),
         ("TASK", &task),
+        ("TREE", tree_brief.as_str()),
     ] {
         vals.insert(k.into(), v.into());
     }
-    let brief = render(repo.brief.as_deref().unwrap_or(GENERIC), &vals)
+    let template = repo.brief.as_deref().unwrap_or(GENERIC);
+    let brief = render(template, &vals)
         .map_err(|e| Skip::from(format!("reviewer brief for {slug}#{pr}: {e:#}")))?;
+    // A custom brief written before @@TREE@@ existed still describes the borrowed-tree case; in a
+    // fresh tree it must first learn how to reach the PR's commit.
+    let brief = if place.fresh && !template.contains("@@TREE@@") {
+        format!(
+            "{tree_brief}
+
+{brief}"
+        )
+    } else {
+        brief
+    };
     // The evidence command is protocol, not house style: even a repository's custom
     // review_brief must write it before closing the task.
     let brief = format!(
@@ -537,7 +629,7 @@ After posting the review comment and before closing the task, record its evidenc
             brief,
             level: Some(Level::Implementer),
             lead: Some(lead),
-            worktree: Some(tree),
+            worktree: tree,
             in_place: false,
             replaces: None,
             expect: None,
@@ -1160,28 +1252,140 @@ mod tests {
         assert_eq!(got(&s, &codex).remove(0).unwrap().request.host, "h");
         health(&mut s, "h", &["o/r"], &[]);
         assert_eq!(got(&s, TOML).remove(0).unwrap().request.host, "h");
-        // Pinned to another host: the author's tree is not there.
+        // Pinned to another host: the reviewer gets its own fresh tree there (#616).
         let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h2\"");
-        let e = got(&s, &pinned).remove(0).unwrap_err();
-        assert!(e.why.contains("pinned to h2"), "{e:?}");
-        // Pinned to the author's host: fine.
+        let w = got(&s, &pinned).remove(0).unwrap();
+        assert_eq!(w.request.host, "h2");
+        assert_eq!(w.request.agent, "agent:h2/s/s-rv12-01234567");
+        assert_eq!(w.request.worktree, None, "a fresh tree, not the author's");
+        assert_eq!(w.request.branch, w.request.name, "its own branch");
+        assert!(
+            w.request
+                .brief
+                .contains("git fetch origin pull/12/head && git checkout --detach"),
+            "{}",
+            w.request.brief
+        );
+        // Pinned to the author's host: fine, and still borrowed. That needs no health
+        // record: this process itself is the proof the checkout is connected here.
         let here = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h\"");
+        assert_eq!(got(&s, &here).remove(0).unwrap().request.host, "h");
+        s.hosts.remove("h");
         assert_eq!(got(&s, &here).remove(0).unwrap().request.host, "h");
     }
 
-    /// A READY naming another repository's PR (a submodule's, say): the author's tree does not
-    /// hold that commit, so no reviewer starts there and the lead hears why.
+    /// A pinned host must be known to connect the checkout the spawn will ask it for; otherwise
+    /// the request can only fail there, so the lead hears why instead (#616).
     #[test]
-    fn a_ready_naming_another_repository_s_pr_starts_no_reviewer_and_tells_the_lead() {
+    fn a_pinned_reviewer_needs_a_host_that_connects_the_checkout() {
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h2\"");
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        health(&mut s, "h2", &[], &[]);
+        let e = due(&s, "h", "s", &repos(&pinned, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(e.why.contains("h2 does not connect o/r"), "{e:?}");
+        assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
+
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let e = due(&s, "h", "s", &repos(&pinned, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(e.why.contains("h2 has not reported"), "{e:?}");
+    }
+
+    /// A READY naming another repository's PR (a submodule's, say) cannot borrow the author's
+    /// superproject tree, so the reviewer gets a fresh tree and fetches that PR's head there (#616).
+    #[test]
+    fn a_ready_naming_another_repository_s_pr_gets_a_fresh_review_tree() {
         let mut s = worker("devin");
         tell(&mut s, "READY", "other/repo#7", SHA);
-        let e = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap_err();
-        assert!(e.why.contains("the PR is in other/repo"), "{e:?}");
-        assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
-        // The same repository spelled otherwise is the author's.
+        let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();
+        assert_eq!(w.request.host, "h", "unpinned: the worker's host");
+        assert_eq!(
+            w.request.repo, "o/r",
+            "the worker repo carries the review profile"
+        );
+        assert_eq!(w.request.worktree, None, "a fresh tree, not the author's");
+        assert_eq!(w.request.branch, w.request.name, "its own branch");
+        assert!(
+            w.request.brief.contains(
+                "git fetch https://github.com/other/repo.git pull/7/head && git checkout --detach"
+            ),
+            "{}",
+            w.request.brief
+        );
+        // A fresh review does not need the author's tree at all: even a worker spawn record
+        // without one (pruned, failed or in place) does not block a cross-repository review.
+        let mut s = worker("devin");
+        for sp in s.spawns.values_mut() {
+            sp.result = None;
+        }
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();
+        assert_eq!(w.request.worktree, None);
+
+        // The same repository spelled otherwise is the author's, so the author's tree is borrowed.
         let mut s = worker("devin");
         tell(&mut s, "READY", "O/R#7", SHA);
-        assert!(due(&s, "h", "s", &repos(TOML, None)).remove(0).is_ok());
+        let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();
+        assert_eq!(w.request.worktree.as_deref(), Some("/w/dv-7"));
+    }
+
+    /// A pinned cross-repository review falls back to the worker's repository when the pinned
+    /// host connects that but not the PR's: the worktree only needs somewhere to fetch the ref.
+    #[test]
+    fn a_pinned_cross_repository_review_uses_a_repository_its_host_connects() {
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h2\"");
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        health(&mut s, "h2", &["o/r"], &[]);
+        let mut r = repos(&pinned, None);
+        r.insert(
+            "other/repo".into(),
+            Repo {
+                cfg: FleetConfig::parse(&pinned).unwrap(),
+                brief: None,
+            },
+        );
+        let w = due(&s, "h", "s", &r).remove(0).unwrap();
+        assert_eq!(w.request.host, "h2");
+        assert_eq!(w.request.repo, "o/r");
+        assert!(
+            w.request
+                .brief
+                .contains("git fetch https://github.com/other/repo.git pull/7/head"),
+            "{}",
+            w.request.brief
+        );
+    }
+
+    /// When this host connects the PR's own repository and that fleet.toml knows the reviewer,
+    /// the fresh worktree is of that repository and the pull ref comes from its `origin`.
+    #[test]
+    fn a_ready_naming_a_connected_repositorys_pr_reviews_in_that_repository() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        let mut r = repos(TOML, None);
+        r.insert(
+            "other/repo".into(),
+            Repo {
+                cfg: FleetConfig::parse(TOML).unwrap(),
+                brief: None,
+            },
+        );
+        let w = due(&s, "h", "s", &r).remove(0).unwrap();
+        assert_eq!(w.request.repo, "other/repo");
+        assert_eq!(w.task, "task:repo/s-rv7-01234567");
+        assert!(
+            w.request
+                .brief
+                .contains("git fetch origin pull/7/head && git checkout --detach"),
+            "{}",
+            w.request.brief
+        );
     }
 
     #[test]
@@ -1521,10 +1725,14 @@ mod tests {
         let repo = r.remove("o/r").unwrap();
         r.insert("o/super".into(), repo);
         let got = due(&s, "h", "s", &r);
-        let [Err(e)] = got.as_slice() else {
+        let [Ok(w)] = got.as_slice() else {
             panic!("{got:?}");
         };
-        assert!(e.why.contains("tree is of o/super"), "{e:?}");
+        assert_eq!(w.request.repo, "o/super");
+        assert_eq!(
+            w.request.worktree, None,
+            "a fresh tree of the spawn repository"
+        );
     }
 
     #[test]
@@ -1552,6 +1760,41 @@ mod tests {
                 .brief
                 .contains("agent-fleet review-posted o/r#12"),
             "the protocol evidence command is appended even to a custom brief"
+        );
+    }
+
+    /// A custom brief written for the borrowed-tree form is kept unchanged there; in a fresh
+    /// tree the worktree paragraph must come first, or it would never name the fetch and checkout.
+    #[test]
+    fn a_custom_brief_without_tree_token_is_prefixed_only_in_a_fresh_tree() {
+        let custom = "check @@SLUG@@#@@PR@@ at @@SHA8@@; never check out";
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let w = due(&s, "h", "s", &repos(TOML, Some(custom)))
+            .remove(0)
+            .unwrap();
+        assert!(
+            w.request.brief.starts_with("check o/r#12 at 01234567"),
+            "{}",
+            w.request.brief
+        );
+
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        let w = due(&s, "h", "s", &repos(TOML, Some(custom)))
+            .remove(0)
+            .unwrap();
+        assert!(
+            w.request
+                .brief
+                .starts_with("You work in your own fresh worktree"),
+            "{}",
+            w.request.brief
+        );
+        assert!(
+            w.request.brief.contains("check other/repo#7 at 01234567"),
+            "{}",
+            w.request.brief
         );
     }
 
@@ -1623,10 +1866,11 @@ mod tests {
             "task:r/7",
             &format!("sub/mod#3 (o/r#12) {SHA}"),
         );
-        let e = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap_err();
-        assert!(
-            e.why.contains("sub/mod#3"),
-            "the ref's PR, not the text's: {e:?}"
+        let w = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap();
+        assert_eq!(
+            (w.repo.as_str(), w.pr),
+            ("sub/mod", 3),
+            "the ref's PR, not the text's"
         );
         let mut s = worker("devin");
         tell(&mut s, "READY", "o/r#12", &format!("sub/mod#3 {SHA}"));
