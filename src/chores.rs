@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::event::{AgentState, Known, MsgSent};
-use crate::host::{Host, herdr_call, short};
+use crate::host::{Host, short};
 use crate::state::State;
 
 /// `[chores]` in fleet.toml. Every part is off unless its table is present.
@@ -519,23 +519,19 @@ fn expand(p: &str) -> PathBuf {
 }
 
 async fn keys(host: &Host, name: &str, ks: &[&str]) -> bool {
-    herdr_call(
-        &host.cfg.herdr_socket,
-        "agent.send_keys",
-        json!({ "target": name, "keys": ks }),
-    )
-    .await
-    .is_ok()
+    host.cfg
+        .backend
+        .call("agent.send_keys", json!({ "target": name, "keys": ks }))
+        .await
+        .is_ok()
 }
 
 async fn prompt(host: &Host, name: &str, text: &str) -> bool {
-    herdr_call(
-        &host.cfg.herdr_socket,
-        "agent.prompt",
-        json!({ "target": name, "text": text }),
-    )
-    .await
-    .is_ok()
+    host.cfg
+        .backend
+        .call("agent.prompt", json!({ "target": name, "text": text }))
+        .await
+        .is_ok()
 }
 
 async fn nudge(

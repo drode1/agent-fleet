@@ -11,7 +11,6 @@ use serde_json::{Value, json};
 
 use crate::client::Paths;
 use crate::event::*;
-use crate::host::herdr_call;
 use crate::state::State;
 
 /// The cap on one hook write, stdin read aside: a hook never slows the program.
@@ -69,26 +68,19 @@ pub fn map(v: &Value) -> Option<(String, Option<String>)> {
     ))
 }
 
-/// Who the hooked process is: the herdr pane's agent id and program, exactly as `me()`
-/// derives them. Outside herdr (`HERDR_ENV` unset) there is nobody to report — `None`.
+/// Who the hooked process is: the pane's agent id and program, exactly as `me()` derives
+/// them. Outside a fleet pane there is nobody to report — `None`.
 pub(crate) async fn who(host: &str) -> Option<(String, String)> {
-    if std::env::var("HERDR_ENV").as_deref() != Ok("1") {
-        return None;
-    }
-    let (Ok(pane), Ok(session), Ok(sock)) = (
-        std::env::var("HERDR_PANE_ID"),
-        std::env::var("HERDR_SESSION"),
-        std::env::var("HERDR_SOCKET_PATH"),
-    ) else {
-        return None;
-    };
-    let got = herdr_call(Path::new(&sock), "agent.get", json!({ "target": pane }))
+    let in_pane = crate::pane::in_pane()?;
+    let got = in_pane
+        .backend
+        .call("agent.get", json!({ "target": in_pane.pane }))
         .await
         .ok()?;
     let a = &got["agent"];
-    let name = a["name"].as_str().unwrap_or(&pane).to_string();
+    let name = a["name"].as_str().unwrap_or(&in_pane.pane).to_string();
     let program = a["agent"].as_str().unwrap_or("?").to_string();
-    Some((format!("agent:{host}/{session}/{name}"), program))
+    Some((format!("agent:{host}/{}/{name}", in_pane.session), program))
 }
 
 /// Write one `agent.signal` for the hooked agent. Best effort: every failure is swallowed.
@@ -298,7 +290,7 @@ pub async fn unread_hook(
     {
         return None;
     }
-    let stamp = unread_stamp(paths, &std::env::var("HERDR_PANE_ID").ok()?);
+    let stamp = unread_stamp(paths, &crate::pane::in_pane()?.pane);
     if fresh(&stamp) {
         return None;
     }

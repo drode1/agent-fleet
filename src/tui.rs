@@ -1142,21 +1142,21 @@ async fn focus(fleet: &impl Fleet, id: &str, host: &str, pane: Option<&str>) -> 
     if host != fleet.host() {
         return format!("{} runs on {host}", short(id));
     }
-    // A pane id is herdr's per session: another session's agent is not this socket's pane.
+    let Some(in_pane) = crate::pane::in_pane() else {
+        return "focus works from inside the agent's session".into();
+    };
+    // A pane id is the backend's per session: another session's agent is not this pane's.
     let session = id.strip_prefix("agent:").and_then(|r| r.split('/').nth(1));
-    if let (Some(s), Ok(here)) = (session, std::env::var("HERDR_SESSION"))
-        && s != here
+    if let Some(s) = session
+        && s != in_pane.session
     {
-        return format!(
-            "{} runs in herdr session {s}; focus it from there",
-            short(id)
-        );
+        return format!("{} runs in session {s}; focus it from there", short(id));
     }
-    let (Some(pane), Some(sock)) = (pane, std::env::var_os("HERDR_SOCKET_PATH")) else {
-        return "focus works from inside the agent's herdr session".into();
+    let Some(pane) = pane else {
+        return format!("{}'s pane is not known here", short(id));
     };
     let target = serde_json::json!({ "target": pane });
-    match crate::host::herdr_call(Path::new(&sock), "agent.focus", target).await {
+    match in_pane.backend.call("agent.focus", target).await {
         Ok(_) => format!("focused {}", short(id)),
         Err(e) => format!("focus failed: {e:#}"),
     }

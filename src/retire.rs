@@ -732,17 +732,18 @@ pub fn checkout_for(
 pub fn pane_step<'a>(
     up: bool,
     pane: Option<&'a str>,
-    sock: Option<&'a Path>,
-) -> std::result::Result<Option<(&'a str, &'a Path)>, String> {
+    backend: Option<&'a crate::pane::Backend>,
+) -> std::result::Result<Option<(&'a str, &'a crate::pane::Backend)>, String> {
     if !up {
         return Ok(None);
     }
-    match (pane, sock) {
-        (Some(p), Some(s)) => Ok(Some((p, s))),
+    match (pane, backend) {
+        (Some(p), Some(b)) => Ok(Some((p, b))),
         (None, _) => Err("the agent is up and its spawn records no pane".into()),
-        (_, None) => {
-            Err("the agent is up and there is no herdr here (HERDR_SOCKET_PATH unset)".into())
-        }
+        (_, None) => Err(
+            "the agent is up and there is no pane backend here (not in a pane of this fleet)"
+                .into(),
+        ),
     }
 }
 
@@ -1161,7 +1162,7 @@ pub async fn guarded_panes(
     decide: Option<Decide>,
     wait: Duration,
     panes: &[String],
-    sock: &Path,
+    backend: &crate::pane::Backend,
 ) -> Result<(Outcome, Clean)> {
     let tree = Path::new(wt);
     if !tree.exists() {
@@ -1174,7 +1175,8 @@ pub async fn guarded_panes(
         Ready::Refused(why) => Ok((Outcome::Refused(why), Clean::default())),
         Ready::Go => {
             for p in panes {
-                crate::host::herdr_call(sock, "pane.close", serde_json::json!({ "pane_id": p }))
+                backend
+                    .call("pane.close", serde_json::json!({ "pane_id": p }))
                     .await
                     .with_context(|| {
                         format!("refusing to retire {wt}: pane {p} did not close; nothing removed")
@@ -1428,7 +1430,7 @@ pub async fn guarded(
 // ---------- `agent-fleet retire`, on the agent's host ----------
 
 /// What a retire on this host needs: the CLI fills it from its own process, the host from its
-/// config (its herdr socket, not an environment variable a request cannot carry).
+/// config (its pane backend, not an environment variable a request cannot carry).
 pub struct Here<'a> {
     pub state: &'a crate::state::State,
     pub sp: &'a crate::state::Spawn,
@@ -1440,7 +1442,8 @@ pub struct Here<'a> {
     /// The checkout to use when the repo is not registered: the CLI's own, if it is in one.
     pub cwd_checkout: Option<PathBuf>,
     pub data_dir: &'a Path,
-    pub sock: Option<PathBuf>,
+    /// The multiplexer the pane close goes through, when the caller can reach one.
+    pub backend: Option<crate::pane::Backend>,
 }
 
 /// What `run_here` did: the text to print (stdout when `ok`, stderr when not), and the BLOCKED
@@ -1484,12 +1487,12 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     if sp.request.in_place && sp.request.host == h.host {
         let up = h.state.agents.contains_key(&sp.request.agent);
         let pane = sp.result.as_ref().and_then(|r| r.pane.clone());
-        let step = pane_step(up, pane.as_deref(), h.sock.as_deref())
+        let step = pane_step(up, pane.as_deref(), h.backend.as_ref())
             .map_err(|e| anyhow::anyhow!("{agent}: {e}; nothing closed"))?;
         let mut stopped = Vec::new();
         if h.decide != Some(Decide::Keep) {
-            if let Some((p, s)) = step {
-                crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+            if let Some((p, b)) = step {
+                b.call("pane.close", serde_json::json!({ "pane_id": p }))
                     .await
                     .with_context(|| format!("{agent}: pane {p} did not close"))?;
             }
@@ -1519,7 +1522,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
                 machine: h.machine.clone(),
                 data_dir: h.data_dir,
             };
-            let mut d = try_path(&args, Some((&u, h.sock.as_deref()))).await?;
+            let mut d = try_path(&args, Some((&u, h.backend.as_ref()))).await?;
             // Only a refusal is a not-ok `Done` here: the lead hears of it as for a recorded tree.
             if !d.ok {
                 d.blocked = Some(blocked(sp, &sp.request.repo, sp.request.issue, &d.text));
@@ -1587,12 +1590,12 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         Ready::Go => {
             let pane = sp.result.as_ref().and_then(|r| r.pane.clone());
             let up = h.state.agents.contains_key(&sp.request.agent);
-            let step = pane_step(up, pane.as_deref(), h.sock.as_deref())
+            let step = pane_step(up, pane.as_deref(), h.backend.as_ref())
                 .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e}; nothing removed"))?;
-            if let Some((p, s)) = step
-                && let Err(e) =
-                    crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
-                        .await
+            if let Some((p, b)) = step
+                && let Err(e) = b
+                    .call("pane.close", serde_json::json!({ "pane_id": p }))
+                    .await
             {
                 bail!(
                     "refusing to retire {wt}: {agent} is up and its pane {p} did not close ({e:#}); nothing removed"
@@ -1732,7 +1735,11 @@ pub fn unrecorded(
 /// agent's own claim on it allowed and its pane closed once the tree is read and found ready —
 /// a refusal leaves the agent up, as for a recorded spawn. A standing lead is always refused:
 /// its retire is fleet business, logged through the hub, and that route needs its record.
-pub async fn run_unrecorded(u: &Unrecorded, h: &PathArgs<'_>, sock: Option<&Path>) -> Done {
+pub async fn run_unrecorded(
+    u: &Unrecorded,
+    h: &PathArgs<'_>,
+    backend: Option<&crate::pane::Backend>,
+) -> Done {
     if matches!(
         h.state.roles.get(&u.agent).map(|r| r.level),
         Some(crate::event::Level::DomainLead | crate::event::Level::RootCoordinator)
@@ -1742,13 +1749,16 @@ pub async fn run_unrecorded(u: &Unrecorded, h: &PathArgs<'_>, sock: Option<&Path
             "standing lead; leads are not retired (its spawn record aged out, so not by name even with --replace-lead)",
         );
     }
-    match try_path(h, Some((u, sock))).await {
+    match try_path(h, Some((u, backend))).await {
         Ok(d) => d,
         Err(e) => done(false, format!("{e:#}")),
     }
 }
 
-async fn try_path(h: &PathArgs<'_>, up: Option<(&Unrecorded, Option<&Path>)>) -> Result<Done> {
+async fn try_path(
+    h: &PathArgs<'_>,
+    up: Option<(&Unrecorded, Option<&crate::pane::Backend>)>,
+) -> Result<Done> {
     let me = up.map(|(u, _)| u.agent.as_str());
     if h.wt.trim().is_empty() {
         bail!("--worktree needs a path");
@@ -1935,25 +1945,26 @@ async fn try_path(h: &PathArgs<'_>, up: Option<(&Unrecorded, Option<&Path>)>) ->
     let (outcome, clean) = match up {
         None => guarded(&plan, &wt, h.decide, WAIT).await?,
         // As `try_here`: locked and read before the pane closes, so a refusal leaves it up.
-        Some((u, sock)) => {
+        Some((u, backend)) => {
             let (_a, b) = locks(&repo, Path::new(&wt), WAIT).await?;
             match assess(&plan, &wt, h.decide) {
                 Ready::Gone => (Outcome::Gone, Clean::default()),
                 Ready::Kept => (Outcome::Kept, Clean::default()),
                 Ready::Refused(why) => (Outcome::Refused(why), Clean::default()),
                 Ready::Go => {
-                    let (p, s) = match (u.pane.as_deref(), sock) {
-                        (Some(p), Some(s)) => (p, s),
+                    let (p, back) = match (u.pane.as_deref(), backend) {
+                        (Some(p), Some(back)) => (p, back),
                         (None, _) => bail!(
                             "refusing to retire {wt}: {} is up and its presence names no pane; nothing removed",
                             u.agent
                         ),
                         (_, None) => bail!(
-                            "refusing to retire {wt}: {} is up and there is no herdr here (HERDR_SOCKET_PATH unset); nothing removed",
+                            "refusing to retire {wt}: {} is up and there is no pane backend here (not in a pane of this fleet); nothing removed",
                             u.agent
                         ),
                     };
-                    crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
+                    back
+                        .call("pane.close", serde_json::json!({ "pane_id": p }))
                         .await
                         .with_context(|| {
                             format!(
@@ -2222,7 +2233,7 @@ pub async fn serve(host: &crate::host::Host, seen: &mut std::collections::HashSe
                         .ok()
                         .and_then(|mut c| c.remove(&sp.request.repo)),
                     data_dir: &host.cfg.data_dir,
-                    sock: Some(host.cfg.herdr_socket.clone()),
+                    backend: Some(host.cfg.backend.clone()),
                 };
                 (run_here(&here).await, req.project.clone())
             }
@@ -2293,7 +2304,7 @@ mod tests {
             machine: None,
             cwd_checkout: None,
             data_dir: &data,
-            sock: None,
+            backend: None,
         };
         let d = run_here(&here).await;
         assert!(d.ok, "{}", d.text);
@@ -2344,7 +2355,7 @@ mod tests {
             machine: None,
             cwd_checkout: None,
             data_dir: data,
-            sock: None,
+            backend: None,
         }
     }
 
@@ -3159,7 +3170,12 @@ mod tests {
     }
 
     /// `run_unrecorded` of `name` in `s`, against `f`'s tree, with no `--replace-lead`.
-    async fn retire_unrecorded(f: &Fx, s: &crate::state::State, name: &str, sock: &Path) -> Done {
+    async fn retire_unrecorded(
+        f: &Fx,
+        s: &crate::state::State,
+        name: &str,
+        backend: &crate::pane::Backend,
+    ) -> Done {
         let u = unrecorded(s, name, "h")
             .unwrap()
             .expect("the marked first cwd proves the tree");
@@ -3173,7 +3189,7 @@ mod tests {
                 machine: None,
                 data_dir: f.co.parent().unwrap(),
             },
-            Some(sock),
+            Some(backend),
         )
         .await
     }
@@ -3189,7 +3205,7 @@ mod tests {
         let s = up_in(id, f.wt());
         assert_eq!(unrecorded(&s, "t-1", "h").unwrap().unwrap().agent, id);
         let (sock, calls) = herdr(f.co.parent().unwrap());
-        let done = retire_unrecorded(&f, &s, "t-1", &sock).await;
+        let done = retire_unrecorded(&f, &s, "t-1", &crate::pane::Backend::Herdr(sock)).await;
         assert!(done.ok, "{}", done.text);
         assert!(done.text.contains("retired"), "{}", done.text);
         assert!(!f.wt.exists());
@@ -3204,7 +3220,7 @@ mod tests {
         let mut s = up_in(id, f.wt());
         add_up(&mut s, "agent:h/s/other", f.wt());
         let (sock, calls) = herdr(f.co.parent().unwrap());
-        let done = retire_unrecorded(&f, &s, "t-1", &sock).await;
+        let done = retire_unrecorded(&f, &s, "t-1", &crate::pane::Backend::Herdr(sock)).await;
         assert!(!done.ok, "{}", done.text);
         assert!(done.text.contains("agent:h/s/other"), "{}", done.text);
         assert!(f.wt.exists());
@@ -3219,7 +3235,7 @@ mod tests {
         std::fs::write(f.wt.join("a.txt"), "changed\n").unwrap();
         let s = up_in(id, f.wt());
         let (sock, calls) = herdr(f.co.parent().unwrap());
-        let done = retire_unrecorded(&f, &s, id, &sock).await;
+        let done = retire_unrecorded(&f, &s, id, &crate::pane::Backend::Herdr(sock)).await;
         assert!(!done.ok, "{}", done.text);
         assert!(f.wt.exists());
         assert!(
@@ -3238,7 +3254,7 @@ mod tests {
             f.co.parent().unwrap(),
             r#"{"id":"fleet","error":"no such pane"}"#,
         );
-        let done = retire_unrecorded(&f, &s, "t-1", &sock).await;
+        let done = retire_unrecorded(&f, &s, "t-1", &crate::pane::Backend::Herdr(sock)).await;
         assert!(!done.ok, "{}", done.text);
         assert!(
             done.text.contains("did not close; nothing removed"),
@@ -3252,7 +3268,7 @@ mod tests {
         s.agents.get_mut(id).unwrap().pane = None;
         std::fs::create_dir(f.co.join("other")).unwrap();
         let (sock, calls) = herdr(&f.co.join("other"));
-        let done = retire_unrecorded(&f, &s, "t-1", &sock).await;
+        let done = retire_unrecorded(&f, &s, "t-1", &crate::pane::Backend::Herdr(sock)).await;
         assert!(done.text.contains("names no pane"), "{}", done.text);
         assert!(f.wt.exists());
         assert!(calls.lock().unwrap().is_empty());
@@ -3275,7 +3291,7 @@ mod tests {
             },
         );
         let (sock, calls) = herdr(f.co.parent().unwrap());
-        let done = retire_unrecorded(&f, &s, "t-1", &sock).await;
+        let done = retire_unrecorded(&f, &s, "t-1", &crate::pane::Backend::Herdr(sock)).await;
         assert!(!done.ok);
         assert!(
             done.text
@@ -3326,7 +3342,7 @@ mod tests {
             machine: None,
             cwd_checkout: None,
             data_dir: f.co.parent().unwrap(),
-            sock: Some(sock),
+            backend: Some(crate::pane::Backend::Herdr(sock)),
         };
         // Dirty first: refused, the pane stays, and the lead gets the BLOCKED.
         std::fs::write(f.wt.join("a.txt"), "changed\n").unwrap();
@@ -3755,7 +3771,7 @@ mod tests {
             Some(Decide::Stash),
             WAIT,
             &["p9".into()],
-            &sock,
+            &crate::pane::Backend::Herdr(sock),
         )
         .await
         .unwrap();
@@ -3773,7 +3789,7 @@ mod tests {
             Some(Decide::Stash),
             WAIT,
             &["p9".into()],
-            &sock,
+            &crate::pane::Backend::Herdr(sock),
         )
         .await
         .unwrap();
@@ -4456,20 +4472,20 @@ mod tests {
 
     #[test]
     fn pane_step_closes_an_up_agents_pane_and_refuses_when_it_cannot() {
-        let s = Path::new("/sock");
+        let b = crate::pane::Backend::Herdr("/sock".into());
         assert_eq!(
             pane_step(false, None, None),
             Ok(None),
             "an agent that is down needs nothing"
         );
-        assert_eq!(pane_step(true, Some("p1"), Some(s)), Ok(Some(("p1", s))));
+        assert_eq!(pane_step(true, Some("p1"), Some(&b)), Ok(Some(("p1", &b))));
         assert!(
             pane_step(true, Some("p1"), None)
                 .unwrap_err()
-                .contains("no herdr here")
+                .contains("no pane backend here")
         );
         assert!(
-            pane_step(true, None, Some(s))
+            pane_step(true, None, Some(&b))
                 .unwrap_err()
                 .contains("no pane")
         );

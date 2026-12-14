@@ -10,7 +10,7 @@ use chrono::{DateTime, Datelike, Duration, Utc};
 use serde_json::json;
 
 use crate::event::*;
-use crate::host::{Host, herdr_call};
+use crate::host::Host;
 use crate::state::{Agent, Quota, State};
 
 /// A stuck agent's cause: `detail` as the screen showed it, `until` when it lifts.
@@ -161,7 +161,7 @@ fn notice_text(line: &str) -> &str {
 /// output — a hard-wrapped line resumes at column 0 — and so is every indented line
 /// (a reply paragraph, printed file contents). The exception is a line opening with an
 /// alert icon: the program's notice keeps its shape wherever it sits.
-fn chrome_lines(program: Option<&str>, screen: &str) -> Vec<bool> {
+pub(crate) fn chrome_lines(program: Option<&str>, screen: &str) -> Vec<bool> {
     let lines: Vec<&str> = screen.lines().collect();
     let rule = |l: &str| l.starts_with(&"─".repeat(10));
     let prompt = |l: &str| {
@@ -1060,7 +1060,7 @@ pub(crate) async fn screen(host: &Host, id: &str) -> Option<String> {
 /// A failed read counts as a herdr error; a reply without `read.text` is logged once, since
 /// every screen check would then go blind without a word.
 pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
-    let got = read_visible(&host.cfg.herdr_socket, target).await;
+    let got = read_visible(&host.cfg.backend, target).await;
     let text = got
         .as_ref()
         .ok()
@@ -1082,15 +1082,15 @@ pub(crate) async fn screen_of(host: &Host, target: &str) -> Option<String> {
 
 /// herdr's `agent.read` of `target`'s visible screen, ANSI stripped; the text is `read.text`.
 pub(crate) async fn read_visible(
-    sock: &std::path::Path,
+    backend: &crate::pane::Backend,
     target: &str,
 ) -> anyhow::Result<serde_json::Value> {
-    herdr_call(
-        sock,
-        "agent.read",
-        json!({ "target": target, "source": "visible", "strip_ansi": true }),
-    )
-    .await
+    backend
+        .call(
+            "agent.read",
+            json!({ "target": target, "source": "visible", "strip_ansi": true }),
+        )
+        .await
 }
 
 /// Whether a claude footer says a background shell is still running (`· 1 shell still

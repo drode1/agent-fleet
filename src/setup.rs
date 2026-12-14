@@ -864,11 +864,13 @@ pub fn write_prompt(cfg_dir: &Path, file: &str, prompt: &str) -> Result<PathBuf>
 
 /// The command that starts the coordinator on `program` with the system prompt in
 /// `prompt_file` and `opening` (one line) as its first message: in the current terminal, or
-/// (with `pane`, as a pane id and the agent's name) typed into that herdr pane's shell prompt.
+/// (with `pane`, as a pane id, the agent's name and whether the backend is tmux) typed into
+/// that pane's shell prompt — as `herdr agent start` under herdr, as the program's own argv
+/// under tmux, whose `agent.start` the caller then goes through.
 pub fn coordinator_argv(
     program: &str,
     prompt_file: &Path,
-    pane: Option<(&str, &str)>,
+    pane: Option<(&str, &str, bool)>,
     opening: &str,
     model: Option<&str>,
 ) -> Result<Vec<String>> {
@@ -890,12 +892,12 @@ pub fn coordinator_argv(
     }
     args.push(opening.into());
     let mut argv: Vec<String> = match pane {
-        Some((p, name)) => [
+        Some((p, name, false)) => [
             "herdr", "agent", "start", name, "--kind", program, "--pane", p, "--",
         ]
         .map(String::from)
         .into(),
-        None => vec![program.to_string()],
+        Some((_, _, true)) | None => vec![program.to_string()],
     };
     argv.extend(args);
     Ok(argv)
@@ -1035,7 +1037,14 @@ mod tests {
         let model = coordinator_model(dir.path()).unwrap();
         assert_eq!(model.as_deref(), Some("opus"));
         let f = Path::new("/cfg/coordinator-prompt.md");
-        let a = coordinator_argv("claude", f, Some(("p1", "c")), "GO", model.as_deref()).unwrap();
+        let a = coordinator_argv(
+            "claude",
+            f,
+            Some(("p1", "c", false)),
+            "GO",
+            model.as_deref(),
+        )
+        .unwrap();
         assert_eq!(a[a.len() - 3..], ["--model", "opus", "GO"]);
         let a = coordinator_argv("claude", f, None, "GO", None).unwrap();
         assert!(!a.iter().any(|x| x == "--model"), "{a:?}");
@@ -1479,7 +1488,8 @@ digest_sec = 0
         assert_eq!(a[0], "claude");
         assert_eq!(a[1..5], file);
         assert_eq!(a[5], COORDINATOR_OPENING);
-        let a = coordinator_argv("claude", f, Some(("p1", "coordinator")), "GO", None).unwrap();
+        let a =
+            coordinator_argv("claude", f, Some(("p1", "coordinator", false)), "GO", None).unwrap();
         let head = [
             "herdr",
             "agent",
@@ -1494,11 +1504,17 @@ digest_sec = 0
         assert_eq!(a[..9], head);
         assert_eq!(a[9..13], file);
         assert_eq!(a[13..], ["GO"]);
+        // tmux: the program's own argv — the caller's `agent.start` is the backend call.
+        let a =
+            coordinator_argv("claude", f, Some(("p1", "coordinator", true)), "GO", None).unwrap();
+        assert_eq!(a[0], "claude");
+        assert_eq!(a[1..5], file);
+        assert_eq!(a[5], "GO");
         assert!(coordinator_argv("codex", f, None, "GO", None).is_err());
         // herdr 0.9.5 refuses an agent argument with a newline (#402); tried live, it takes
         // quotes, backticks, `;` and spaces. No argument may carry one.
         for opening in [COORDINATOR_OPENING, crate::rotate::ROTATED_OPENING] {
-            let a = coordinator_argv("claude", f, Some(("p1", "c")), opening, None).unwrap();
+            let a = coordinator_argv("claude", f, Some(("p1", "c", false)), opening, None).unwrap();
             assert!(a.iter().all(|x| !x.contains('\n')), "{a:?}");
         }
     }
@@ -1689,7 +1705,7 @@ digest_sec = 0
         crate::host::Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: "/nonexistent".into(),
+            backend: crate::pane::Backend::Herdr("/nonexistent".into()),
             replica: config_dir.join("replica.db"),
             data_dir: config_dir.to_path_buf(),
             repos: Vec::new(),

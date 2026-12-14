@@ -26,6 +26,16 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                       # closed pane leaves its tree
 # retire_patches = "~/retired-patches"  # where `agent-fleet retire --decide=stash` writes (default: data dir)
 
+# [pane]                           # which multiplexer this host's agents run in; only this
+#                                  # machine file sets it, and the host reads it once at start
+# backend = "herdr"                # "herdr" (default) or "tmux". Under tmux a fleet session is a
+#                                  # tmux session, an agent's workspace a tmux window, and the
+#                                  # host polls list-panes/capture-pane for the presence herdr
+#                                  # pushes: there is no status stream, no agent session ids and
+#                                  # no restore — a dead pane, not an event, is the down signal
+# socket = "~/.config/tmux/default.sock"   # the tmux server's socket (`tmux -S`); absent = the
+#                                  # default server
+
 # [retire]                            # the table form: `script` is the scalar `retire` above;
 # script = "scripts/worktree-retire.sh"
 # transcripts = "delete"              # "keep" (default) or "delete": a retired claude agent's

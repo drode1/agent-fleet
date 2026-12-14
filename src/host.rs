@@ -77,12 +77,22 @@ fn agent_state(v: &Value) -> AgentState {
     serde_json::from_value(v.clone()).unwrap_or(AgentState::Unknown)
 }
 
+/// What a re-listing must not differ in to still be the same listing: the pane's program and
+/// its fleet name.
+fn listing_sig(a: &Value) -> String {
+    format!(
+        "{}\t{}",
+        a["agent"].as_str().unwrap_or_default(),
+        a["name"].as_str().unwrap_or_default()
+    )
+}
+
 // ---------- the host agent ----------
 
 pub struct Config {
     pub host: String,
     pub session: String,
-    pub herdr_socket: PathBuf,
+    pub backend: crate::pane::Backend,
     pub replica: PathBuf,
     pub data_dir: PathBuf,
     /// Repositories whose worktrees to watch besides the ones agents work in.
@@ -154,6 +164,12 @@ const VIEW_EVENTS_MAX: usize = if cfg!(test) { 64 } else { 32_768 };
 /// How long a ring waits for its program's `prompt` (`Host::took_turn`): the hook posts to the
 /// hub and the replica follows it.
 const PROMPT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+
+/// A tmux presence's `agent.list` poll, in place of herdr's `pane.*` subscriptions.
+const PRESENCE_POLL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 2 });
+
+/// A tmux watch's `agent.get` poll: tmux pushes no `pane.agent_status_changed`.
+const WATCH_POLL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 500 });
 
 /// What the dedupe scans keep from the log (`View.events`): `msg.sent` and `msg.delivered`
 /// (`unsent`, `stuck`'s escalation index), `agent.renamed` (`adopt::serve`), `agent.up` /
@@ -240,6 +256,13 @@ pub(crate) struct Host {
     /// `<agent> <pane>` of each at-shell report owed and not yet written: retried by the next
     /// inventory, though the hub has that agent down by then.
     at_shell_due: Mutex<HashSet<String>>,
+    /// pane → the `agent.list` signature (`listing_sig`) its last `agent_listed` recorded. A
+    /// polled (tmux) inventory re-lists only a pane whose entry changed; herdr's connect-only
+    /// inventory never consults this.
+    listed: Mutex<HashMap<String, String>>,
+    /// The `(pane, epoch)` each live `watch_pane` task serves, so the polled inventory cannot
+    /// spawn a second watcher for a generation it already watches.
+    watching: Mutex<HashSet<(String, u64)>>,
     next_epoch: AtomicU64,
     /// Wakes the delivery loop.
     pub(crate) wake: Notify,
@@ -1060,6 +1083,8 @@ impl Host {
             names: Mutex::default(),
             sessions,
             at_shell_due: Mutex::default(),
+            listed: Mutex::default(),
+            watching: Mutex::default(),
             next_epoch: AtomicU64::new(1),
             wake: Notify::new(),
             seen: Notify::new(),
@@ -1215,7 +1240,7 @@ impl Host {
     /// Each herdr pane the fleet knows: its agent and the pane's shell pid. A pane herdr cannot
     /// describe is skipped.
     pub(crate) async fn pane_shells(&self) -> Result<Vec<(String, u32)>> {
-        let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
+        let list = self.cfg.backend.call("agent.list", json!({})).await?;
         let Some(agents) = list["agents"].as_array() else {
             bail!("agent.list answered without agents");
         };
@@ -1234,7 +1259,7 @@ impl Host {
             // A session changes inside a running agent (`/clear`): keep the latest.
             self.note_session(&agent, pane, a);
             let target = json!({ "pane_id": pane });
-            let info = match herdr_call(&self.cfg.herdr_socket, "pane.process_info", target).await {
+            let info = match self.cfg.backend.call("pane.process_info", target).await {
                 Ok(info) => info,
                 Err(err) => {
                     bump(&self.n.herdr_errors);
@@ -1304,7 +1329,7 @@ impl Host {
             })))
             .await;
             let params = json!({ "target": pane, "name": name });
-            if let Err(e) = herdr_call(&self.cfg.herdr_socket, "agent.rename", params).await {
+            if let Err(e) = self.cfg.backend.call("agent.rename", params).await {
                 bump(&self.n.herdr_errors);
                 eprintln!("agent-fleet host: rename {pane} to {name}: {e:#}");
             }
@@ -1352,8 +1377,27 @@ impl Host {
             }),
         };
         self.publish(self.presence(body)).await;
+        self.listed
+            .lock()
+            .unwrap()
+            .insert(pane.into(), listing_sig(info));
         self.wake.notify_one();
         epoch
+    }
+
+    /// The held generation of `pane`, when `a` lists exactly what its last listing recorded.
+    /// `None` under herdr — its inventory is the connect handshake, everything re-lists — and
+    /// when the pane's program or name changed under tmux's poll.
+    fn same_listing(&self, pane: &str, a: &Value) -> Option<u64> {
+        if !self.cfg.backend.is_tmux() {
+            return None;
+        }
+        if self.listed.lock().unwrap().get(pane).map(String::as_str)
+            != Some(listing_sig(a).as_str())
+        {
+            return None;
+        }
+        self.panes.lock().unwrap().get(pane).map(|l| l.epoch)
     }
 
     /// The name of the known agent whose last session the unnamed agent in `pane` runs, unless
@@ -1449,8 +1493,9 @@ impl Host {
             k => format!("{k} --resume {}", sess.id),
         };
         let name = short(&agent);
+        let run = self.cfg.backend.run_hint(pane, &resume);
         let text = format!(
-            "{name} is back at its shell in {pane} after a herdr restart; nothing was started. Resume it with: herdr pane run {pane} '{resume}'"
+            "{name} is back at its shell in {pane} after a restart; nothing was started. Resume it with: {run}"
         );
         eprintln!("agent-fleet host: {text}");
         let leads = self.at_shell_leads(&agent);
@@ -1513,12 +1558,11 @@ impl Host {
 
     /// `agent-fleet adopt` renamed `pane` in herdr: register its agent under the new name.
     pub(crate) async fn adopt(self: &Arc<Self>, pane: &str) {
-        match herdr_call(
-            &self.cfg.herdr_socket,
-            "agent.get",
-            json!({ "target": pane }),
-        )
-        .await
+        match self
+            .cfg
+            .backend
+            .call("agent.get", json!({ "target": pane }))
+            .await
         {
             Ok(info) => self.adopted(pane, &info["agent"]).await,
             Err(e) => {
@@ -1569,6 +1613,7 @@ impl Host {
         if reason != "agent left the pane" {
             self.names.lock().unwrap().remove(pane);
         }
+        self.listed.lock().unwrap().remove(pane);
         let gone = {
             let mut panes = self.panes.lock().unwrap();
             let gone = panes.remove(pane);
@@ -2288,7 +2333,7 @@ impl Host {
     /// pane. A failure means none are proved: every tree a holder sits in is kept.
     async fn shell_panes(&self) -> HashMap<u32, ShellPane> {
         let mut out = HashMap::new();
-        let Ok(list) = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await else {
+        let Ok(list) = self.cfg.backend.call("agent.list", json!({})).await else {
             return out;
         };
         for a in list["agents"].as_array().into_iter().flatten() {
@@ -2298,12 +2343,11 @@ impl Host {
             let Some(pane) = a["pane_id"].as_str() else {
                 continue;
             };
-            let info = herdr_call(
-                &self.cfg.herdr_socket,
-                "pane.process_info",
-                json!({ "pane_id": pane }),
-            )
-            .await;
+            let info = self
+                .cfg
+                .backend
+                .call("pane.process_info", json!({ "pane_id": pane }))
+                .await;
             if let Some(pid) = info
                 .ok()
                 .and_then(|i| i["process_info"]["shell_pid"].as_u64())
@@ -2411,15 +2455,14 @@ impl Host {
         // `unseen` counts only same-uid processes the probe could not read — other
         // uids' hardened daemons never land in it, as the orphan `judge` ignores.
         if !cx.wtl.contains_key(repo) {
-            let v = herdr_call(
-                &self.cfg.herdr_socket,
-                "worktree.list",
-                json!({ "cwd": repo }),
-            )
-            .await
-            .ok()
-            .and_then(|w| w["worktrees"].as_array().cloned())
-            .unwrap_or_default();
+            let v = self
+                .cfg
+                .backend
+                .call("worktree.list", json!({ "cwd": repo }))
+                .await
+                .ok()
+                .and_then(|w| w["worktrees"].as_array().cloned())
+                .unwrap_or_default();
             cx.wtl.insert(repo.to_string(), v);
         }
         // The label an owner's spawn wrote on this worktree at `worktree.create`.
@@ -2641,7 +2684,7 @@ impl Host {
             Some(crate::retire::Decide::Stash),
             crate::retire::WAIT,
             &panes,
-            &self.cfg.herdr_socket,
+            &self.cfg.backend,
         )
         .await;
         match outcome {
@@ -2972,7 +3015,7 @@ impl Host {
     /// herdr's current list, reconciled against what the hub believes about this session: agents
     /// it has but herdr does not are marked down. Returns the panes to watch.
     async fn inventory(self: &Arc<Self>) -> Result<Vec<(String, u64)>> {
-        let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
+        let list = self.cfg.backend.call("agent.list", json!({})).await?;
         let entries: Vec<&Value> = list["agents"].as_array().into_iter().flatten().collect();
         // A pane at its shell holds no agent (#402): it is not up, only maybe reported below.
         let running: HashSet<&str> = entries
@@ -2998,12 +3041,14 @@ impl Host {
                 .cloned()
                 .collect();
             let mut names = self.names.lock().unwrap();
+            let mut listed = self.listed.lock().unwrap();
             stale
                 .iter()
                 .filter_map(|p| {
                     if !entries.iter().any(|a| a["pane_id"] == p.as_str()) {
                         names.remove(p);
                     }
+                    listed.remove(p);
                     panes.remove(p)
                 })
                 .collect()
@@ -3011,6 +3056,12 @@ impl Host {
         let mut watch = Vec::new();
         for a in entries.iter().filter(|a| !a["agent"].is_null()) {
             let pane = a["pane_id"].as_str().unwrap_or_default().to_string();
+            // A polled (tmux) inventory re-lists only a changed pane: every re-list publishes
+            // `agent.seen` and a fresh epoch, churn a poll tick would multiply.
+            if let Some(epoch) = self.same_listing(&pane, a) {
+                watch.push((pane, epoch));
+                continue;
+            }
             let epoch = self.agent_listed(&pane, a, hub.as_ref()).await;
             watch.push((pane, epoch));
         }
@@ -3032,7 +3083,7 @@ impl Host {
             self.publish(self.presence(Known::AgentDown(AgentDown {
                 session: self.session_of(&agent),
                 agent,
-                reason: Some("gone from herdr".into()),
+                reason: Some(format!("gone from {}", self.cfg.backend.name())),
             })))
             .await;
         }
@@ -3049,12 +3100,16 @@ impl Host {
     /// pane). It re-subscribes with backoff whenever herdr drops it, and stops once the pane
     /// closes or holds a newer agent.
     fn watch_pane(self: &Arc<Self>, pane: String, epoch: u64) {
+        // One watcher per generation: the polled inventory re-offers every pane it holds.
+        if !self.watching.lock().unwrap().insert((pane.clone(), epoch)) {
+            return;
+        }
         let host = self.clone();
         tokio::spawn(async move {
             let mut wait = Duration::from_secs(1);
             while host.current(&pane, epoch) {
                 match host.watch(&pane, epoch).await {
-                    Ok(()) => return,
+                    Ok(()) => break,
                     Err(why) => {
                         bump(&host.n.herdr_errors);
                         eprintln!("agent-fleet host: watch {pane}: {why:#}; again in {wait:?}");
@@ -3063,20 +3118,23 @@ impl Host {
                     }
                 }
             }
+            host.watching.lock().unwrap().remove(&(pane, epoch));
         });
     }
 
     /// `Ok` when the watch is over for good (agent gone, or superseded); `Err` when it was lost.
     async fn watch(self: &Arc<Self>, pane: &str, epoch: u64) -> Result<()> {
+        let Some(sock) = self.cfg.backend.herdr_socket() else {
+            return self.watch_polled(pane, epoch).await;
+        };
         let sub = json!([{ "type": "pane.agent_status_changed", "pane_id": pane }]);
-        let mut sub = herdr_subscribe(&self.cfg.herdr_socket, sub).await?;
+        let mut sub = herdr_subscribe(sock, sub).await?;
         // Catch up on whatever changed before the subscription existed.
-        let info = herdr_call(
-            &self.cfg.herdr_socket,
-            "agent.get",
-            json!({ "target": pane }),
-        )
-        .await?;
+        let info = self
+            .cfg
+            .backend
+            .call("agent.get", json!({ "target": pane }))
+            .await?;
         if running_agent(&info).is_none() {
             self.agent_down(pane, "agent left the pane").await;
             return Ok(());
@@ -3102,6 +3160,31 @@ impl Host {
                 .await;
         }
         bail!("herdr ended the subscription")
+    }
+
+    /// The tmux watch: the same `agent.get` a `pane.agent_status_changed` would lead to, on a
+    /// poll — tmux has no status push. `Ok` when the agent leaves or the pane is superseded;
+    /// a gone pane's `agent.get` failing ends the watch, and the inventory's reconcile takes
+    /// the agent down.
+    async fn watch_polled(self: &Arc<Self>, pane: &str, epoch: u64) -> Result<()> {
+        let mut tick = tokio::time::interval(WATCH_POLL);
+        loop {
+            tick.tick().await;
+            if !self.current(pane, epoch) {
+                return Ok(());
+            }
+            let info = self
+                .cfg
+                .backend
+                .call("agent.get", json!({ "target": pane }))
+                .await?;
+            if running_agent(&info).is_none() {
+                self.agent_down(pane, "agent left the pane").await;
+                return Ok(());
+            }
+            self.observe(pane, epoch, agent_state(&info["agent"]["agent_status"]))
+                .await;
+        }
     }
 
     /// Publishes a state change, then records it: a waiter that sees the record can rely on the
@@ -3147,18 +3230,29 @@ impl Host {
     }
 
     async fn presence_once(self: &Arc<Self>) -> Result<()> {
-        let pong = herdr_call(&self.cfg.herdr_socket, "ping", json!({})).await?;
+        let pong = self.cfg.backend.call("ping", json!({})).await?;
         if pong["protocol"].as_u64() != Some(HERDR_PROTOCOL) {
             bail!(
-                "herdr speaks protocol {} but this agent-fleet build knows {HERDR_PROTOCOL}; presence is off",
+                "{} speaks protocol {} but this agent-fleet build knows {HERDR_PROTOCOL}; presence is off",
+                self.cfg.backend.name(),
                 pong["protocol"]
             );
         }
+        let Some(sock) = self.cfg.backend.herdr_socket() else {
+            // tmux has no event stream: the reconcile the events drive is presence, polled.
+            let mut tick = tokio::time::interval(PRESENCE_POLL);
+            loop {
+                tick.tick().await;
+                for (pane, epoch) in self.inventory().await? {
+                    self.watch_pane(pane, epoch);
+                }
+            }
+        };
         let subs = json!([
             { "type": "pane.agent_detected" }, { "type": "pane.closed" },
             { "type": "pane.exited" }, { "type": "workspace.closed" }
         ]);
-        let mut sub = herdr_subscribe(&self.cfg.herdr_socket, subs).await?;
+        let mut sub = herdr_subscribe(sock, subs).await?;
         for (pane, epoch) in self.inventory().await? {
             self.watch_pane(pane, epoch);
         }
@@ -3173,7 +3267,7 @@ impl Host {
             match ev["event"].as_str().unwrap_or_default() {
                 "pane_agent_detected" => {
                     let target = json!({ "target": pane });
-                    match herdr_call(&self.cfg.herdr_socket, "agent.get", target).await {
+                    match self.cfg.backend.call("agent.get", target).await {
                         // Gone again before the read: nothing to bring up.
                         Ok(info) if running_agent(&info).is_none() => {}
                         Ok(info) => {
@@ -3458,7 +3552,7 @@ impl Host {
         clones: &mut CloneScan,
         sweeps: &mut Sweeps,
     ) -> Result<()> {
-        let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
+        let list = self.cfg.backend.call("agent.list", json!({})).await?;
         // Two snapshots a second apart, so CPU is known from the first scan on. Both reads run
         // off the runtime (a /proc walk or lsof blocks); the second needs cwds — `table` fills
         // them from lsof where `ps` has none (macOS) — or the proofs below see nothing.
@@ -3489,7 +3583,7 @@ impl Host {
                 .or(a["cwd"].as_str())
                 .map(str::to_string);
             let target = json!({ "pane_id": pane });
-            let info = match herdr_call(&self.cfg.herdr_socket, "pane.process_info", target).await {
+            let info = match self.cfg.backend.call("pane.process_info", target).await {
                 Ok(info) => info,
                 Err(err) => {
                     bump(&self.n.herdr_errors);
@@ -4789,7 +4883,7 @@ impl Host {
                 let attempt = *attempt;
                 bump(&self.n.rings);
                 let rung = chrono::Utc::now();
-                match herdr_call(&self.cfg.herdr_socket, "agent.prompt", params).await {
+                match self.cfg.backend.call("agent.prompt", params).await {
                     // A retransmit's id is on the screen already (its first ring): seeing it proves
                     // nothing, so a retyped one counts as rung and waits for its `msg.read`.
                     Ok(_)
@@ -4981,19 +5075,25 @@ pub(crate) fn take_mail(mailbox: &Path) -> Option<String> {
     })
 }
 
-/// `hook mail`'s output, the JSON line for the harness, from the environment `var` reads: only in a
-/// herdr pane, and never under Claude Code (`CLAUDECODE`), which no mailbox is for (a `claude -p`
-/// a busy Devin runs inherits its pane). herdr is asked for the pane's agent only when the pane
-/// has mail, within a second, so a tool call without mail costs two directory reads.
+/// `hook mail`'s output, the JSON line for the harness, from the environment `var` reads: only in
+/// a fleet pane (herdr's own env, else the tmux pane a `[pane] backend = "tmux"` fleet runs), and
+/// never under Claude Code (`CLAUDECODE`), which no mailbox is for (a `claude -p` a busy Devin
+/// runs inherits its pane). The backend is asked for the pane's agent only when the pane has
+/// mail, within a second, so a tool call without mail costs two directory reads.
 pub(crate) async fn mail_hook(
     paths: &crate::client::Paths,
     var: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    if var("HERDR_ENV").as_deref() != Some("1") || var("CLAUDECODE").is_some_and(|v| !v.is_empty())
-    {
-        return None;
-    }
-    let pane = var("HERDR_PANE_ID")?;
+    let found = if var("CLAUDECODE").is_some_and(|v| !v.is_empty()) {
+        None
+    } else if var("HERDR_ENV").as_deref() == Some("1") {
+        var("HERDR_PANE_ID")
+            .zip(var("HERDR_SOCKET_PATH"))
+            .map(|(p, s)| (p, crate::pane::Backend::Herdr(s.into())))
+    } else {
+        crate::pane::in_pane().map(|i| (i.pane, i.backend))
+    };
+    let (pane, backend) = found?;
     let any = paths.mailbox(&pane, "x");
     let has_mail = std::fs::read_dir(any.parent()?).ok()?.flatten().any(|d| {
         std::fs::read_dir(d.path()).is_ok_and(|mut f| {
@@ -5003,15 +5103,14 @@ pub(crate) async fn mail_hook(
     if !has_mail {
         return None;
     }
-    let sock = var("HERDR_SOCKET_PATH")?;
     let got = tokio::time::timeout(
         Duration::from_secs(1),
-        herdr_call(sock.as_ref(), "agent.get", json!({ "target": pane })),
+        backend.call("agent.get", json!({ "target": pane })),
     )
     .await
     .ok()?
     .ok()?;
-    // Named as the host names it (`agent_up`): herdr's name, else the pane id.
+    // Named as the host names it (`agent_up`): the backend's name, else the pane id.
     let name = got["agent"]["name"].as_str().unwrap_or(&pane);
     let text = take_mail(&paths.mailbox(&pane, name))?;
     let out = json!({ "hookSpecificOutput": {
@@ -5266,10 +5365,10 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
     unsafe { std::env::set_var("PATH", path) };
     let replica = Store::open(&cfg.replica)?;
     eprintln!(
-        "agent-fleet host: host={} session={} herdr={} replica={} ({} events)",
+        "agent-fleet host: host={} session={} backend={} replica={} ({} events)",
         cfg.host,
         cfg.session,
-        cfg.herdr_socket.display(),
+        cfg.backend.describe(),
         cfg.replica.display(),
         replica.len()?
     );
@@ -6131,7 +6230,7 @@ pub(crate) mod tests {
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: sock,
+            backend: crate::pane::Backend::Herdr(sock),
             replica: dir.join("replica.db"),
             data_dir: dir.to_path_buf(),
             repos: Vec::new(),
@@ -8204,7 +8303,7 @@ pub(crate) mod tests {
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            backend: crate::pane::Backend::Herdr(dir.path().join("none.sock")),
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -8262,7 +8361,7 @@ pub(crate) mod tests {
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            backend: crate::pane::Backend::Herdr(dir.path().join("none.sock")),
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -8377,7 +8476,7 @@ pub(crate) mod tests {
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            backend: crate::pane::Backend::Herdr(dir.path().join("none.sock")),
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -8413,7 +8512,7 @@ pub(crate) mod tests {
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            backend: crate::pane::Backend::Herdr(dir.path().join("none.sock")),
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),

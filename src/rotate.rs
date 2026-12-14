@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use crate::event::{Level, MsgSent};
-use crate::host::{herdr_call, running_agent};
+use crate::host::running_agent;
 use crate::state::State;
 use crate::stuck::read_visible;
 
@@ -144,7 +144,7 @@ const REST_TRIES: usize = 5;
 /// retry finds it. A session still in the pane when the exit wait runs out is reported on
 /// `late` while the swap waits on.
 pub async fn finish(
-    sock: &Path,
+    backend: &crate::pane::Backend,
     pane: &str,
     name: &str,
     start: &[String],
@@ -152,7 +152,7 @@ pub async fn finish(
     w: &Waits,
     late: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> Result<()> {
-    let done = swap(sock, pane, name, start, w, late).await;
+    let done = swap(backend, pane, name, start, w, late).await;
     let back = match &done {
         Ok(()) => lock.with_extension("used"),
         Err(_) => lock.with_extension(""),
@@ -172,7 +172,7 @@ pub async fn finish(
 /// schedule from its brief and handover. Past `w.exit` with no dialog up, the stall is said once
 /// on `late` and the wait goes on for `w.gone`: the session may still leave (13 Dec).
 async fn leave(
-    sock: &Path,
+    backend: &crate::pane::Backend,
     pane: &str,
     w: &Waits,
     late: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
@@ -188,7 +188,7 @@ async fn leave(
     loop {
         // A pane back at its shell is `agent_not_found`, or (named) described with no agent in
         // it; any other hiccup is retried, and only a pane known to be empty ends the wait.
-        match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
+        match backend.call("agent.get", json!({ "target": pane })).await {
             Ok(got) if got.get("agent").is_none() => {
                 bail!("herdr described {pane} without its agent: {got}")
             }
@@ -204,9 +204,9 @@ async fn leave(
             }
         }
         if !answered {
-            match screen(sock, pane).await {
+            match screen(backend, pane).await {
                 Ok(t) if exit_dialog(&t) && exit_chosen(&t) => {
-                    match keys(sock, pane, &["enter"]).await {
+                    match keys(backend, pane, &["enter"]).await {
                         Ok(_) => answered = true,
                         Err(e) => eprintln!(
                             "agent-fleet: rotate: answer the exit dialog in {pane}: {e:#}"
@@ -228,7 +228,7 @@ async fn leave(
                 .map(|e| format!("; herdr's last answer: {e}"));
             let why = why.unwrap_or_default();
             // A dialog it could not answer goes back to the old session, which keeps the role.
-            let dialog = matches!(screen(sock, pane).await, Ok(t) if exit_dialog(&t));
+            let dialog = matches!(screen(backend, pane).await, Ok(t) if exit_dialog(&t));
             if dialog || now >= cap {
                 bail!(
                     "the old session in {pane} did not leave after /exit; no new session started{why}"
@@ -278,7 +278,7 @@ pub fn standing_leads(s: &State) -> Vec<String> {
 }
 
 async fn swap(
-    sock: &Path,
+    backend: &crate::pane::Backend,
     pane: &str,
     name: &str,
     start: &[String],
@@ -289,14 +289,14 @@ async fn swap(
     // seen at rest, so `/exit` is not queued behind a long turn.
     let mut resting = false;
     for _ in 0..REST_TRIES {
-        herdr_call(
-            sock,
-            "agent.wait",
-            json!({ "target": pane, "until": ["idle", "done"], "timeout_ms": 600_000 }),
-        )
-        .await
-        .context("the old session never ended its turn; it is still the coordinator")?;
-        let got = herdr_call(sock, "agent.get", json!({ "target": pane })).await?;
+        backend
+            .call(
+                "agent.wait",
+                json!({ "target": pane, "until": ["idle", "done"], "timeout_ms": 600_000 }),
+            )
+            .await
+            .context("the old session never ended its turn; it is still the coordinator")?;
+        let got = backend.call("agent.get", json!({ "target": pane })).await?;
         let status = got["agent"]["agent_status"].as_str().unwrap_or_default();
         if matches!(status, "idle" | "done") {
             resting = true;
@@ -306,20 +306,17 @@ async fn swap(
     if !resting {
         bail!("the old session in {pane} never stayed at rest; it is still the coordinator");
     }
-    herdr_call(
-        sock,
-        "agent.prompt",
-        json!({ "target": pane, "text": "/exit" }),
-    )
-    .await
-    .context("ask the old session to /exit; it is still the coordinator")?;
-    if let Err(e) = leave(sock, pane, w, late).await {
+    backend
+        .call("agent.prompt", json!({ "target": pane, "text": "/exit" }))
+        .await
+        .context("ask the old session to /exit; it is still the coordinator")?;
+    if let Err(e) = leave(backend, pane, w, late).await {
         // Leave the pane usable: a dialog still up would hold every later prompt.
-        let (tail, esc) = match screen(sock, pane).await {
+        let (tail, esc) = match screen(backend, pane).await {
             Ok(t) => {
                 let esc = match exit_dialog(&t) {
                     false => String::new(),
-                    true => match keys(sock, pane, &["esc"]).await {
+                    true => match keys(backend, pane, &["esc"]).await {
                         Ok(_) => "; its exit dialog got esc".into(),
                         Err(k) => format!("; its exit dialog is still up, esc failed: {k:#}"),
                     },
@@ -339,36 +336,58 @@ async fn swap(
     let mut probe = Ok(false);
     // Only before the first try: after a try herdr timed out on, the new session holds the
     // foreground, and the busy path below names it.
-    shell_back(sock, pane, w.shell).await;
+    shell_back(backend, pane, w.shell).await;
     for _ in 0..START_TRIES {
-        match tokio::process::Command::new(&start[0])
-            .args(&start[1..])
-            .output()
-            .await
-        {
-            Ok(out) if out.status.success() => return named(sock, pane, name).await,
-            Ok(out) => {
-                // herdr's CLI may answer its error on stdout.
-                let said = match String::from_utf8_lossy(&out.stderr).trim() {
-                    "" => String::from_utf8_lossy(&out.stdout).trim().to_string(),
-                    e => e.to_string(),
-                };
-                last = format!("{}: {said}", out.status)
+        let said = if backend.is_tmux() {
+            // tmux's `agent.start` is a call, not a spawned CLI: `start` is the program's
+            // own argv — kind its first word, args the rest.
+            match backend
+                .call(
+                    "agent.start",
+                    json!({
+                        "name": name,
+                        "kind": start[0],
+                        "pane_id": pane,
+                        "args": &start[1..],
+                        "timeout_ms": 120_000,
+                    }),
+                )
+                .await
+            {
+                Ok(_) => return named(backend, pane, name).await,
+                Err(e) => format!("{e:#}"),
             }
-            Err(e) => last = format!("run {}: {e}", start[0]),
-        }
+        } else {
+            match tokio::process::Command::new(&start[0])
+                .args(&start[1..])
+                .output()
+                .await
+            {
+                Ok(out) if out.status.success() => return named(backend, pane, name).await,
+                Ok(out) => {
+                    // herdr's CLI may answer its error on stdout.
+                    let said = match String::from_utf8_lossy(&out.stderr).trim() {
+                        "" => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+                        e => e.to_string(),
+                    };
+                    format!("{}: {said}", out.status)
+                }
+                Err(e) => format!("run {}: {e}", start[0]),
+            }
+        };
+        last = said;
         tokio::time::sleep(w.retry).await;
         // A busy pane is no shell to start in: another try only answers busy again, so wait for
         // herdr to see what runs there.
         let busy = last.contains("agent_pane_busy");
         let deadline = tokio::time::Instant::now() + if busy { w.seen } else { Duration::ZERO };
         loop {
-            probe = holds_agent(sock, pane).await;
+            probe = holds_agent(backend, pane).await;
             if let Ok(true) = probe {
                 eprintln!(
                     "agent-fleet: rotate: the start answered {last}, but {pane} holds the new session"
                 );
-                return named(sock, pane, name).await;
+                return named(backend, pane, name).await;
             }
             if tokio::time::Instant::now() >= deadline {
                 break;
@@ -377,10 +396,12 @@ async fn swap(
         }
         if busy {
             bail!(AtShell(format!(
-                "{} answered {last}, and herdr sees no agent in {pane} after {}s{}; do not start another session there: look at the pane, and if the coordinator runs in it, name it with: herdr agent rename {pane} {name}",
+                "{} answered {last}, and {} sees no agent in {pane} after {}s{}; do not start another session there: look at the pane, and if the coordinator runs in it, name it with: {}",
                 start[0],
+                backend.name(),
                 w.seen.as_secs(),
                 unread(&probe),
+                backend.rename_hint(pane, name),
             )));
         }
     }
@@ -389,10 +410,17 @@ async fn swap(
         Ok(_) => format!("{pane} is at its shell with no coordinator"),
         Err(_) => format!("{pane}'s state is unknown{}", unread(&probe)),
     };
+    // herdr's start argv is itself a shell command; tmux's is the program's argv, re-runnable
+    // as keys into the pane.
+    let start_it = match backend.is_tmux() {
+        true => backend.run_hint(pane, &cmd.join(" ")),
+        false => cmd.join(" "),
+    };
     Err(AtShell(format!(
-        "{} failed {START_TRIES} times ({last}); {state}; start it with: {} && herdr agent rename {pane} {name}",
+        "{} failed {START_TRIES} times ({last}); {state}; start it with: {} && {}",
         start[0],
-        cmd.join(" ")
+        start_it,
+        backend.rename_hint(pane, name),
     ))
     .into())
 }
@@ -400,10 +428,13 @@ async fn swap(
 /// Wait up to `wait` for `pane`'s shell to be its foreground process group, as herdr requires
 /// of a pane it starts an agent in. Past the wait, or when herdr cannot say, the start is tried
 /// anyway and reports what herdr answers.
-async fn shell_back(sock: &Path, pane: &str, wait: Duration) {
+async fn shell_back(backend: &crate::pane::Backend, pane: &str, wait: Duration) {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
-        match herdr_call(sock, "pane.process_info", json!({ "pane_id": pane })).await {
+        match backend
+            .call("pane.process_info", json!({ "pane_id": pane }))
+            .await
+        {
             Ok(got) => {
                 let info = &got["process_info"];
                 if info["shell_pid"].as_u64().is_some()
@@ -430,8 +461,8 @@ async fn shell_back(sock: &Path, pane: &str, wait: Duration) {
 
 /// Whether herdr describes an agent in `pane`; a pane at its shell is `agent_not_found` or, when
 /// named, described with no agent in it.
-async fn holds_agent(sock: &Path, pane: &str) -> Result<bool> {
-    match herdr_call(sock, "agent.get", json!({ "target": pane })).await {
+async fn holds_agent(backend: &crate::pane::Backend, pane: &str) -> Result<bool> {
+    match backend.call("agent.get", json!({ "target": pane })).await {
         Ok(got) if got.get("agent").is_none() => {
             bail!("herdr described {pane} without its agent: {got}")
         }
@@ -451,11 +482,12 @@ fn unread(probe: &Result<bool>) -> String {
 
 /// herdr starts the agent unnamed in a pane at its shell (#402): name it, or its tells are
 /// signed by the pane id.
-async fn named(sock: &Path, pane: &str, name: &str) -> Result<()> {
+async fn named(backend: &crate::pane::Backend, pane: &str, name: &str) -> Result<()> {
     let named = json!({ "target": pane, "name": name });
-    if let Err(e) = herdr_call(sock, "agent.rename", named).await {
+    if let Err(e) = backend.call("agent.rename", named).await {
         eprintln!(
-            "agent-fleet: rotate: name {pane} {name}: {e:#}; run: herdr agent rename {pane} {name}"
+            "agent-fleet: rotate: name {pane} {name}: {e:#}; run: {}",
+            backend.rename_hint(pane, name)
         );
     }
     Ok(())
@@ -504,21 +536,22 @@ fn exit_chosen(screen: &str) -> bool {
     })
 }
 
-async fn screen(sock: &Path, pane: &str) -> Result<String> {
-    let got = read_visible(sock, pane).await?;
+async fn screen(backend: &crate::pane::Backend, pane: &str) -> Result<String> {
+    let got = read_visible(backend, pane).await?;
     match got["read"]["text"].as_str() {
         Some(t) => Ok(t.to_string()),
         None => bail!("no read.text in herdr's reply {got}"),
     }
 }
 
-async fn keys(sock: &Path, pane: &str, ks: &[&str]) -> Result<serde_json::Value> {
-    herdr_call(
-        sock,
-        "agent.send_keys",
-        json!({ "target": pane, "keys": ks }),
-    )
-    .await
+async fn keys(
+    backend: &crate::pane::Backend,
+    pane: &str,
+    ks: &[&str],
+) -> Result<serde_json::Value> {
+    backend
+        .call("agent.send_keys", json!({ "target": pane, "keys": ks }))
+        .await
 }
 
 // ---------- the context-driven rotation trigger ----------
@@ -891,9 +924,17 @@ mod tests {
         };
         let (d, _fake, sock, start) = rig(named, 0).await;
         let lock = rotating_path(d.path());
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
-            .await
-            .unwrap();
+        finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &FAST,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(starts(d.path()), 1);
     }
 
@@ -901,9 +942,17 @@ mod tests {
     async fn the_started_pane_keeps_the_coordinators_name_so_its_tells_are_signed_by_it() {
         let (d, fake, sock, start) = rig(Pane::default(), 0).await;
         let lock = rotating_path(d.path());
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
-            .await
-            .unwrap();
+        finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &FAST,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             *fake.renames.lock().unwrap(),
             [("w:1".to_string(), "coordinator".to_string())]
@@ -914,9 +963,17 @@ mod tests {
     async fn a_failed_start_after_the_old_session_left_is_at_shell_one_that_never_left_is_not() {
         let (d, _fake, sock, start) = rig(Pane::default(), 3).await;
         let lock = rotating_path(d.path());
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
-            .await
-            .unwrap_err();
+        let err = finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &FAST,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(err.downcast_ref::<AtShell>().is_some(), "{err:#}");
         let stubborn = Pane {
             stubborn: true,
@@ -928,9 +985,17 @@ mod tests {
             exit: Duration::from_millis(300),
             ..FAST
         };
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits, None)
-            .await
-            .unwrap_err();
+        let err = finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &waits,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(err.downcast_ref::<AtShell>().is_none(), "{err:#}");
     }
 
@@ -1110,9 +1175,17 @@ mod tests {
     async fn a_start_herdr_timed_out_on_that_did_start_is_a_rotation_not_a_failure() {
         let (d, fake, sock, start) = rig_slow_start(Pane::default()).await;
         let lock = rotating_path(d.path());
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
-            .await
-            .unwrap();
+        finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &FAST,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(starts(d.path()), 1, "no second start over a live session");
         assert_eq!(
             *fake.renames.lock().unwrap(),
@@ -1130,9 +1203,17 @@ mod tests {
         };
         let (d, fake, sock, start) = rig_slow_start(slow).await;
         let lock = rotating_path(d.path());
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
-            .await
-            .unwrap();
+        finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &FAST,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             starts(d.path()),
             2,
@@ -1150,9 +1231,17 @@ mod tests {
         };
         let (d, _fake, sock, start) = rig_slow_start(unseen).await;
         let lock = rotating_path(d.path());
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
-            .await
-            .unwrap_err();
+        let err = finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &FAST,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(err.downcast_ref::<AtShell>().is_some(), "{err:#}");
         let err = format!("{err:#}");
         assert_eq!(starts(d.path()), 2, "no third try into a busy pane");
@@ -1171,10 +1260,18 @@ mod tests {
         };
         let (d, _fake, sock, start) = rig_slow_start(blind).await;
         let lock = rotating_path(d.path());
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &FAST,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("herdr could not read it"), "{err}");
         assert!(err.contains("try again"), "{err}");
     }
@@ -1202,9 +1299,17 @@ mod tests {
         );
         let start = vec!["sh".into(), "-c".into(), script];
         let lock = rotating_path(d.path());
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
-            .await
-            .unwrap();
+        finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &FAST,
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(starts(d.path()), 1, "started once, at the shell");
         assert_eq!(*fake.winding_down.lock().unwrap(), 0);
     }
@@ -1219,9 +1324,17 @@ mod tests {
         };
         let (d, fake, sock, start) = rig_slow_start(unseen).await;
         let lock = rotating_path(d.path());
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
-            .await
-            .unwrap();
+        finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &FAST,
+            None,
+        )
+        .await
+        .unwrap();
         let calls = fake.calls.lock().unwrap().clone();
         let waits = calls.iter().filter(|c| *c == "pane.process_info").count();
         assert_eq!(waits, 1, "{calls:?}");
@@ -1237,9 +1350,17 @@ mod tests {
         *fake.busy.lock().unwrap() = 1;
         let lock = rotating_path(d.path());
 
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
-            .await
-            .unwrap();
+        finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &FAST,
+            None,
+        )
+        .await
+        .unwrap();
 
         let calls = fake.calls.lock().unwrap().clone();
         let rest = ["agent.wait", "agent.get"];
@@ -1270,7 +1391,17 @@ mod tests {
             exit: Duration::from_millis(300),
             ..FAST
         };
-        let err = format!("{:#}", leave(&sock, "w:1", &waits, None).await.unwrap_err());
+        let err = format!(
+            "{:#}",
+            leave(
+                &crate::pane::Backend::Herdr(sock.clone()),
+                "w:1",
+                &waits,
+                None
+            )
+            .await
+            .unwrap_err()
+        );
         assert!(err.contains("herdr's last answer"), "{err}");
         assert!(err.contains("try again"), "{err}");
     }
@@ -1287,9 +1418,17 @@ mod tests {
             exit: Duration::from_millis(300),
             ..FAST
         };
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits, None)
-            .await
-            .unwrap_err();
+        let err = finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &waits,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("/exit"), "{err}");
         assert_eq!(starts(d.path()), 0);
         assert!(
@@ -1315,7 +1454,7 @@ mod tests {
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         finish(
-            &sock,
+            &crate::pane::Backend::Herdr(sock.clone()),
             "w:1",
             "coordinator",
             &start,
@@ -1350,9 +1489,17 @@ mod tests {
         *fake.leave_after.lock().unwrap() = 2;
         let lock = rotating_path(d.path());
 
-        finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
-            .await
-            .unwrap();
+        finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &FAST,
+            None,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(*fake.keys.lock().unwrap(), ["enter"], "option 1, once");
         assert_eq!(starts(d.path()), 1);
@@ -1372,9 +1519,17 @@ mod tests {
             ..FAST
         };
 
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits, None)
-            .await
-            .unwrap_err();
+        let err = finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &waits,
+            None,
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(
             *fake.keys.lock().unwrap(),
@@ -1404,9 +1559,17 @@ mod tests {
             ..FAST
         };
 
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &waits, None)
-            .await
-            .unwrap_err();
+        let err = finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &waits,
+            None,
+        )
+        .await
+        .unwrap_err();
 
         assert_eq!(*fake.keys.lock().unwrap(), ["esc"], "never enter on Stay");
         assert!(format!("{err:#}").contains("got esc"), "{err:#}");
@@ -1472,9 +1635,17 @@ mod tests {
         let (d, _fake, sock, start) = rig(bad, 0).await;
         let lock = rotating_path(d.path());
         assert!(
-            finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
-                .await
-                .is_err()
+            finish(
+                &crate::pane::Backend::Herdr(sock.clone()),
+                "w:1",
+                "coordinator",
+                &start,
+                &lock,
+                &FAST,
+                None
+            )
+            .await
+            .is_err()
         );
         assert_eq!(starts(d.path()), 0);
     }
@@ -1483,10 +1654,18 @@ mod tests {
     async fn a_failing_start_is_retried_then_reported_with_its_error() {
         let (d, _fake, sock, start) = rig(Pane::default(), 3).await;
         let lock = rotating_path(d.path());
-        let err = finish(&sock, "w:1", "coordinator", &start, &lock, &FAST, None)
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = finish(
+            &crate::pane::Backend::Herdr(sock.clone()),
+            "w:1",
+            "coordinator",
+            &start,
+            &lock,
+            &FAST,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert_eq!(starts(d.path()), START_TRIES);
         assert!(err.contains("at its shell"), "{err}");
         assert!(

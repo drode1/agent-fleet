@@ -63,7 +63,8 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/store.rs` | The append-only SQLite log. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
-| `src/host.rs` | The host agent: herdr presence, replica, doorbells. |
+| `src/host.rs` | The host agent: pane presence, replica, doorbells. |
+| `src/pane.rs` | The pane backend: `[pane] backend` picks herdr's socket or the tmux CLI; both answer the same method vocabulary (`agent.*`, `pane.*`, `workspace.*`, `worktree.*`). |
 | `src/scan.rs` | Processes and worktrees on this machine. |
 | `src/broadcast.rs` | `broadcast`: audience resolution, the role gate, the forward to a lead, the same-text loop guard, lock-grant notices. |
 | `src/hog.rs` | Process-group CPU hogs: sampling, ownership, the three-sample watch. |

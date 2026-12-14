@@ -14,6 +14,7 @@ mod idle;
 mod kill;
 mod merge;
 mod orphanpr;
+mod pane;
 mod prs;
 mod queued;
 mod quota;
@@ -59,7 +60,7 @@ use store::Store;
 #[command(version = env!("AGENT_FLEET_VERSION"), about)]
 struct Cli {
     /// Which fleet: one instance per project or product, each with its own hub, log, token,
-    /// spool, replica and fleet.toml [default: in a herdr pane, the instance named after its
+    /// spool, replica and fleet.toml [default: in a pane, the instance named after its
     /// session when that instance has a hub file; else `default`].
     #[arg(
         long,
@@ -75,7 +76,7 @@ struct Cli {
     /// Bearer token file [default: <data dir>/token].
     #[arg(long, global = true, env = "AGENT_FLEET_TOKEN_FILE")]
     token_file: Option<PathBuf>,
-    /// Who is writing: `agent:<host>/<session>/<name>`. Derived from herdr when run inside a pane.
+    /// Who is writing: `agent:<host>/<session>/<name>`. Derived from the pane backend when run inside a pane.
     #[arg(long = "as", global = true, env = "AGENT_FLEET_AGENT")]
     me: Option<String>,
     /// Project for events that do not name one through a task id.
@@ -118,11 +119,12 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Run the host agent for one herdr session: presence, machine load/memory/disk, replica,
+    /// Run the host agent for one pane session: presence, machine load/memory/disk, replica,
     /// doorbell delivery, and spawn requests for this host.
     Host {
+        /// herdr's pane socket; a `[pane] backend = "tmux"` fleet.toml asks for none.
         #[arg(long, env = "HERDR_SOCKET_PATH")]
-        herdr_socket: PathBuf,
+        herdr_socket: Option<PathBuf>,
         #[arg(long, env = "HERDR_SESSION")]
         session: String,
         /// A repository whose worktrees to watch even when no agent works in it, as
@@ -177,7 +179,7 @@ enum Cmd {
     /// with the project rules to read for it. Start the one coordinator with it, e.g.
     /// `claude --append-system-prompt "$(agent-fleet coordinator)"`, then
     /// `agent-fleet role me root-coordinator`. With a program (`claude`) it starts that program
-    /// with the prompt loaded, in this terminal or in the herdr pane named by `--pane`; its first
+    /// with the prompt loaded, in this terminal or in the pane named by `--pane`; its first
     /// message has it take the root-coordinator role. `tick` snapshots host pressure, quota,
     /// PRs and probes and wakes it only on change; `rotate` hands the role to a fresh session.
     #[command(args_conflicts_with_subcommands = true)]
@@ -186,7 +188,7 @@ enum Cmd {
         cmd: Option<CoordinatorCmd>,
         /// The agent program to start (only `claude`). Omit to print the prompt.
         program: Option<String>,
-        /// Start it in this herdr pane (at a shell prompt) instead of this terminal.
+        /// Start it in this pane (at a shell prompt) instead of this terminal.
         #[arg(long, requires = "program")]
         pane: Option<String>,
     },
@@ -433,11 +435,11 @@ enum Cmd {
         #[arg(long, value_name = "REASON", conflicts_with = "worktree")]
         replace_lead: Option<String>,
     },
-    /// Re-register a live herdr pane as the named agent the hub lost (its name was dropped when
-    /// it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another
+    /// Re-register a live pane as the named agent the hub lost (its name was dropped when
+    /// it restarted in the pane). Run in a pane of the same session. Refuses a pane another
     /// agent holds and a name already up in another pane.
     Adopt {
-        /// The herdr pane id, e.g. `w1:p1`.
+        /// The pane id, e.g. `w1:p1` under herdr, `%1` under tmux.
         pane: String,
         /// The agent's name.
         name: String,
@@ -446,7 +448,7 @@ enum Cmd {
     /// only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail.
     /// The fold counts it when the writer is the reviewer the host spawned for the PR at this
     /// sha, or a lead or root; the PR's own implementer's verdict is refused, naming its
-    /// writer, while a CHANGES is a veto anyone may write. In a herdr pane the writer is the
+    /// writer, while a CHANGES is a veto anyone may write. In a pane the writer is the
     /// pane's agent; a `--as` that disagrees is refused.
     Verdict {
         /// `<owner/repo>#<pr>`.
@@ -722,7 +724,7 @@ enum ApiCmd {
 
 #[derive(Subcommand)]
 enum CoordinatorCmd {
-    /// Hand the root-coordinator role to a fresh session in this herdr pane, under the same
+    /// Hand the root-coordinator role to a fresh session in this pane, under the same
     /// name, so its role and unread tells carry over. Run it as the coordinator, after writing
     /// the handover (open asks, in-flight work, decisions pending, standing leads) to
     /// `coordinator-handover.md` in the config dir. Then end the turn: once this session is
@@ -831,7 +833,7 @@ enum AskCmd {
 enum HookCmd {
     /// PreToolUse hook for Claude Code and Devin CLI: reads the tool call on stdin and refuses
     /// (exit 2) a shell command that runs a raw kill, pkill or killall, starts an agent outside
-    /// herdr, or types into another agent's herdr pane (use `agent-fleet tell`).
+    /// herdr, or types into another agent's pane (use `agent-fleet tell`).
     Bash,
     /// Claude Code status-line command: records the `rate_limits` it is fed for the host to
     /// publish as `agent.quota`, then runs an optional wrapped command on the same stdin and
@@ -843,7 +845,7 @@ enum HookCmd {
     },
     /// Harness hook (Claude Code `StopFailure`/`Notification`/`PreCompact`/`Stop`/
     /// `UserPromptSubmit`, and any harness whose payload matches): maps the hook JSON on
-    /// stdin to an `agent.signal` event and writes it. Never fails; outside herdr it exits 0.
+    /// stdin to an `agent.signal` event and writes it. Never fails; outside a pane it exits 0.
     Signal {
         /// Ignored: a hook exits 0 on any error, argument errors included.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -1019,41 +1021,41 @@ impl Ctx {
         self.pane_agent().await
     }
 
-    /// The agent this herdr pane holds, answered by herdr itself.
+    /// The agent this pane holds, answered by the pane's backend (herdr's socket or the tmux
+    /// server a `[pane] backend = "tmux"` fleet runs).
     async fn pane_agent(&self) -> Result<Actor> {
-        if let (Ok("1"), Ok(pane), Ok(session), Ok(sock)) = (
-            std::env::var("HERDR_ENV").as_deref(),
-            std::env::var("HERDR_PANE_ID"),
-            std::env::var("HERDR_SESSION"),
-            std::env::var("HERDR_SOCKET_PATH"),
-        ) {
-            // The pane id stands in only for an agent herdr knows to be unnamed, as `agent-fleet host`
-            // does; a failed lookup must not quietly give this agent a second identity.
-            let got = host::herdr_call(sock.as_ref(), "agent.get", json!({ "target": pane }))
-                .await
-                .map_err(|err| {
-                    anyhow::anyhow!(
-                        "could not ask herdr which agent this pane holds ({err:#}); pass --as or set AGENT_FLEET_AGENT"
-                    )
-                })?;
-            let name = got["agent"]["name"].as_str().map_or(pane, str::to_string);
-            return Ok(Actor {
-                kind: ActorKind::Agent,
-                id: format!("agent:{}/{session}/{name}", self.host_name()),
-            });
-        }
-        bail!("who is writing? pass --as agent:<host>/<session>/<name> or set AGENT_FLEET_AGENT")
+        let Some(in_pane) = crate::pane::in_pane() else {
+            bail!(
+                "who is writing? pass --as agent:<host>/<session>/<name> or set AGENT_FLEET_AGENT"
+            )
+        };
+        // The pane id stands in only for an agent the backend knows to be unnamed, as
+        // `agent-fleet host` does; a failed lookup must not quietly give this agent a second
+        // identity.
+        let got = in_pane
+            .backend
+            .call("agent.get", json!({ "target": in_pane.pane }))
+            .await
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "could not ask {} which agent this pane holds ({err:#}); pass --as or set AGENT_FLEET_AGENT",
+                    in_pane.backend.name()
+                )
+            })?;
+        let name = got["agent"]["name"]
+            .as_str()
+            .map_or_else(|| in_pane.pane.clone(), str::to_string);
+        Ok(Actor {
+            kind: ActorKind::Agent,
+            id: format!("agent:{}/{}/{name}", self.host_name(), in_pane.session),
+        })
     }
 
     /// Who `verdict` writes as. The hub does not authenticate the writer per agent, so in a
-    /// herdr pane the verdict pins the pane's own agent — a `--as` or `AGENT_FLEET_AGENT`
+    /// pane the verdict pins the pane's own agent — a `--as` or `AGENT_FLEET_AGENT`
     /// that disagrees is refused rather than let an agent write in another's name.
     async fn verdict_me(&self) -> Result<Actor> {
-        let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"))
-            && std::env::var("HERDR_PANE_ID").is_ok()
-            && std::env::var("HERDR_SESSION").is_ok()
-            && std::env::var("HERDR_SOCKET_PATH").is_ok();
-        if !in_pane {
+        if crate::pane::in_pane().is_none() {
             return self.me().await;
         }
         let pane = self.pane_agent().await?;
@@ -1328,7 +1330,7 @@ fn every_instance(matches: &clap::ArgMatches, base: &std::path::Path) -> Result<
 }
 
 /// `init` and `repo`: the instance's config dir only; no hub.
-fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
+async fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
     let dir =
         spawn::machine_dir(instance).context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
     match cmd {
@@ -1378,10 +1380,17 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
                 print!("{prompt}");
                 return Ok(());
             };
+            let in_pane = crate::pane::in_pane();
             let argv = setup::coordinator_argv(
                 program,
                 &setup::write_prompt(&dir, setup::PROMPT_FILE, &prompt)?,
-                pane.as_deref().map(|p| (p, COORDINATOR)),
+                pane.as_deref().map(|p| {
+                    (
+                        p,
+                        COORDINATOR,
+                        in_pane.as_ref().is_some_and(|i| i.backend.is_tmux()),
+                    )
+                }),
                 setup::COORDINATOR_OPENING,
                 setup::coordinator_model(&dir)?.as_deref(),
             )?;
@@ -1395,6 +1404,34 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
                 let err = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
                 return Err(anyhow::Error::new(err).context(format!("start {}", argv[0])));
             };
+            if in_pane.is_none() && crate::pane::wants_tmux(Some(dir.as_path())) {
+                bail!("run `coordinator --pane` inside a pane of the fleet's tmux session");
+            }
+            if let Some(in_pane) = in_pane.filter(|i| i.backend.is_tmux()) {
+                in_pane
+                    .backend
+                    .call(
+                        "agent.start",
+                        json!({
+                            "name": COORDINATOR,
+                            "kind": &argv[0],
+                            "pane_id": pane,
+                            "args": &argv[1..],
+                            "timeout_ms": 120_000,
+                        }),
+                    )
+                    .await
+                    .context("agent.start")?;
+                in_pane
+                    .backend
+                    .call(
+                        "agent.rename",
+                        json!({ "target": pane, "name": COORDINATOR }),
+                    )
+                    .await
+                    .context("agent.rename")?;
+                return Ok(());
+            }
             let st = std::process::Command::new(&argv[0])
                 .args(&argv[1..])
                 .status()
@@ -1433,7 +1470,7 @@ async fn main() -> Result<()> {
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     if matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)
-        && let Ok(session) = std::env::var("HERDR_SESSION")
+        && let Some(session) = pane::env_session()
         && let Ok(base) = Paths::base()
         && let Some(name) = client::session_instance(&base, &session)
     {
@@ -1550,7 +1587,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } | Cmd::Repo { .. } = &cli.cmd {
-        return machine_config(&cli.cmd, &cli.instance);
+        return machine_config(&cli.cmd, &cli.instance).await;
     }
     if let Cmd::Dev { cmd } = &cli.cmd
         && !matches!(
@@ -1586,13 +1623,8 @@ async fn main() -> Result<()> {
         } => {
             let dir = spawn::machine_dir(&ctx.cli.instance)
                 .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
-            let (Ok(pane), Some(sock)) = (
-                std::env::var("HERDR_PANE_ID"),
-                std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
-            ) else {
-                bail!(
-                    "run rotate in the coordinator's herdr pane: HERDR_PANE_ID and HERDR_SOCKET_PATH are unset"
-                );
+            let Some(in_pane) = crate::pane::in_pane() else {
+                bail!("run rotate in the coordinator's pane: no fleet pane is here");
             };
             let log_path = dir.join("coordinator-rotate.log");
             let me = ctx.me().await?;
@@ -1610,7 +1642,7 @@ async fn main() -> Result<()> {
                     let argv = setup::coordinator_argv(
                         "claude",
                         &file,
-                        Some((pane, name)),
+                        Some((pane, name, in_pane.backend.is_tmux())),
                         rotate::ROTATED_OPENING,
                         setup::coordinator_model(&dir)?.as_deref(),
                     )?;
@@ -1665,7 +1697,7 @@ async fn main() -> Result<()> {
                         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
                         let swap = async move {
                             rotate::finish(
-                                &sock,
+                                &in_pane.backend,
                                 pane,
                                 name,
                                 &argv,
@@ -1716,7 +1748,7 @@ async fn main() -> Result<()> {
             }
             let state = ctx.state().await?;
             rotate::refuse_unless_coordinator(&state, &me.id)?;
-            rotate::name_of(&me.id, &pane)?;
+            rotate::name_of(&me.id, &in_pane.pane)?;
             rotate::read_handover(&dir, std::time::SystemTime::now())?;
             let lock = rotate::take_handover(&dir, &log_path)?;
             let log = std::fs::OpenOptions::new()
@@ -1728,7 +1760,7 @@ async fn main() -> Result<()> {
             use std::os::unix::process::CommandExt;
             let child = std::process::Command::new(std::env::current_exe()?)
                 .args(["--instance", &ctx.cli.instance, "coordinator", "rotate"])
-                .args(["--finish", &pane])
+                .args(["--finish", &in_pane.pane])
                 .stdin(std::process::Stdio::null())
                 .stdout(log.try_clone()?)
                 .stderr(log)
@@ -1747,8 +1779,9 @@ async fn main() -> Result<()> {
                 }
             }
             println!(
-                "rotating {}: end this turn now. Once you are idle you get /exit and a fresh session starts in {pane} with the handover; progress in {}, a failure comes back as a tell",
+                "rotating {}: end this turn now. Once you are idle you get /exit and a fresh session starts in {} with the handover; progress in {}, a failure comes back as a tell",
                 me.id,
+                in_pane.pane,
                 log_path.display()
             );
         }
@@ -1928,10 +1961,13 @@ async fn main() -> Result<()> {
             waiting_min,
             stuck_act,
         } => {
+            let config_dir = spawn::machine_dir(&ctx.cli.instance);
+            let backend =
+                pane::Backend::configured(config_dir.as_deref(), session, herdr_socket.clone())?;
             let cfg = host::Config {
                 host: ctx.host_name(),
                 session: session.clone(),
-                herdr_socket: herdr_socket.clone(),
+                backend,
                 replica: ctx.paths.replica(),
                 data_dir: ctx.paths.dir.clone(),
                 repos: repos
@@ -1946,7 +1982,7 @@ async fn main() -> Result<()> {
                             .map(|s| (s, d.clone()))
                     })
                     .collect(),
-                config_dir: spawn::machine_dir(&ctx.cli.instance),
+                config_dir,
                 locks: locks.clone(),
                 stall_min: *stall_min,
                 waiting_min: *waiting_min,
@@ -2178,26 +2214,24 @@ async fn main() -> Result<()> {
             );
         }
         Cmd::Adopt { pane, name } => {
-            let (Some(sock), Ok(session)) = (
-                std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
-                std::env::var("HERDR_SESSION"),
-            ) else {
-                bail!("run adopt in a herdr pane: HERDR_SOCKET_PATH and HERDR_SESSION are unset");
+            let Some(in_pane) = crate::pane::in_pane() else {
+                bail!("run adopt in a fleet pane: no pane of this fleet is here");
             };
             let state = ctx.state().await?;
             let host_name = ctx.host_name();
-            let plan = adopt::plan(&state, &host_name, &session, pane, name)
+            let plan = adopt::plan(&state, &host_name, &in_pane.session, pane, name)
                 .map_err(anyhow::Error::msg)?;
-            let got = host::herdr_call(&sock, "agent.get", json!({ "target": pane })).await?;
+            let got = in_pane
+                .backend
+                .call("agent.get", json!({ "target": pane }))
+                .await?;
             if host::running_agent(&got).is_none() {
-                bail!("pane {pane} holds no agent herdr knows");
+                bail!("pane {pane} holds no agent");
             }
-            host::herdr_call(
-                &sock,
-                "agent.rename",
-                json!({ "target": pane, "name": name }),
-            )
-            .await?;
+            in_pane
+                .backend
+                .call("agent.rename", json!({ "target": pane, "name": name }))
+                .await?;
             let body = Known::AgentRenamed(event::AgentRenamed {
                 agent: plan.agent.clone(),
                 pane: pane.clone(),
@@ -2245,12 +2279,11 @@ async fn main() -> Result<()> {
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,
             // the finding says "fleet bug" and offers no kill (#449).
             doctor::self_check(&state, &ctx.host_name(), &mut f);
-            // Only from inside a herdr pane: that session's herdr is the one to compare with.
-            if let (Some(sock), Ok(session)) = (
-                std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
-                std::env::var("HERDR_SESSION"),
-            ) && let Ok(list) = host::herdr_call(&sock, "agent.list", json!({})).await
+            // Only from inside a fleet pane: that session's backend is the one to compare with.
+            if let Some(in_pane) = crate::pane::in_pane()
+                && let Ok(list) = in_pane.backend.call("agent.list", json!({})).await
             {
+                let session = in_pane.session;
                 let panes: Vec<(String, Option<String>)> = list["agents"]
                     .as_array()
                     .into_iter()
@@ -3431,7 +3464,7 @@ async fn main() -> Result<()> {
                         "{agent} has no spawn record and no tree the fleet made for it can be shown here; `agent-fleet retire --worktree <path>` retires a tree by path"
                     );
                 };
-                let sock = std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from);
+                let backend = crate::pane::in_pane().map(|i| i.backend);
                 let done = retire::run_unrecorded(
                     &u,
                     &retire::PathArgs {
@@ -3442,7 +3475,7 @@ async fn main() -> Result<()> {
                         machine: spawn::machine_dir(&ctx.cli.instance),
                         data_dir: &ctx.paths.dir,
                     },
-                    sock.as_deref(),
+                    backend.as_ref(),
                 )
                 .await;
                 if done.ok {
@@ -3526,7 +3559,7 @@ async fn main() -> Result<()> {
                 machine: spawn::machine_dir(&ctx.cli.instance),
                 cwd_checkout: git_toplevel().ok().map(PathBuf::from),
                 data_dir: &ctx.paths.dir,
-                sock: std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
+                backend: crate::pane::in_pane().map(|i| i.backend),
             };
             let done = retire::run_here(&here).await;
             let sweeps = if done.ok {

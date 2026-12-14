@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::client::Refused;
 use crate::event::*;
-use crate::host::{Host, herdr_call};
+use crate::host::Host;
 use crate::state::{Spawn, State};
 
 // ---------- the project's fleet.toml ----------
@@ -194,7 +194,7 @@ pub fn ios_on(checkouts: &BTreeMap<String, PathBuf>, machine: Option<&Path>) -> 
 }
 
 fn default_session() -> String {
-    std::env::var("HERDR_SESSION").unwrap_or_default()
+    crate::pane::env_session().unwrap_or_default()
 }
 
 fn default_base() -> String {
@@ -592,7 +592,7 @@ fn toplevel() -> Result<PathBuf> {
 fn with_session(found: (FleetConfig, PathBuf)) -> Result<(FleetConfig, PathBuf)> {
     if found.0.session.is_empty() {
         bail!(
-            "fleet.toml names no `session` and HERDR_SESSION is not set; run inside herdr or set `session`"
+            "fleet.toml names no `session` and the process is in no pane's session; run inside a pane or set `session`"
         );
     }
     Ok(found)
@@ -1677,19 +1677,20 @@ async fn worktree_create(
     r: &SpawnRequested,
     base: &str,
 ) -> Result<Value> {
-    herdr_call(
-        &host.cfg.herdr_socket,
-        "worktree.create",
-        json!({
-            "cwd": checkout,
-            "branch": r.branch,
-            "base": base,
-            "label": label_of(r),
-            "focus": false,
-            "trust_repository": true,
-        }),
-    )
-    .await
+    host.cfg
+        .backend
+        .call(
+            "worktree.create",
+            json!({
+                "cwd": checkout,
+                "branch": r.branch,
+                "base": base,
+                "label": label_of(r),
+                "focus": false,
+                "trust_repository": true,
+            }),
+        )
+        .await
 }
 
 /// A branch left by an earlier failed spawn is removed ONLY while it holds no work: no commit
@@ -1745,12 +1746,11 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State) -> b
         }
     }
     eprintln!("agent-fleet host: spawn: clearing stale leftovers of {branch}");
-    if let Ok(list) = herdr_call(
-        &host.cfg.herdr_socket,
-        "worktree.list",
-        json!({ "cwd": checkout }),
-    )
-    .await
+    if let Ok(list) = host
+        .cfg
+        .backend
+        .call("worktree.list", json!({ "cwd": checkout }))
+        .await
     {
         let ws = list["worktrees"]
             .as_array()
@@ -1760,12 +1760,14 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State) -> b
             .and_then(|w| w["open_workspace_id"].as_str())
             .map(str::to_string);
         if let Some(ws) = ws {
-            let _ = herdr_call(
-                &host.cfg.herdr_socket,
-                "worktree.remove",
-                json!({ "workspace_id": ws, "force": true }),
-            )
-            .await;
+            let _ = host
+                .cfg
+                .backend
+                .call(
+                    "worktree.remove",
+                    json!({ "workspace_id": ws, "force": true }),
+                )
+                .await;
         }
     }
     if let Some(p) = &stale {
@@ -1892,14 +1894,14 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
 /// `line` typed into the pane's shell as one input submission. One submission keeps a terminal
 /// control reply from landing between the text and Enter. The caller retries: permanent herdr
 /// API errors must not hide inside a retry loop here.
-async fn pane_input(sock: &Path, pane: &str, line: &str) -> Result<()> {
-    herdr_call(
-        sock,
-        "pane.send_input",
-        json!({ "pane_id": pane, "text": line, "keys": ["enter"] }),
-    )
-    .await
-    .map(|_| ())
+async fn pane_input(backend: &crate::pane::Backend, pane: &str, line: &str) -> Result<()> {
+    backend
+        .call(
+            "pane.send_input",
+            json!({ "pane_id": pane, "text": line, "keys": ["enter"] }),
+        )
+        .await
+        .map(|_| ())
 }
 
 /// An error a retry cannot fix: the pane or method is gone, or herdr rejected the request shape.
@@ -1916,22 +1918,22 @@ fn permanent_pane_error(e: &anyhow::Error) -> bool {
     .any(|code| s.contains(code))
 }
 
-async fn pane_ctrl_c(sock: &Path, pane: &str) -> Result<()> {
-    herdr_call(
-        sock,
-        "pane.send_keys",
-        json!({ "pane_id": pane, "keys": ["ctrl+c"] }),
-    )
-    .await
-    .map(|_| ())
+async fn pane_ctrl_c(backend: &crate::pane::Backend, pane: &str) -> Result<()> {
+    backend
+        .call(
+            "pane.send_keys",
+            json!({ "pane_id": pane, "keys": ["ctrl+c"] }),
+        )
+        .await
+        .map(|_| ())
 }
 
 /// ctrl-c is load-bearing cleanup, so a transient submission failure is retried and a permanent
 /// one fails fast; its success is never silently ignored.
-async fn pane_ctrl_c_retried(sock: &Path, pane: &str) -> Result<()> {
+async fn pane_ctrl_c_retried(backend: &crate::pane::Backend, pane: &str) -> Result<()> {
     let mut err = anyhow!("pane.send_keys never ran");
     for _ in 0..CONFIRM_TRIES {
-        match pane_ctrl_c(sock, pane).await {
+        match pane_ctrl_c(backend, pane).await {
             Ok(()) => return Ok(()),
             Err(e) if permanent_pane_error(&e) => {
                 return Err(e.context("ctrl-c rejected permanently"));
@@ -1945,20 +1947,20 @@ async fn pane_ctrl_c_retried(sock: &Path, pane: &str) -> Result<()> {
     Err(err.context("ctrl-c never reached the pane"))
 }
 
-async fn pane_wait_marker(sock: &Path, pane: &str, marker: &str) -> Result<()> {
-    herdr_call(
-        sock,
-        "pane.wait_for_output",
-        json!({
-            "pane_id": pane,
-            "source": "recent_unwrapped",
-            "lines": 80,
-            "match": { "type": "substring", "value": marker },
-            "timeout_ms": 2_000,
-        }),
-    )
-    .await
-    .map(|_| ())
+async fn pane_wait_marker(backend: &crate::pane::Backend, pane: &str, marker: &str) -> Result<()> {
+    backend
+        .call(
+            "pane.wait_for_output",
+            json!({
+                "pane_id": pane,
+                "source": "recent_unwrapped",
+                "lines": 80,
+                "match": { "type": "substring", "value": marker },
+                "timeout_ms": 2_000,
+            }),
+        )
+        .await
+        .map(|_| ())
 }
 
 /// A confirmation whose output is arithmetic the shell performs, never text the typed command
@@ -2019,7 +2021,7 @@ fn confirmed_line(
 /// interrupting startup can remove the very PATH/environment setup the agent needs. The ctrl-c's
 /// result is checked, and the next real line is submitted immediately after it — a sleep here
 /// would only widen the race for a late terminal reply to land between cleanup and use.
-async fn pane_ready(sock: &Path, pane: &str, agent: &str) -> Result<()> {
+async fn pane_ready(backend: &crate::pane::Backend, pane: &str, agent: &str) -> Result<()> {
     let deadline = tokio::time::Instant::now() + READY_WAIT;
     let mut err = anyhow!("pane readiness probe never ran");
     for attempt in 0..READY_PROBES {
@@ -2027,7 +2029,7 @@ async fn pane_ready(sock: &Path, pane: &str, agent: &str) -> Result<()> {
             break;
         }
         let (marker, probe) = readiness_probe(agent, attempt);
-        match pane_input(sock, pane, &probe).await {
+        match pane_input(backend, pane, &probe).await {
             Err(e) if permanent_pane_error(&e) => {
                 return Err(e.context("readiness probe rejected permanently"));
             }
@@ -2038,10 +2040,10 @@ async fn pane_ready(sock: &Path, pane: &str, agent: &str) -> Result<()> {
             }
             Ok(()) => {}
         }
-        match pane_wait_marker(sock, pane, &marker).await {
+        match pane_wait_marker(backend, pane, &marker).await {
             Ok(()) => {
                 tokio::time::sleep(INPUT_SETTLE).await;
-                pane_ctrl_c_retried(sock, pane)
+                pane_ctrl_c_retried(backend, pane)
                     .await
                     .context("ctrl-c after the readiness probe")?;
                 return Ok(());
@@ -2061,7 +2063,7 @@ async fn pane_ready(sock: &Path, pane: &str, agent: &str) -> Result<()> {
 /// whole line is cleared and retried. The caller's operations are idempotent, so a partial or
 /// corrupted attempt is corrected by a later one; the confirmation defines what must be true.
 async fn pane_run_confirmed(
-    sock: &Path,
+    backend: &crate::pane::Backend,
     pane: &str,
     agent: &str,
     use_: &str,
@@ -2071,12 +2073,12 @@ async fn pane_run_confirmed(
     let mut err = anyhow!("confirmed shell setup never ran");
     for attempt in 0..CONFIRM_TRIES {
         if attempt > 0 {
-            pane_ctrl_c_retried(sock, pane)
+            pane_ctrl_c_retried(backend, pane)
                 .await
                 .context("ctrl-c before shell setup retry")?;
         }
         let (marker, line) = confirmed_line(agent, use_, attempt, setup, arithmetic_guard);
-        match pane_input(sock, pane, &line).await {
+        match pane_input(backend, pane, &line).await {
             Err(e) if permanent_pane_error(&e) => {
                 return Err(e.context("shell setup rejected permanently"));
             }
@@ -2087,7 +2089,7 @@ async fn pane_run_confirmed(
             }
             Ok(()) => {}
         }
-        match pane_wait_marker(sock, pane, &marker).await {
+        match pane_wait_marker(backend, pane, &marker).await {
             Ok(()) => return Ok(()),
             Err(e) if permanent_pane_error(&e) => {
                 return Err(e.context("shell setup confirmation rejected permanently"));
@@ -2136,18 +2138,20 @@ fn coordinator_name_args(kind: &str, level: Option<Level>, args: &[String]) -> V
 async fn agent_start(host: &Host, name: &str, prof: &Profile, pane: &str) -> Result<()> {
     let mut err = anyhow!("agent.start never ran");
     for _ in 0..BUSY_TRIES {
-        match herdr_call(
-            &host.cfg.herdr_socket,
-            "agent.start",
-            json!({
-                "name": name,
-                "kind": prof.kind,
-                "pane_id": pane,
-                "args": prof.args,
-                "timeout_ms": 120_000,
-            }),
-        )
-        .await
+        match host
+            .cfg
+            .backend
+            .call(
+                "agent.start",
+                json!({
+                    "name": name,
+                    "kind": prof.kind,
+                    "pane_id": pane,
+                    "args": prof.args,
+                    "timeout_ms": 120_000,
+                }),
+            )
+            .await
         {
             Ok(_) => return Ok(()),
             Err(e) => {
@@ -2174,17 +2178,15 @@ async fn brief_send(
     kind: &str,
     pane: &str,
 ) -> Result<()> {
-    let sock = &host.cfg.herdr_socket;
+    let backend = &host.cfg.backend;
     let wait = |until: &[&str], ms: u64| {
-        herdr_call(
-            sock,
+        backend.call(
             "agent.wait",
             json!({ "target": r.name, "until": until, "timeout_ms": ms }),
         )
     };
     let prompt = |ms: u64| {
-        herdr_call(
-            sock,
+        backend.call(
             "agent.prompt",
             json!({
                 "target": r.name,
@@ -2199,7 +2201,7 @@ async fn brief_send(
     // A blocking startup screen takes keys as answers: the brief must never land on it, so a
     // screen that cannot be read is no go either.
     if kind == "codex" {
-        let screen = screen_text(sock, pane)
+        let screen = screen_text(backend, pane)
             .await
             .context("cannot read the screen before the brief")?;
         if blocking_screen(Some(kind), &screen).is_some() {
@@ -2210,25 +2212,25 @@ async fn brief_send(
     // which a new wording defeats, but the ready prompt's presence. Checked before every key.
     let claude = kind == "claude";
     if claude {
-        claude_ready_wait(sock, pane).await?;
+        claude_ready_wait(backend, pane).await?;
     }
     if prompt(30_000).await.is_ok() {
         return Ok(());
     }
     if claude {
-        claude_ready_wait(sock, pane).await?;
+        claude_ready_wait(backend, pane).await?;
     }
-    let _ = herdr_call(
-        sock,
-        "agent.send_keys",
-        json!({ "target": r.name, "keys": ["enter"] }),
-    )
-    .await;
+    let _ = backend
+        .call(
+            "agent.send_keys",
+            json!({ "target": r.name, "keys": ["enter"] }),
+        )
+        .await;
     if wait(&["working", "blocked"], 15_000).await.is_ok() {
         return Ok(());
     }
     if claude {
-        claude_ready_wait(sock, pane).await?;
+        claude_ready_wait(backend, pane).await?;
     }
     prompt(30_000)
         .await
@@ -2240,10 +2242,10 @@ async fn brief_send(
 /// cause (a dialog, a login, a crash) in `spawn.result`.
 /// At most `LINES` lines and `BYTES` bytes (its end kept), so the failure's 4 KiB `tail` still
 /// holds the cause in front of it: a 200-column rule of `─` is 600 bytes.
-async fn screen_tail(sock: &Path, pane: &str) -> String {
+async fn screen_tail(backend: &crate::pane::Backend, pane: &str) -> String {
     const LINES: usize = 15;
     const BYTES: usize = 2048;
-    match screen_text(sock, pane).await {
+    match screen_text(backend, pane).await {
         Ok(text) => {
             let lines: Vec<&str> = text
                 .lines()
@@ -2264,13 +2266,13 @@ async fn screen_tail(sock: &Path, pane: &str) -> String {
 }
 
 /// The pane's whole visible screen, plain text; an error when herdr cannot read it.
-async fn screen_text(sock: &Path, pane: &str) -> Result<String> {
-    let v = herdr_call(
-        sock,
-        "pane.read",
-        json!({ "pane_id": pane, "source": "visible", "strip_ansi": true }),
-    )
-    .await?;
+async fn screen_text(backend: &crate::pane::Backend, pane: &str) -> Result<String> {
+    let v = backend
+        .call(
+            "pane.read",
+            json!({ "pane_id": pane, "source": "visible", "strip_ansi": true }),
+        )
+        .await?;
     v["read"]["text"]
         .as_str()
         .map(str::to_string)
@@ -2285,10 +2287,10 @@ const CLAUDE_READY_POLL: Duration = Duration::from_millis(if cfg!(test) { 1 } el
 /// Wait for claude's own input box (`claude_ready`). Anything else, a dialog or not, is not
 /// ready: it fails the spawn with a cause, the trust dialog's when it shows
 /// (`blocking_screen`, a label only), and the caller adds the screen.
-async fn claude_ready_wait(sock: &Path, pane: &str) -> Result<()> {
+async fn claude_ready_wait(backend: &crate::pane::Backend, pane: &str) -> Result<()> {
     let deadline = tokio::time::Instant::now() + CLAUDE_READY_WAIT;
     loop {
-        let screen = screen_text(sock, pane)
+        let screen = screen_text(backend, pane)
             .await
             .context("cannot read the screen before the brief")?;
         if claude_ready(&screen) {
@@ -2777,13 +2779,14 @@ async fn run_spawn(
             if !Path::new(wt).is_dir() {
                 bail!("no such worktree: {wt}");
             }
-            herdr_call(
-                &host.cfg.herdr_socket,
-                "workspace.create",
-                json!({ "cwd": wt, "label": label_of(r), "focus": false }),
-            )
-            .await
-            .context("workspace.create")?
+            host.cfg
+                .backend
+                .call(
+                    "workspace.create",
+                    json!({ "cwd": wt, "label": label_of(r), "focus": false }),
+                )
+                .await
+                .context("workspace.create")?
         }
         None => {
             // A stale base still exists when fetch has no network; create fails clearly without it.
@@ -2862,7 +2865,7 @@ async fn run_spawn(
         run_ready(&checkout, &wt, ready).await?;
     }
     pane_ready(
-        &host.cfg.herdr_socket,
+        &host.cfg.backend,
         made.pane.as_deref().unwrap_or_default(),
         &r.name,
     )
@@ -2883,7 +2886,7 @@ async fn run_spawn(
             })
             .collect::<String>();
         pane_run_confirmed(
-            &host.cfg.herdr_socket,
+            &host.cfg.backend,
             made.pane.as_deref().unwrap_or_default(),
             &r.name,
             "env scrub",
@@ -2899,7 +2902,7 @@ async fn run_spawn(
     match crate::tmpdir::dir(&r.agent) {
         Some(d) => {
             if let Err(e) = pane_run_confirmed(
-                &host.cfg.herdr_socket,
+                &host.cfg.backend,
                 made.pane.as_deref().unwrap_or_default(),
                 &r.name,
                 "TMPDIR export",
@@ -2925,7 +2928,7 @@ async fn run_spawn(
             .or_else(|| directories::BaseDirs::new().map(|b| b.home_dir().join(".cargo")))
             .as_deref(),
     ) && let Err(e) = pane_run_confirmed(
-        &host.cfg.herdr_socket,
+        &host.cfg.backend,
         made.pane.as_deref().unwrap_or_default(),
         &r.name,
         "cargo split-debuginfo export",
@@ -2939,12 +2942,9 @@ async fn run_spawn(
             r.name
         );
     }
-    pane_ctrl_c_retried(
-        &host.cfg.herdr_socket,
-        made.pane.as_deref().unwrap_or_default(),
-    )
-    .await
-    .context("ctrl-c before agent.start")?;
+    pane_ctrl_c_retried(&host.cfg.backend, made.pane.as_deref().unwrap_or_default())
+        .await
+        .context("ctrl-c before agent.start")?;
     if prof.kind == "codex" {
         prof.args.extend(codex_start_args(&wt));
     }
@@ -2983,7 +2983,7 @@ async fn run_spawn(
     let sent = brief_send(host, r, &brief, &prof.kind, pane).await;
     // Read after the brief either way: an agent the brief reached may still sit on a startup
     // screen that never lets it run.
-    let screen = screen_tail(&host.cfg.herdr_socket, pane).await;
+    let screen = screen_tail(&host.cfg.backend, pane).await;
     if let Some(cause) = blocking_screen(Some(&prof.kind), &screen) {
         bail!("{cause}; the screen:\n{screen}");
     }
@@ -2999,9 +2999,9 @@ async fn run_spawn(
 /// Hand back whatever the spawn took: the pane, and for a NEW worktree also the worktree and
 /// the branch; for an existing worktree only the workspace it opened.
 async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
-    let sock = &host.cfg.herdr_socket;
+    let backend = &host.cfg.backend;
     if let Some(p) = &made.pane {
-        let _ = herdr_call(sock, "pane.close", json!({ "pane_id": p })).await;
+        let _ = backend.call("pane.close", json!({ "pane_id": p })).await;
     }
     if made.fresh {
         // The failed agent never ran, so nothing uses its scratch dir.
@@ -3023,12 +3023,12 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
             .and_then(|mut c| c.remove(&r.repo))
             .unwrap_or_default();
         if let Some(ws) = &made.workspace {
-            let _ = herdr_call(
-                sock,
-                "worktree.remove",
-                json!({ "workspace_id": ws, "force": true }),
-            )
-            .await;
+            let _ = backend
+                .call(
+                    "worktree.remove",
+                    json!({ "workspace_id": ws, "force": true }),
+                )
+                .await;
         } else if let Some(wt) = &made.worktree {
             let _ = git(&checkout, &["worktree", "remove", "--force", wt]).await;
         }
@@ -3037,7 +3037,9 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
             let _ = git(&checkout, &["branch", "-D", &made.branch]).await;
         }
     } else if let Some(ws) = &made.workspace {
-        let _ = herdr_call(sock, "workspace.close", json!({ "workspace_id": ws })).await;
+        let _ = backend
+            .call("workspace.close", json!({ "workspace_id": ws }))
+            .await;
     }
 }
 
@@ -3082,9 +3084,9 @@ async fn assign_task(host: &Host, sp: &Spawn, task: &str) {
 /// The replaced agent's pane and workspace close once the new agent has its brief; its
 /// worktree is the new agent's now — never removed.
 async fn close_replaced(host: &Host, old: &str) {
-    let sock = &host.cfg.herdr_socket;
+    let backend = &host.cfg.backend;
     let name = old.rsplit('/').next().unwrap_or(old);
-    let info = match herdr_call(sock, "agent.get", json!({ "target": name })).await {
+    let info = match backend.call("agent.get", json!({ "target": name })).await {
         Ok(i) => i,
         Err(e) => {
             eprintln!("agent-fleet host: the replaced agent {name}: {e:#}");
@@ -3093,10 +3095,12 @@ async fn close_replaced(host: &Host, old: &str) {
     };
     let a = &info["agent"];
     if let Some(p) = a["pane_id"].as_str() {
-        let _ = herdr_call(sock, "pane.close", json!({ "pane_id": p })).await;
+        let _ = backend.call("pane.close", json!({ "pane_id": p })).await;
     }
     if let Some(ws) = a["workspace_id"].as_str() {
-        let _ = herdr_call(sock, "workspace.close", json!({ "workspace_id": ws })).await;
+        let _ = backend
+            .call("workspace.close", json!({ "workspace_id": ws }))
+            .await;
     }
 }
 
@@ -5664,7 +5668,7 @@ profile = "agy"
         Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: sock,
+            backend: crate::pane::Backend::Herdr(sock),
             replica: dir.join("replica.db"),
             data_dir: dir.to_path_buf(),
             repos: Vec::new(),

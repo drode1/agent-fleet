@@ -73,6 +73,11 @@ protocol can still change without notice.
 
 - **Rust** (stable, with `cargo`) to build. A host that runs `self-update` needs `cargo` too.
 - **[herdr](https://herdr.dev)**: the agents run in its panes, and the host reads presence from it.
+  A host may instead run its agents in **tmux**: set `[pane] backend = "tmux"` in that machine's
+  `fleet.toml`, and the fleet session is a tmux session (`agent-fleet host --session <name>` needs
+  no `--herdr-socket` then). tmux has no agent-status stream, session ids or restore: the host
+  polls the panes and reads state off the agents' screens, so presence is a little slower and
+  `unknown` is a normal status there.
 - **git**: worktrees for spawned agents, `self-update`.
 - **[gh](https://cli.github.com)**, signed in: `agent-fleet spawn` reads issues with it, and
   `doctor` uses it to find open PRs no agent owns.

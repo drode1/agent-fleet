@@ -1149,7 +1149,7 @@ pub fn hook(stdin: &str) -> Option<String> {
     if let Some(hit) = raw_kill(line) {
         return Some(format!("{HOOK_REFUSAL}\nBlocked: {hit}"));
     }
-    let hit = agent_start(line, std::env::var("HERDR_ENV").is_ok_and(|v| v == "1"))?;
+    let hit = agent_start(line, crate::pane::in_pane().is_some())?;
     Some(format!("{UNMANAGED_REFUSAL}\nBlocked: {hit}"))
 }
 
@@ -1312,10 +1312,10 @@ Blocked: {} (agent {agent} holds pane {pane})",
     )
 }
 
-/// The herdr half of `hook bash`: the first write in the line into a pane another agent holds,
-/// as herdr answers `agent.get` (`--session <name>` asks that session's socket). A caller
-/// without `HERDR_SESSION` is in herdr's default session. No socket, no answer, or no agent
-/// there: the write passes; every lookup together gets a second.
+/// The pane half of `hook bash`: the first write in the line into a pane another agent holds,
+/// as the pane backend answers `agent.get` (`--session <name>` asks that session). A caller
+/// without a session is in the default one. No backend, no answer, or no agent there: the
+/// write passes; every lookup together gets a second.
 pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
     let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
     if !matches!(v["tool_name"].as_str(), Some("Bash" | "exec")) {
@@ -1325,19 +1325,26 @@ pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
     if writes.is_empty() {
         return None;
     }
-    let env = |k: &str| std::env::var(k).ok();
-    let sock = std::path::PathBuf::from(env("HERDR_SOCKET_PATH")?);
-    let session = env("HERDR_SESSION").unwrap_or_else(|| "default".into());
-    let pane = env("HERDR_PANE_ID");
-    let me = pane.as_deref().map(|p| (session.as_str(), p));
+    let in_pane = crate::pane::in_pane()?;
+    let session = in_pane.session.as_str();
+    let me = Some((session, in_pane.pane.as_str()));
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         for w in writes {
-            let target = w.session.as_deref().unwrap_or(&session);
-            let Some(sock) = session_socket(&sock, &session, target) else {
-                continue;
+            let target = w.session.as_deref().unwrap_or(session);
+            // `--session <name>` asks that session's backend: another herdr socket on the
+            // same root, the same tmux server under another session name.
+            let backend = match (&in_pane.backend, target == session) {
+                (crate::pane::Backend::Herdr(own), false) => {
+                    match session_socket(own, session, target) {
+                        Some(s) => crate::pane::Backend::Herdr(s),
+                        None => continue,
+                    }
+                }
+                (b, true) => b.clone(),
+                (b, false) => b.with_session(target),
             };
             let params = serde_json::json!({ "target": w.target });
-            let Ok(got) = crate::host::herdr_call(&sock, "agent.get", params).await else {
+            let Ok(got) = backend.call("agent.get", params).await else {
                 continue;
             };
             if let Some((agent, pane)) = pane_holder(me, &w, &got) {
