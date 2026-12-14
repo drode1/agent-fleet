@@ -1313,8 +1313,10 @@ end: `/tmp/dv1050-check-<sha8>`; a compact name under 4 characters claims nothin
 agent the log knows (up or down, on any host, full or compact) claims it too. Uncommitted changes in any of them
 stop the retire before anything is removed and are shown with the tree's, in one refusal; `--decide`
 covers them too (a stash writes one patch per tree and the retire line names it). One a process has its cwd or a file in, or with commits
-on no remote (unless its HEAD is the head of one of your merged PRs), or a submodule with
-uncommitted or unpushed work, stays. Each taken one goes by `git worktree remove --force` and
+on no remote (unless its HEAD is the head of one of your merged PRs), or a repository inside it
+with uncommitted or unpushed work, stays: a submodule, nested or deinited (its git dir under the
+tree's `modules/`), or any embedded `.git`, each needing a clean status and no commit off a
+remote, reflogs and stash included. Each taken one goes by `git worktree remove --force` and
 `git worktree prune`, run in its own clone. The retire line names what was taken, with the bytes
 freed, and each one left with the reason (a tree in use names its pids; nothing is killed).
 
@@ -1588,7 +1590,12 @@ scalar key or `[retire] script`) run
 with a closed agent's worktree as `$1` (absent: `agent-fleet retire` runs `git worktree remove`,
 which deletes ignored files such as `target/` with the tree; it refuses commits on no branch,
 processes still in the tree and unpushed submodule work, and forces only past changes
-`--decide` accepted or clean, pushed submodules; the host's retire of a closed pane runs nothing). Before
+`--decide` accepted or clean, pushed submodules. Before any removal, forced or not (a plain one
+takes ignored files, and a repository in an ignored dir with them), every repository inside the
+tree (submodules nested or deinited, any embedded `.git`) must be clean with no commit off a
+remote, reflogs included; a refusal names up to three of the commits by sha and subject, and for
+commits only a reflog holds says to check them, put what is needed on a branch and push it, and
+drop the rest with `git -C <gitdir> reflog expire --expire-unreachable=now --all`; the host's retire of a closed pane runs nothing). Before
 the tree goes, a retire waits for the closed pane's processes to leave it, then stops the
 retiring agent's own leftovers itself — TERM, then KILL after 5 s — and says so in its result
 (`stopped 12 TERM, 34 KILL`), with the disk the tree freed (`freed 3.6 GB`). Under the same

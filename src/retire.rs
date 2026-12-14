@@ -95,6 +95,8 @@ fn git(dir: &Path, args: &[&str]) -> Option<String> {
         .arg("-C")
         .arg(dir)
         .args(args)
+        // Reads take no optional lock (an index refresh), as the sweep's do.
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -140,6 +142,7 @@ fn status(wt: &Path) -> Option<String> {
         ])
         .arg(wt)
         .args(["status", "--porcelain", "--ignore-submodules=none"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE")
@@ -244,6 +247,160 @@ pub(crate) fn submodules_pushed(wt: &Path, reviewer: bool) -> Option<bool> {
         .filter(|p| p.join(".git").exists())
         .collect();
     (!subs.is_empty()).then(|| subs.iter().all(|s| pushed_clean(s, reviewer)))
+}
+
+/// Every repository `git worktree remove --force` would delete with `tree` (#519, #520),
+/// however it is laid out: the git dirs under the tree's own `modules/` (submodules, nested and
+/// deinited ones too), and every `.git` at any depth below the tree's root — an embedded `.git/`
+/// directory, or a gitfile and the git dir it names. Each must hold no commit that is not on a
+/// remote (stash and reflogs included), and each checked-out one a clean status with untracked
+/// files shown. For a `reviewer`, a checkout's HEAD its remote advertises counts as on it, as in
+/// `pushed_clean`. `Err` says what keeps it and the way out; anything unreadable keeps it.
+pub(crate) fn repos_pushed(tree: &Path, reviewer: bool) -> Result<(), String> {
+    let unproven = |p: &Path, e: std::io::Error| format!("unproven: {}: {e}", p.display());
+    let at = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "modules",
+    ];
+    let modules = git(tree, &at).ok_or("unproven: git could not name its modules dir")?;
+    // Git dir → the checkout it belongs to, when one is found.
+    let mut gitdirs: std::collections::BTreeMap<PathBuf, Option<PathBuf>> = Default::default();
+    let mut dirs = vec![PathBuf::from(modules.trim())];
+    while let Some(d) = dirs.pop() {
+        let rd = match std::fs::read_dir(&d) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            r => r.map_err(|e| unproven(&d, e))?,
+        };
+        if d.join("HEAD").is_file() && d.join("objects").is_dir() {
+            gitdirs.insert(d.clone(), None);
+            // Its own submodules' git dirs nest under its `modules/`.
+            dirs.push(d.join("modules"));
+            continue;
+        }
+        // A submodule name with `/` nests plain directories.
+        for e in rd {
+            let e = e.map_err(|e| unproven(&d, e))?;
+            if e.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(e.path());
+            }
+        }
+    }
+    // Every checkout below the root: a directory holding a `.git`, file or directory. Symlinks
+    // are not followed; a found `.git/` directory is not entered.
+    let mut walk = vec![tree.to_path_buf()];
+    while let Some(d) = walk.pop() {
+        for e in std::fs::read_dir(&d).map_err(|e| unproven(&d, e))? {
+            let e = e.map_err(|e| unproven(&d, e))?;
+            let p = e.path();
+            let ft = e.file_type().map_err(|err| unproven(&p, err))?;
+            if e.file_name() == ".git" {
+                if d == tree {
+                    continue; // the tree's own pointer: its caller vets its HEAD
+                }
+                let g = if ft.is_dir() {
+                    p
+                } else {
+                    crate::scan::worktree_gitdir(&d.to_string_lossy())
+                        .ok_or_else(|| format!("unproven: {} is no git pointer", p.display()))?
+                };
+                let g = std::fs::canonicalize(&g).unwrap_or(g);
+                if status(&d)
+                    .ok_or_else(|| format!("unproven: status of {}", d.display()))?
+                    .trim()
+                    .is_empty()
+                {
+                    gitdirs.insert(g, Some(d.clone()));
+                } else {
+                    return Err(format!(
+                        "{} has uncommitted or untracked work: commit and push it",
+                        d.display()
+                    ));
+                }
+            } else if ft.is_dir() {
+                walk.push(p);
+            }
+        }
+    }
+    let count = |g: &Path, args: &[&str]| {
+        git(g, args)
+            .and_then(|n| n.trim().parse::<u64>().ok())
+            .ok_or_else(|| {
+                format!(
+                    "unproven: git could not count the commits of {}",
+                    g.display()
+                )
+            })
+    };
+    for (g, checkout) in &gitdirs {
+        let all = count(
+            g,
+            &[
+                "rev-list",
+                "--count",
+                "--all",
+                "--reflog",
+                "--not",
+                "--remotes",
+            ],
+        )?;
+        if all == 0
+            || reviewer
+                && checkout.as_deref().is_some_and(head_advertised)
+                && count(
+                    g,
+                    &[
+                        "rev-list",
+                        "--count",
+                        "--all",
+                        "--reflog",
+                        "--not",
+                        "--remotes",
+                        "HEAD",
+                    ],
+                )? == 0
+        {
+            continue;
+        }
+        let on_refs = count(g, &["rev-list", "--count", "--all", "--not", "--remotes"])?;
+        // A few of them by sha and subject, so the reader can check what would be lost.
+        let shown = git(
+            g,
+            &[
+                "log",
+                "-3",
+                "--format=%h %s",
+                "--all",
+                "--reflog",
+                "--not",
+                "--remotes",
+            ],
+        )
+        .map(|l| l.lines().collect::<Vec<_>>().join("; "))
+        .unwrap_or_default();
+        let s = |n: u64| if n == 1 { "" } else { "s" };
+        return Err(if on_refs == 0 {
+            format!(
+                "{all} commit{} of {} only a reflog holds (made on a detached HEAD, or reset \
+                 away): {shown}; check them (`git -C {} show <sha>`), put what you need on a \
+                 branch and push it, then drop the rest with `git -C {} reflog expire \
+                 --expire-unreachable=now --all`",
+                s(all),
+                g.display(),
+                g.display(),
+                g.display()
+            )
+        } else {
+            format!(
+                "{on_refs} commit{} of {} on no remote: {shown}; push {}",
+                s(on_refs),
+                g.display(),
+                if on_refs == 1 { "it" } else { "them" }
+            )
+        });
+    }
+    Ok(())
 }
 
 /// Every uncommitted change in `wt` that is work, labelled against `base` and `origin/<branch>`.
@@ -500,18 +657,21 @@ pub async fn run_hook(
                 .env_remove("GIT_DIR")
                 .env_remove("GIT_WORK_TREE")
                 .env_remove("GIT_INDEX_FILE");
+            // Every removal, forced or not, deletes the repositories inside the tree: a plain
+            // `git worktree remove` takes ignored files, and a repo in an ignored dir with them.
+            if let Err(why) = repos_pushed(Path::new(wt), reviewer) {
+                bail!("`git worktree remove` would delete work in {wt}: {why}; nothing removed");
+            }
             let accepted = extra.contains(&"--decide=delete");
-            match submodules_pushed(Path::new(wt), reviewer) {
-                Some(true) => {
-                    cmd.arg("--force");
-                }
-                None if accepted => {
-                    cmd.arg("--force");
-                }
+            let force = match submodules_pushed(Path::new(wt), reviewer) {
+                Some(true) => true,
+                None => accepted,
                 Some(false) => bail!(
                     "{wt} has a submodule with uncommitted or unpushed work, which `git worktree remove --force` would delete; push it, or add a `retire` hook; nothing removed"
                 ),
-                None => {}
+            };
+            if force {
+                cmd.arg("--force");
             }
             cmd.arg(wt);
             (cmd, "`git worktree remove` (no `retire` hook)".to_string())
@@ -815,6 +975,8 @@ async fn take_extra(
     if submodules_pushed(x, plan.reviewer) == Some(false) {
         return Err("a submodule with uncommitted or unpushed work".into());
     }
+    // `--force` below deletes every repository inside the tree, however laid out (#520).
+    repos_pushed(x, plan.reviewer)?;
     let bytes = crate::tmpdir::size(x);
     let p = x.to_string_lossy();
     // Its own repository's: the tree may be a second clone's.
@@ -2640,6 +2802,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_retire_hook_keeps_a_repository_an_ignored_dir_holds_with_unpushed_work() {
+        let f = fx();
+        // Plain `git worktree remove` takes ignored files with the tree, a repo among them.
+        std::fs::write(f.co.join(".git/info/exclude"), "deps/\n").unwrap();
+        let r = f.wt.join("deps/r");
+        std::fs::create_dir_all(&r).unwrap();
+        sh(&r, &["init", "-q", "-b", "main"]);
+        sh(&r, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        assert_eq!(status(&f.wt).as_deref(), Some(""), "ignored: not a change");
+        let e = guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("on no remote") && e.contains("only here"), "{e}");
+        assert!(r.join(".git").is_dir());
+    }
+
+    #[tokio::test]
+    async fn no_retire_hook_never_forces_past_a_deinited_submodules_commit() {
+        let f = fx();
+        with_submodule(&f);
+        let up = f.co.parent().unwrap().join("up-b");
+        std::fs::create_dir(&up).unwrap();
+        sh(&up, &["init", "-q", "-b", "main"]);
+        sh(&up, &["commit", "-q", "--allow-empty", "-m", "up"]);
+        let url = up.to_str().unwrap();
+        let add = [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            url,
+            "b",
+        ];
+        sh(&f.wt, &add);
+        sh(&f.wt, &["commit", "-qm", "b"]);
+        let b = f.wt.join("b");
+        sh(&b, &["checkout", "-q", "-b", "side"]);
+        sh(&b, &["commit", "-q", "--allow-empty", "-m", "side"]);
+        sh(&b, &["checkout", "-q", "-"]);
+        sh(&f.wt, &["submodule", "deinit", "-q", "b"]);
+        // Clean `s` alone is checked, and asks for `--force`, which deletes `b`'s git dir too.
+        assert_eq!(submodules_pushed(&f.wt, false), Some(true));
+        let e = guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("on no remote"), "{e}");
+        assert!(f.wt.exists());
+    }
+
+    #[tokio::test]
+    async fn an_extra_tree_keeps_a_commit_only_a_deinited_submodule_holds() {
+        let f = fx();
+        with_origin(&f);
+        let x = extra_tree(&f, "dv-1-check");
+        let up = f.co.parent().unwrap().join("up-x");
+        std::fs::create_dir(&up).unwrap();
+        sh(&up, &["init", "-q", "-b", "main"]);
+        sh(&up, &["commit", "-q", "--allow-empty", "-m", "up"]);
+        let url = up.to_str().unwrap();
+        let add = [
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            url,
+            "s",
+        ];
+        sh(&x, &add);
+        sh(&x, &["commit", "-qm", "sub"]);
+        let s = x.join("s");
+        sh(&s, &["checkout", "-q", "-b", "side"]);
+        sh(&s, &["commit", "-q", "--allow-empty", "-m", "side"]);
+        sh(&s, &["checkout", "-q", "-"]);
+        sh(&x, &["submodule", "deinit", "-q", "s"]);
+        // Deinited: the per-submodule check no longer sees it; `--force` would delete its git dir.
+        assert_eq!(submodules_pushed(&x, false), None);
+        let x_head = git(&x, &["rev-parse", "HEAD"]).unwrap().trim().to_string();
+        let trees = [x.clone()];
+        let is_merged = |sha: &str| sha == x_head;
+        let mut plan = no_hook(&f);
+        plan.extra = &trees;
+        plan.merged = &is_merged;
+        let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
+        assert_eq!(outcome, Outcome::Retired);
+        let text = clean.text();
+        assert!(x.exists(), "{text}");
+        assert!(
+            text.contains("1 commit of") && text.contains("on no remote"),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
     async fn a_dirty_extra_tree_stops_the_retire_and_says_what_it_holds() {
         let f = fx();
         with_origin(&f);
@@ -3770,8 +4025,30 @@ mod tests {
         let e = guarded(&no_hook(&f), f.wt(), Some(Decide::Delete), WAIT)
             .await
             .unwrap_err();
-        assert!(format!("{e:#}").contains("unpushed work"), "{e:#}");
+        let e = format!("{e:#}");
+        assert!(e.contains("on no remote") && e.contains("only here"), "{e}");
         assert!(f.wt.join("new.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn no_retire_hook_never_forces_past_a_commit_only_a_submodule_reflog_holds() {
+        let f = fx();
+        with_submodule(&f);
+        let s = f.wt.join("s");
+        sh(&s, &["checkout", "-q", "--detach"]);
+        sh(&s, &["commit", "-q", "--allow-empty", "-m", "reflog only"]);
+        sh(&s, &["checkout", "-q", "HEAD~1"]);
+        // `AHEAD` counts reflogs: the per-submodule check alone refuses it.
+        assert_eq!(submodules_pushed(&f.wt, false), Some(false));
+        let e = guarded(&no_hook(&f), f.wt(), None, WAIT).await.unwrap_err();
+        let e = format!("{e:#}");
+        assert!(e.contains("only a reflog"), "{e}");
+        assert!(
+            e.contains("reflog only") && e.contains("reflog expire --expire-unreachable=now"),
+            "names the commit and the way out: {e}"
+        );
+        assert!(!e.contains("--expire=now"), "{e}");
+        assert!(f.wt.exists());
     }
 
     /// `f` with its submodule `s` checked out (detached) at a commit its remote has only under
