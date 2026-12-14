@@ -1432,6 +1432,29 @@ async fn post_skip_review(a: &Ask<'_>, sha: &str, reason: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether `sha` is the PR's head on GitHub right now. Err: why the head could not be read.
+pub async fn is_live_head(gh_bin: &str, repo: &str, pr: u64, sha: &str) -> Result<bool, String> {
+    let n = pr.to_string();
+    let args = [
+        "pr",
+        "view",
+        &n,
+        "-R",
+        repo,
+        "--json",
+        "headRefOid",
+        "-q",
+        ".headRefOid",
+    ];
+    // Well inside the client's 10 s write timeout.
+    match tokio::time::timeout(std::time::Duration::from_secs(5), gh(gh_bin, &args, &[])).await {
+        Ok(Ok(head)) if !head.trim().is_empty() => Ok(head.trim().eq_ignore_ascii_case(sha)),
+        Ok(Ok(_)) => Err("gh answered no head sha".into()),
+        Ok(Err(e)) => Err(format!("{e:#}")),
+        Err(_) => Err("gh pr view timed out".into()),
+    }
+}
+
 /// Post the `VERDICT:` trail comment `agent-fleet verdict` leaves on the PR. It proves nothing —
 /// the gate reads the `review.verdict` event — so it names its writer for the humans reading it.
 /// The `VERDICT:` line stays last, as readers that still scan comments expect it.
@@ -2175,6 +2198,7 @@ esac
                 pr: 7,
                 sha: sha.into(),
                 verdict: v,
+                at_head: None,
             }),
         );
     }
@@ -2425,6 +2449,31 @@ esac
     }
 
     #[tokio::test]
+    async fn only_the_live_head_is_the_live_head() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let gh = |name: &str, body: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p.to_str().unwrap().to_string()
+        };
+        let answers = gh("ok", "echo abc123");
+        assert_eq!(is_live_head(&answers, "o/r", 7, "ABC123").await, Ok(true));
+        assert_eq!(is_live_head(&answers, "o/r", 7, "def456").await, Ok(false));
+        assert!(
+            is_live_head(&gh("empty", "true"), "o/r", 7, "")
+                .await
+                .is_err()
+        );
+        assert!(
+            is_live_head(&gh("fails", "exit 1"), "o/r", 7, "abc123")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
     async fn a_comment_is_trail_only_the_hub_verdict_decides() {
         // #434: a `VERDICT: READY` comment is no verdict — the PR the issue saw merged on the
         // implementer's own comment. Only the hub's `review.verdict` counts.
@@ -2468,6 +2517,7 @@ esac
                 pr: 7,
                 sha: H.into(),
                 verdict: crate::event::Verdict::Ready,
+                at_head: None,
             }),
         );
         let (r, _) = f.run_review(H, None, None, Some(&state)).await;

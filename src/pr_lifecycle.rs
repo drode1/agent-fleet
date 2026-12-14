@@ -196,24 +196,32 @@ pub enum VerdictState {
         sha: String,
         by: String,
         at: DateTime<Utc>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_head: Option<bool>,
     },
     Changes {
         sha: String,
         by: String,
         at: DateTime<Utc>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_head: Option<bool>,
     },
     Refused {
         sha: String,
         by: String,
         why: String,
         at: DateTime<Utc>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_head: Option<bool>,
     },
 }
 
 impl VerdictState {
     fn accepted(&self) -> Option<(&str, &str, DateTime<Utc>)> {
         match self {
-            Self::Ready { sha, by, at } | Self::Changes { sha, by, at } => Some((sha, by, *at)),
+            Self::Ready { sha, by, at, .. } | Self::Changes { sha, by, at, .. } => {
+                Some((sha, by, *at))
+            }
             _ => None,
         }
     }
@@ -326,6 +334,7 @@ pub enum PrEvent {
         by: String,
         refused: Option<String>,
         at: DateTime<Utc>,
+        at_head: Option<bool>,
     },
     MergeRequested {
         id: String,
@@ -429,46 +438,68 @@ fn settle_review(open: &mut OpenPr) {
 fn refuse_verdict(verdict: &mut VerdictState, key: &str, worker: &str) {
     let implementer = || format!("{worker} is {key}'s implementer");
     match verdict.clone() {
-        VerdictState::Ready { sha, by, at } if by == worker => {
+        VerdictState::Ready {
+            sha,
+            by,
+            at,
+            at_head,
+        } if by == worker => {
             *verdict = VerdictState::Refused {
                 sha,
                 why: implementer(),
                 by,
                 at,
+                at_head,
             };
         }
-        VerdictState::Refused { sha, by, at, .. } if by == worker => {
+        VerdictState::Refused {
+            sha,
+            by,
+            at,
+            at_head,
+            ..
+        } if by == worker => {
             *verdict = VerdictState::Refused {
                 sha,
                 why: implementer(),
                 by,
                 at,
+                at_head,
             };
         }
         _ => {}
     }
 }
 
-fn accepted_verdict_outranks(
-    incoming_sha: &str,
-    incoming_at: DateTime<Utc>,
-    current_sha: &str,
-    current_at: DateTime<Utc>,
-    head: Option<&str>,
-) -> bool {
-    if incoming_at < current_at {
+/// An accepted verdict, kept or incoming, as the transition table reads it.
+struct Judged<'a> {
+    sha: &'a str,
+    by: &'a str,
+    at: DateTime<Utc>,
+    changes: bool,
+    /// The hub's observation: was `sha` the live head. `None`: it could not look.
+    at_head: Option<bool>,
+}
+
+/// The one transition table of the kept verdict: whether `new` replaces `kept`. `ready` is the
+/// newest READY, the head's stand-in only where the hub could not observe the live one.
+fn verdict_replaces(kept: &Judged, new: &Judged, ready: Option<&Ready>) -> bool {
+    if new.at < kept.at {
         return false;
     }
-    // A verdict at the current READY head is the one merge can use. A verdict for another sha,
-    // however new its timestamp, must not erase it — in particular it must not erase a CHANGES
-    // veto against that head.
-    if let Some(head) = head
-        && same_sha(current_sha, head)
-        && !same_sha(incoming_sha, head)
-    {
-        return false;
+    let named_by_ready = |sha: &str| ready.is_some_and(|r| same_sha(sha, &r.sha));
+    match (same_sha(kept.sha, new.sha), new.at_head) {
+        // A veto at this sha falls only to its own writer.
+        (true, _) => !(kept.changes && !new.changes && kept.by != new.by),
+        (false, Some(true)) => true,
+        (false, Some(false)) => false,
+        // Unobserved: it must not erase a verdict at the live head or at the newest READY's
+        // sha, unless it names a READY that moved the head after that verdict.
+        (false, None) if kept.at_head == Some(true) => {
+            named_by_ready(new.sha) && ready.is_some_and(|r| r.at > kept.at)
+        }
+        (false, None) => named_by_ready(new.sha) || !named_by_ready(kept.sha),
     }
-    true
 }
 
 fn apply_ready(open: &mut OpenPr, key: &str, evidence: &ReadyEvidence) {
@@ -750,6 +781,7 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
             by,
             refused,
             at,
+            at_head,
         } => {
             let sha = sha.to_ascii_lowercase();
             if let Some(why) = refused {
@@ -761,18 +793,49 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                         by: by.clone(),
                         why: why.clone(),
                         at: *at,
+                        at_head: *at_head,
                     };
                 }
             } else {
-                let replace = match open.verdict.accepted() {
-                    None => open.verdict.refused_at().is_none_or(|since| since <= *at),
-                    Some((current_sha, _, current_at)) => accepted_verdict_outranks(
-                        &sha,
-                        *at,
-                        current_sha,
-                        current_at,
-                        open.ready.as_ref().map(|r| r.sha.as_str()),
-                    ),
+                let mut at_head = *at_head;
+                let replace = match &open.verdict {
+                    VerdictState::None => true,
+                    VerdictState::Refused { at: since, .. } => since <= at,
+                    VerdictState::Ready {
+                        sha: kept_sha,
+                        by: kept_by,
+                        at: kept_at,
+                        at_head: kept_head,
+                    }
+                    | VerdictState::Changes {
+                        sha: kept_sha,
+                        by: kept_by,
+                        at: kept_at,
+                        at_head: kept_head,
+                    } => {
+                        let kept = Judged {
+                            sha: kept_sha,
+                            by: kept_by,
+                            at: *kept_at,
+                            changes: matches!(open.verdict, VerdictState::Changes { .. }),
+                            at_head: *kept_head,
+                        };
+                        let new = Judged {
+                            sha: &sha,
+                            by,
+                            at: *at,
+                            changes: *verdict == crate::event::Verdict::Changes,
+                            at_head,
+                        };
+                        // An unobserved second verdict at the same sha keeps what was seen of
+                        // the head, unless a READY has moved it since.
+                        if same_sha(&sha, kept.sha)
+                            && open.ready.as_ref().is_none_or(|r| r.at <= kept.at)
+                        {
+                            at_head = at_head.or(kept.at_head);
+                        }
+                        verdict_replaces(&kept, &new, open.ready.as_ref())
+                    }
                 };
                 if replace {
                     open.verdict = match verdict {
@@ -780,11 +843,13 @@ pub fn next(key: &str, state: &PrLifecycle, event: &PrEvent) -> PrLifecycle {
                             sha,
                             by: by.clone(),
                             at: *at,
+                            at_head,
                         },
                         crate::event::Verdict::Changes => VerdictState::Changes {
                             sha,
                             by: by.clone(),
                             at: *at,
+                            at_head,
                         },
                     };
                 }
@@ -995,6 +1060,7 @@ mod tests {
                 by: "agent:h/s/lead".into(),
                 refused: None,
                 at: at(2),
+                at_head: None,
             },
         );
         // A newer READY verdict for the older sha must not erase the current head's veto.
@@ -1007,6 +1073,7 @@ mod tests {
                 by: "agent:h/s/lead".into(),
                 refused: None,
                 at: at(3),
+                at_head: None,
             },
         );
         let PrLifecycle::Open(open) = &s else {
@@ -1039,6 +1106,7 @@ mod tests {
                 by: "agent:h/s/lead".into(),
                 refused: None,
                 at: at(6),
+                at_head: None,
             },
             PrEvent::ReviewPosted {
                 sha: OTHER.into(),
@@ -1049,6 +1117,121 @@ mod tests {
         ] {
             assert_eq!(next("o/r#7", &s, &e), ended);
         }
+    }
+
+    /// #627: the live head moves past the last READY tell (a lead's own commit), and the
+    /// verdict written there replaces the kept one; a later stale one does not take it back.
+    #[test]
+    fn a_verdict_at_the_live_head_replaces_the_one_at_the_older_ready() {
+        use crate::event::Verdict::{Changes, Ready};
+        const NEW: &str = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
+        let verdict = |sha: &str, verdict, seconds, at_head: Option<bool>| PrEvent::Verdict {
+            sha: sha.into(),
+            verdict,
+            by: "agent:h/s/lead".into(),
+            refused: None,
+            at: at(seconds),
+            at_head,
+        };
+        let kept = |s: &PrLifecycle| {
+            let PrLifecycle::Open(open) = s else {
+                panic!("open")
+            };
+            let (sha, _, _) = open.verdict.accepted().expect("a verdict");
+            sha.to_string()
+        };
+        for old in [Ready, Changes] {
+            let mut s = next(
+                "o/r#7",
+                &PrLifecycle::default(),
+                &ready("agent:h/s/dv", SHA, 1, true),
+            );
+            s = next("o/r#7", &s, &verdict(SHA, old, 2, Some(true)));
+            s = next("o/r#7", &s, &verdict(NEW, Ready, 3, Some(true)));
+            assert_eq!(kept(&s), NEW, "kept {old:?}");
+            // A late verdict for another sha, not the live head, the older READY included.
+            for stale in [SHA, OTHER] {
+                s = next("o/r#7", &s, &verdict(stale, Ready, 4, None));
+                assert_eq!(kept(&s), NEW, "stale {stale}");
+            }
+            // An older write never wins, live head or not.
+            s = next("o/r#7", &s, &verdict(OTHER, Ready, 0, Some(true)));
+            assert_eq!(kept(&s), NEW);
+            // A READY newer than the kept verdict moves the head again: a verdict at it
+            // counts even from a writer that could not observe the head.
+            s = next("o/r#7", &s, &ready("agent:h/s/dv", OTHER, 5, true));
+            s = next("o/r#7", &s, &verdict(OTHER, Ready, 6, None));
+            assert_eq!(kept(&s), OTHER);
+        }
+    }
+
+    /// The writer that could not see the head (`at_head` false): what it may and may not move.
+    #[test]
+    fn a_verdict_without_the_live_head_moves_only_what_it_may() {
+        use crate::event::Verdict::{Changes, Ready};
+        let verdict = |sha: &str, verdict, seconds, at_head: Option<bool>| PrEvent::Verdict {
+            sha: sha.into(),
+            verdict,
+            by: "agent:h/s/lead".into(),
+            refused: None,
+            at: at(seconds),
+            at_head,
+        };
+        let kept = |s: &PrLifecycle| {
+            let PrLifecycle::Open(open) = s else {
+                panic!("open")
+            };
+            let (sha, _, _) = open.verdict.accepted().expect("a verdict");
+            (
+                sha.to_string(),
+                matches!(open.verdict, VerdictState::Changes { .. }),
+            )
+        };
+        let apply = |s: PrLifecycle, e: PrEvent| next("o/r#7", &s, &e);
+        // No READY at all: the veto at the live head stands against another sha.
+        let mut s = apply(PrLifecycle::default(), verdict(SHA, Changes, 1, Some(true)));
+        s = apply(s, verdict(OTHER, Ready, 2, None));
+        assert_eq!(kept(&s), (SHA.to_string(), true));
+        // The same sha still replaces, and keeps what was known about the head.
+        s = apply(s, verdict(SHA, Ready, 3, None));
+        s = apply(s, verdict(OTHER, Ready, 4, None));
+        assert_eq!(kept(&s), (SHA.to_string(), false));
+        // A READY moved the head: a second verdict at the old sha does not claim it again.
+        s = apply(s, ready("agent:h/s/dv", OTHER, 5, true));
+        s = apply(s, verdict(SHA, Ready, 6, None));
+        s = apply(s, verdict(OTHER, Ready, 7, None));
+        assert_eq!(kept(&s), (OTHER.to_string(), false));
+    }
+
+    /// What the hub saw is not the live head moves no verdict at another sha, and another
+    /// writer's READY does not lift a CHANGES at the same sha.
+    #[test]
+    fn a_stale_verdict_never_replaces_and_a_veto_survives() {
+        use crate::event::Verdict::{Changes, Ready};
+        let verdict = |sha: &str, verdict, by: &str, seconds, at_head| PrEvent::Verdict {
+            sha: sha.into(),
+            verdict,
+            by: by.into(),
+            refused: None,
+            at: at(seconds),
+            at_head,
+        };
+        let veto = next(
+            "o/r#7",
+            &PrLifecycle::default(),
+            &verdict(SHA, Changes, "agent:h/s/lead", 1, Some(true)),
+        );
+        for e in [
+            verdict(OTHER, Ready, "agent:h/s/rv", 2, Some(false)),
+            verdict(OTHER, Changes, "agent:h/s/rv", 2, Some(false)),
+            verdict(SHA, Ready, "agent:h/s/rv", 2, Some(true)),
+            verdict(SHA, Ready, "agent:h/s/rv", 2, None),
+        ] {
+            assert_eq!(next("o/r#7", &veto, &e), veto, "{e:?}");
+        }
+        // Its own writer lifts it.
+        let lifted = verdict(SHA, Ready, "agent:h/s/lead", 2, Some(true));
+        assert_ne!(next("o/r#7", &veto, &lifted), veto);
     }
 
     #[test]
@@ -1063,6 +1246,7 @@ mod tests {
                 by: "agent:h/s/dv".into(),
                 refused: Some("agent:h/s/dv is no reviewer, lead or root for o/r#7".into()),
                 at: at(1),
+                at_head: None,
             },
         );
         s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 2, true));
@@ -1560,6 +1744,7 @@ mod tests {
                 by: "agent:h/s/dv".into(),
                 refused: None,
                 at: at(1),
+                at_head: None,
             },
         );
         s = next("o/r#7", &s, &ready("agent:h/s/dv", SHA, 2, true));

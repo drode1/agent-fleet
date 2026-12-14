@@ -1481,6 +1481,10 @@ pub struct ReviewVerdict {
     /// The head sha the verdict names (7 to 40 hex digits).
     pub sha: String,
     pub verdict: Verdict,
+    /// Whether `sha` was the PR's live head on GitHub when the hub took the verdict (#627);
+    /// absent when the hub could not look. The hub's own word: a client's value is overwritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_head: Option<bool>,
 }
 
 /// The independent reviewer's report on a PR at a sha. The PR comment is the human-readable
@@ -2228,6 +2232,7 @@ mod tests {
                     pr: 7,
                     sha: sha.into(),
                     verdict: Verdict::Ready,
+                    at_head: None,
                 }),
             ))
             .unwrap()

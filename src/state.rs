@@ -3350,6 +3350,7 @@ impl State {
                         by: e.actor.id.clone(),
                         refused: self.verdict_refused(&e.actor.id, d, ts),
                         at: ts,
+                        at_head: d.at_head,
                     },
                 ));
             }
@@ -3709,7 +3710,13 @@ impl State {
                 let crate::pr_lifecycle::PrLifecycle::Open(open) = &before else {
                     continue;
                 };
-                let crate::pr_lifecycle::VerdictState::Refused { sha, by, at, .. } = &open.verdict
+                let crate::pr_lifecycle::VerdictState::Refused {
+                    sha,
+                    by,
+                    at,
+                    at_head,
+                    ..
+                } = &open.verdict
                 else {
                     continue;
                 };
@@ -3729,6 +3736,7 @@ impl State {
                         pr,
                         sha: sha.clone(),
                         verdict: crate::event::Verdict::Ready,
+                        at_head: *at_head,
                     },
                     *at,
                 );
@@ -3741,6 +3749,7 @@ impl State {
                         by: by.clone(),
                         refused,
                         at: *at,
+                        at_head: *at_head,
                     },
                 );
                 if after != before {
@@ -14663,6 +14672,7 @@ mod tests {
                 pr: 7,
                 sha: sha.into(),
                 verdict,
+                at_head: None,
             }),
         );
         e.actor.id = agent.into();
@@ -14675,7 +14685,31 @@ mod tests {
             pr: 7,
             sha: sha.into(),
             verdict: crate::event::Verdict::Ready,
+            at_head: None,
         }
+    }
+
+    #[test]
+    fn a_verdict_events_at_head_reaches_the_fold() {
+        let (old, new) = (
+            "0123456789abcdef0123456789abcdef01234567",
+            "ffffffffffffffffffffffffffffffffffffffff",
+        );
+        let lead = "agent:h/s/lead";
+        let mut s = State::default();
+        s.apply(&role(lead, Level::DomainLead));
+        s.apply(&ready_by("agent:h/s/dv-7", "o/r", 7, old));
+        s.apply(&verdict_by(lead, crate::event::Verdict::Ready, old));
+        let mut e = verdict_by(lead, crate::event::Verdict::Ready, new);
+        let crate::event::Body::Known(Known::ReviewVerdict(d)) = &mut e.body else {
+            panic!("not a verdict")
+        };
+        d.at_head = Some(true);
+        s.apply(&e);
+        assert!(matches!(
+            s.verdict_of("o/r", 7),
+            Some(crate::pr_lifecycle::VerdictState::Ready { sha, .. }) if sha == new
+        ));
     }
 
     /// The canonical verdict flattened for assertions that predate the lifecycle enum.
