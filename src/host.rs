@@ -3033,7 +3033,33 @@ impl Host {
         // Panes with no agent any more are forgotten before the listed ones come up, so an agent
         // herdr restored in a new pane is not up "elsewhere"; their downs follow, unless the
         // agent came up again. A pane herdr no longer lists loses its name too.
-        let gone: Vec<Local> = {
+        let gone: Vec<Local> = if self.cfg.backend.is_tmux() {
+            // tmux has no close events: a pane gone from `list-panes` is closed — the poll is
+            // the `pane_closed` event — and one still listed but program-less is a shell its
+            // agent left (#402). `agent_down` sees to both, a listing gap being the close.
+            let stale: Vec<(String, &str)> = self
+                .panes
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|p| !running.contains(p.as_str()))
+                .map(|p| {
+                    let there = entries.iter().any(|a| a["pane_id"] == p.as_str());
+                    (
+                        p.clone(),
+                        if there {
+                            "agent left the pane"
+                        } else {
+                            "pane closed"
+                        },
+                    )
+                })
+                .collect();
+            for (pane, why) in stale {
+                self.agent_down(&pane, why).await;
+            }
+            Vec::new()
+        } else {
             let mut panes = self.panes.lock().unwrap();
             let stale: Vec<String> = panes
                 .keys()

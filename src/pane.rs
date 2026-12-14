@@ -153,7 +153,9 @@ pub(crate) fn in_pane() -> Option<InPane> {
         session: session.clone(),
         backend: Backend::Tmux(Tmux {
             session,
-            socket: s.socket.or(Some(socket)),
+            // The env socket, not `[pane] socket`: it is the server this pane provably
+            // lives on — the session's name resolved through it just above.
+            socket: Some(socket),
         }),
     })
 }
@@ -611,6 +613,9 @@ impl Tmux {
 
     /// The pane's status, when it holds an agent — for `agent.wait`'s until match.
     async fn status_of(&self, row: &Row, t: &crate::kill::Table) -> Option<&'static str> {
+        if row.dead {
+            return None;
+        }
         Some(self.status(&row.id, agent_in(t, row.pid)?).await)
     }
 
@@ -897,9 +902,10 @@ impl Tmux {
                     .resolve(params["target"].as_str().unwrap_or_default())
                     .await?;
                 let name = params["name"].as_str().unwrap_or_default();
+                // Only the pane's name option: the window's name stays the spawn's label —
+                // `worktree.list` reports it and a keep proof matches it against `wants`.
                 self.ok(["set-option", "-p", "-t", &row.id, OPT_NAME, name])
                     .await?;
-                self.ok(["rename-window", "-t", &row.window, name]).await?;
                 Ok(json!({}))
             }
             "agent.focus" => {

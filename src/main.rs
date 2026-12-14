@@ -1404,7 +1404,9 @@ async fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
                 let err = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
                 return Err(anyhow::Error::new(err).context(format!("start {}", argv[0])));
             };
-            if in_pane.is_none() && crate::pane::wants_tmux(Some(dir.as_path())) {
+            if crate::pane::wants_tmux(Some(dir.as_path()))
+                && !in_pane.as_ref().is_some_and(|i| i.backend.is_tmux())
+            {
                 bail!("run `coordinator --pane` inside a pane of the fleet's tmux session");
             }
             if let Some(in_pane) = in_pane.filter(|i| i.backend.is_tmux()) {
