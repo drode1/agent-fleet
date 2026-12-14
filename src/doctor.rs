@@ -823,17 +823,19 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         }
     }
     // #458: a failed coordinator rotation, until a new session of it comes up.
-    for (id, f) in &s.rotate_failed {
-        out.push(finding(
-            "rotate",
-            id,
-            format!(
-                "coordinator rotate failed {} ago: {}; the host asks the coordinator again after its next compaction or {} h, and a pane left at its shell needs a start by hand (the BLOCKED tell has the command)",
-                ago(now, f.at),
-                f.reason,
-                crate::rotate::RENUDGE.num_hours()
-            ),
-        ));
+    for (id, rotation) in &s.rotations {
+        if let crate::state::Rotation::Failed { reason, at, .. } = rotation {
+            out.push(finding(
+                "rotate",
+                id,
+                format!(
+                    "coordinator rotate failed {} ago: {}; the host asks the coordinator again after its next compaction or {} h, and a pane left at its shell needs a start by hand (the BLOCKED tell has the command)",
+                    ago(now, *at),
+                    reason,
+                    crate::rotate::RENUDGE.num_hours()
+                ),
+            ));
+        }
     }
     for (id, w) in &s.waiting {
         if s.agents
@@ -1505,11 +1507,14 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         assert!(!findings(&s, now).iter().any(|f| f.kind == "rotate"));
-        s.rotate_failed.insert(
+        s.rotations.insert(
             "agent:h/s/coordinator".into(),
-            crate::state::RotateFailure {
+            crate::state::Rotation::Failed {
+                session: "session-1".into(),
+                attempt: 1,
                 reason: "agent_pane_busy".into(),
                 at: now - chrono::Duration::minutes(5),
+                at_shell: false,
             },
         );
         let f: Vec<_> = findings(&s, now)

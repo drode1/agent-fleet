@@ -499,20 +499,34 @@ the handover. If claude answers `/exit` with its "Background work is running" di
 task or a background job is alive; its footer's case varies by claude version), rotate picks
 option 1, exit and stop tasks: the tick probe runs outside the session, so there is no in-session
 schedule to rebuild. An old session still in the pane an hour after `/exit` with no dialog up is
-reported at once (a `rotate.failed` and a `BLOCKED` tell to the standing leads), and the swap
-waits up to 24 h more: when that session leaves, the new one starts, as rotate exists to make
-sure a coordinator runs. `[coordinator] model` in the machine's fleet.toml is the model every
-coordinator session starts on (`--model`, by hand or by a rotation); unset, claude's own default,
-which the operator's settings may point elsewhere. The role and the unread
-tells belong to the name, so both carry over; the swap's
-progress goes to `coordinator-rotate.log` in the config dir. While a rotation runs, the handover
-is `coordinator-handover.md.rotating` and a second rotate is refused; once the swap is done it
-becomes `coordinator-handover.md.used`. When the swap fails (the session never rests or never
-leaves, or the new one does not start after three tries), the handover goes back to
-`coordinator-handover.md`, a `rotate.failed` event records why (a `doctor` `rotate` finding until
-a new session of the coordinator comes up), and a `BLOCKED` tell to `coordinator` says why and how to restart by
-hand, with the tail of the pane's screen when the old session did not leave; a dialog still up then
-gets `esc`, so the pane takes prompts again. That tell waits for the next holder of the role.
+reported at once (a `BLOCKED` tell to the standing leads; the rotation is still in flight, so no
+`rotate.failed`), and the swap waits up to 24 h more: when that session leaves, the new one
+starts, as rotate exists to make sure a coordinator runs. `[coordinator] model` in the machine's
+fleet.toml is the model every coordinator session starts on (`--model`, by hand or by a rotation);
+unset, claude's own default, which the operator's settings may point elsewhere. The role and the
+unread tells belong to the name, so both carry over; the swap's progress goes to
+`coordinator-rotate.log` in the config dir. `coordinator-rotation.json` beside it is the rotation
+state machine: a second rotate is refused while its `Rotating` attempt's pinned finish process
+lives (a pid whose start is unpinned or unreadable is trusted only inside the rotation's
+bounded waits), and any reader that proves the process gone fails the attempt instead of leaving
+rotation off forever. The replacement never starts before the file records that the old session
+is gone, so an agent herdr already sees in the pane is the replacement even before its fleet
+`agent.up` folds. If the pane cannot be read and the fresh coordinator does not prove itself,
+recovery waits at most 10 minutes from the last recorded swap step. A fresh session of the
+coordinator on another host never completes or
+resets this machine's file. While a rotation
+runs, the handover is `coordinator-handover.md.rotating`; once the
+swap is done it becomes `coordinator-handover.md.used`. When the swap fails (the session never
+rests or never leaves, or the new one does not start after three tries), the handover goes back
+to `coordinator-handover.md` unless a fresher handover was written there meanwhile, a session-
+and attempt-tagged `rotate.failed` event records why (a
+`doctor` `rotate` finding until a new session of the coordinator comes up), and `BLOCKED` tells
+say why and how to restart by hand, with the tail of the pane's screen when the old session did
+not leave; a dialog still up then gets `esc`, so the pane takes prompts again. While the old
+session stays, the tell goes to `coordinator`. Once the pane is at its shell, the standing leads
+are told now and the `coordinator` copy waits for the next holder of the role.
+A failure before the attempt enters the rotation file has no attempt for `rotate.failed`; it is
+still reported as a `BLOCKED` tell rather than only in the log.
 A start try that fails (herdr can answer `timeout` while claude is still starting) counts as
 started once herdr sees an agent in the pane. The first try waits up to five minutes for the
 pane's shell to be back in its foreground: herdr starts no agent while the old claude still runs

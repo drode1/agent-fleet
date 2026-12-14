@@ -1814,13 +1814,35 @@
         },
         "RotateFailed": {
           "additionalProperties": false,
-          "description": "session, for `reason`. Written by the rotation, under the rotating coordinator's id.",
+          "description": "session, for `reason`. The rotating coordinator writes its own; its host writes the one\nfailure the session cannot, a detached finish process already gone. `session` and `attempt`\nname the rotation they belong to; older writers omit them and the fold treats their reports\nas legacy, never as facts about a newer session.",
           "properties": {
             "agent": {
               "type": "string"
             },
+            "at_shell": {
+              "description": "Whether the old session had already left the pane, so no coordinator is necessarily up.",
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "attempt": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
             "reason": {
               "type": "string"
+            },
+            "session": {
+              "description": "The session (`agent.up` id) whose rotation failed.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "required": [
@@ -1828,6 +1850,50 @@
             "reason"
           ],
           "title": "458: `agent-fleet coordinator rotate` failed to hand the root coordinator `agent` to a fresh",
+          "type": "object"
+        },
+        "RotateNudged": {
+          "additionalProperties": false,
+          "description": "The host asked the root coordinator `agent` to rotate its `session` (an `agent.up` id), for\n`why`. The tell carries the instructions; this event carries the session-scoped fact.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "session": {
+              "type": "string"
+            },
+            "why": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "session",
+            "why"
+          ],
+          "type": "object"
+        },
+        "RotateStarted": {
+          "additionalProperties": false,
+          "description": "`agent` started rotation `attempt` of its `session`. Attempts increase monotonically for an\nagent id; events of an older one or another session are refused.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "attempt": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "session": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "session",
+            "attempt"
+          ],
           "type": "object"
         },
         "SpawnQueued": {
@@ -3562,6 +3628,38 @@
             },
             "type": {
               "const": "sweep.result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/RotateNudged"
+            },
+            "type": {
+              "const": "rotate.nudged",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/RotateStarted"
+            },
+            "type": {
+              "const": "rotate.started",
               "type": "string"
             }
           },
@@ -5883,22 +5981,121 @@
           ],
           "type": "object"
         },
-        "RotateFailure": {
-          "properties": {
-            "at": {
-              "format": "date-time",
-              "type": "string"
+        "Rotation": {
+          "description": "The reducer's projection of one agent's coordinator rotation. The authoritative machine is\nthe rotating machine's `coordinator-rotation.json`; this projection folds the same attempt\nand session facts so a late event of an old incarnation cannot mark a fresh one.",
+          "oneOf": [
+            {
+              "properties": {
+                "last_attempt": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "session": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "fresh",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "session",
+                "last_attempt"
+              ],
+              "type": "object"
             },
-            "reason": {
-              "type": "string"
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "last_attempt": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "session": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "nudged",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "session",
+                "last_attempt",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "attempt": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "session": {
+                  "type": "string"
+                },
+                "started": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "rotating",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "session",
+                "attempt",
+                "started"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "at_shell": {
+                  "type": "boolean"
+                },
+                "attempt": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "reason": {
+                  "type": "string"
+                },
+                "session": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "failed",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "session",
+                "attempt",
+                "reason",
+                "at",
+                "at_shell"
+              ],
+              "type": "object"
             }
-          },
-          "required": [
-            "reason",
-            "at"
-          ],
-          "title": "458: a failed `coordinator rotate`: why, and when.",
-          "type": "object"
+          ]
         },
         "Service": {
           "description": "A process a service manager runs: a member of a systemd `*.service` cgroup or a\nlaunchd job, or a descendant of one. Intentional, never an orphan.",
@@ -7395,23 +7592,12 @@
           "description": "Declared roles by agent id; kept apart from `agents`, so a role survives `agent.down`.",
           "type": "object"
         },
-        "rotate_failed": {
+        "rotations": {
           "additionalProperties": {
-            "$ref": "#/$defs/RotateFailure"
+            "$ref": "#/$defs/Rotation"
           },
           "default": {},
-          "description": "up (the rotation, or a start by hand, worked).",
-          "title": "458: each agent's latest `rotate.failed`, standing until a new incarnation of it comes",
-          "type": "object"
-        },
-        "rotate_nudged": {
-          "additionalProperties": {
-            "format": "date-time",
-            "type": "string"
-          },
-          "default": {},
-          "description": "to it) this incarnation. Gone when the agent goes down.",
-          "title": "458: when the host last nudged each up agent to rotate (a `msg.sent` of kind `ROTATE`",
+          "description": "Each agent's coordinator-rotation projection this incarnation. Events of an older\nsession or attempt are refused by `next_rotation`; a new `agent.up` resets to `Fresh`.",
           "type": "object"
         },
         "services": {

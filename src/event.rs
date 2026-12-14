@@ -326,17 +326,52 @@ pub enum Known {
     SweepRequested(SweepRequested),
     #[serde(rename = "sweep.result")]
     SweepResult(SweepResult),
+    #[serde(rename = "rotate.nudged")]
+    RotateNudged(RotateNudged),
+    #[serde(rename = "rotate.started")]
+    RotateStarted(RotateStarted),
     #[serde(rename = "rotate.failed")]
     RotateFailed(RotateFailed),
 }
 
+/// The host asked the root coordinator `agent` to rotate its `session` (an `agent.up` id), for
+/// `why`. The tell carries the instructions; this event carries the session-scoped fact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotateNudged {
+    pub agent: String,
+    pub session: String,
+    pub why: String,
+}
+
+/// `agent` started rotation `attempt` of its `session`. Attempts increase monotonically for an
+/// agent id; events of an older one or another session are refused.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RotateStarted {
+    pub agent: String,
+    pub session: String,
+    pub attempt: u32,
+}
+
 /// #458: `agent-fleet coordinator rotate` failed to hand the root coordinator `agent` to a fresh
-/// session, for `reason`. Written by the rotation, under the rotating coordinator's id.
+/// session, for `reason`. The rotating coordinator writes its own; its host writes the one
+/// failure the session cannot, a detached finish process already gone. `session` and `attempt`
+/// name the rotation they belong to; older writers omit them and the fold treats their reports
+/// as legacy, never as facts about a newer session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RotateFailed {
     pub agent: String,
     pub reason: String,
+    /// The session (`agent.up` id) whose rotation failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    /// Whether the old session had already left the pane, so no coordinator is necessarily up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_shell: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1569,6 +1604,8 @@ impl Known {
             Self::UpdateResult(_) => "update.result",
             Self::SweepRequested(_) => "sweep.requested",
             Self::SweepResult(_) => "sweep.result",
+            Self::RotateNudged(_) => "rotate.nudged",
+            Self::RotateStarted(_) => "rotate.started",
             Self::RotateFailed(_) => "rotate.failed",
         }
     }
@@ -1616,7 +1653,11 @@ impl Known {
             | Self::ProcessKept(_)
             | Self::ReviewVerdict(_)
             | Self::ReviewPosted(_)
-            | Self::RotateFailed(_) => &[Agent],
+            | Self::RotateStarted(_) => &[Agent],
+            Self::RotateNudged(_) => &[Host],
+            // The rotating session reports its own failures; its host may report the one
+            // failure the session cannot — the detached finish process is already gone.
+            Self::RotateFailed(_) => &[Agent, Host],
             // A host raises and withdraws the escalation of a stall only a person can clear (#567).
             Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
             Self::AskAnswered(_) => &[Human],
