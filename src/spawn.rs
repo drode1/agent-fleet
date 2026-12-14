@@ -3892,7 +3892,7 @@ fn next_escalation(
             if m.to != *link || (m.reference != short(id) && send.actor.id != id) {
                 return false;
             }
-            !state.agents.get(*link).is_some_and(|l| {
+            !state.agents.get(link).is_some_and(|l| {
                 l.state == AgentState::Working || l.worked.is_some_and(|w| w > d.ts)
             })
         });
@@ -9963,10 +9963,10 @@ profile = "devin"
         let info = json!({ "name": "dv-7", "agent": "devin", "agent_status": "idle" });
         host.agent_up("w:1", &info).await;
         host.agent_up("w:2", &info).await; // alive in another pane: not closed yet
-        host.agent_down("w:1", "pane closed").await;
+        host.agent_down("w:1", crate::event::Down::PaneClosed).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!co.join("retired-wt").exists());
-        host.agent_down("w:2", "pane closed").await;
+        host.agent_down("w:2", crate::event::Down::PaneClosed).await;
         for _ in 0..50 {
             if co.join("retired-wt").exists() {
                 return;
@@ -10053,10 +10053,11 @@ profile = "devin"
         host.replica.lock().unwrap().append(&rq).unwrap();
         execute(&host, &rq.id, &spawn_of(req(None)), &State::default()).await;
         let info = json!({ "name": "dv-7", "agent": "devin", "agent_status": "idle" });
-        for why in ["gone from herdr", "agent left the pane"] {
-            host.agent_up("w:1", &info).await;
-            host.agent_down("w:1", why).await;
-        }
+        host.agent_up("w:1", &info).await;
+        host.agent_down("w:1", crate::event::Down::GoneFromHerdr)
+            .await;
+        host.agent_up("w:1", &info).await;
+        host.agent_left("w:1", host.epoch_of("w:1")).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(!co.join("retired-wt").exists());
     }
@@ -10082,7 +10083,7 @@ profile = "devin"
             &json!({ "name": "dv-7", "agent": "devin", "agent_status": "idle" }),
         )
         .await;
-        host.agent_down("w:1", "pane closed").await;
+        host.agent_down("w:1", crate::event::Down::PaneClosed).await;
         for _ in 0..50 {
             if let [b] = &blockers(&host)[..] {
                 assert!(

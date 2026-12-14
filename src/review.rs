@@ -61,8 +61,8 @@ pub fn unassigned(s: &State, host: &str, session: &str) -> Vec<(String, TaskAssi
             let task = task_of(sp);
             let t = s.tasks.get(&task)?;
             // A reviewer that came up and went down is not handed its task again.
-            let down =
-                s.agents.away_since(&sp.request.agent).is_some() && !s.agents.contains_key(&sp.request.agent);
+            let down = s.agents.away_since(&sp.request.agent).is_some()
+                && !s.agents.contains_key(&sp.request.agent);
             (t.owner.is_none() && !t.state.is_terminal() && !down).then(|| {
                 let a = TaskAssigned {
                     expect: None,

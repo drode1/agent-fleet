@@ -20,7 +20,9 @@ const DOWN_FOR: chrono::Duration = chrono::Duration::hours(1);
 pub enum Life {
     Unknown,
     /// Not up, and a spawn under its id is not answered yet.
-    Requested { at: DateTime<Utc> },
+    Requested {
+        at: DateTime<Utc>,
+    },
     Up,
     /// Down under `DOWN_FOR`: it may return.
     Down,
@@ -151,7 +153,9 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
                     Some(a) if a.state == *state => a.since,
                     _ => *at,
                 },
-                worked: working.then_some(*at).or_else(|| old.and_then(|a| a.worked)),
+                worked: working
+                    .then_some(*at)
+                    .or_else(|| old.and_then(|a| a.worked)),
                 finished: (!working)
                     .then(|| {
                         (*state == AgentState::Done)
@@ -427,7 +431,8 @@ mod tests {
             .unwrap()
         };
         assert_eq!(s.life(a, now), Life::Unknown);
-        s.agents.insert_away(a.into(), now - chrono::Duration::minutes(5));
+        s.agents
+            .insert_away(a.into(), now - chrono::Duration::minutes(5));
         assert_eq!(s.life(a, now), Life::Down);
         s.agents.insert_away(a.into(), now - DOWN_FOR);
         assert_eq!(s.life(a, now), Life::Gone);
@@ -554,6 +559,9 @@ mod tests {
         ) else {
             panic!("up");
         };
-        assert_eq!((a.since, a.worked, a.session.as_str()), (t(1), Some(t(9)), "B"));
+        assert_eq!(
+            (a.since, a.worked, a.session.as_str()),
+            (t(1), Some(t(9)), "B")
+        );
     }
 }

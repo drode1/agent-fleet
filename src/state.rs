@@ -6,13 +6,14 @@ use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::presence::{Agents, Move};
-use crate::event::{Down, 
-    ActorKind, AgentState, Body, COORDINATOR, Event, Known, Level, MergeRequested, MergeResult,
-    MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit, RetireRequested,
-    RetireResult, SpawnQueued, SpawnRequested, SpawnResult, StuckCause, SweepResult, TYPE_VERSION,
-    TaskState, TreesRequested, TreesResult, UpdateResult, WorktreeProcs, WorktreeState,
+use crate::event::{
+    ActorKind, AgentState, Body, COORDINATOR, Down, Event, Known, Level, MergeRequested,
+    MergeResult, MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit,
+    RetireRequested, RetireResult, SpawnQueued, SpawnRequested, SpawnResult, StuckCause,
+    SweepResult, TYPE_VERSION, TaskState, TreesRequested, TreesResult, UpdateResult, WorktreeProcs,
+    WorktreeState,
 };
+use crate::presence::{Agents, Move};
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct State {
@@ -1115,7 +1116,7 @@ impl State {
                     && now - w.since >= min
                     && self
                         .agents
-                        .get(*id)
+                        .get(id)
                         .is_some_and(|a| a.host == host && a.state != AgentState::Working)
             })
             .collect()
@@ -1592,7 +1593,7 @@ impl State {
     pub fn reports(&self, id: &str) -> Vec<&String> {
         self.roles
             .iter()
-            .filter(|(k, r)| r.lead.as_deref() == Some(id) && self.agents.contains_key(*k))
+            .filter(|(k, r)| r.lead.as_deref() == Some(id) && self.agents.contains_key(k))
             .map(|(k, _)| k)
             .collect()
     }
@@ -1602,7 +1603,7 @@ impl State {
     pub fn coordinator(&self) -> Option<&str> {
         self.roles
             .iter()
-            .filter(|(id, r)| r.level == Level::RootCoordinator && self.agents.contains_key(*id))
+            .filter(|(id, r)| r.level == Level::RootCoordinator && self.agents.contains_key(id))
             .max_by_key(|(_, r)| r.since)
             .map(|(id, _)| id.as_str())
     }
@@ -2036,7 +2037,10 @@ impl State {
                 // Another pane or program: the previous one's stuck episode and hook signal end
                 // with it (#455). A host restart re-ups the same program in the same pane, whose
                 // account stop or quota wait still stands; a down already cleared both.
-                if old.as_ref().is_some_and(|a| a.pane != d.pane || (d.kind.is_some() && a.kind != d.kind)) {
+                if old
+                    .as_ref()
+                    .is_some_and(|a| a.pane != d.pane || (d.kind.is_some() && a.kind != d.kind))
+                {
                     self.stuck.remove(&d.agent);
                     self.signals.remove(&d.agent);
                 }
@@ -4715,23 +4719,27 @@ mod tests {
         let (old, new) = ("01AAAAAAAAAAAAAAAAAAAAAAAA", "01BBBBBBBBBBBBBBBBBBBBBBBB");
         let mut s = State::fold(&[up(new), up(old)]);
         assert_eq!(s.agents["agent:h/s/a"].session, new);
-        s.apply(&agent_ev(Known::AgentUsage(AgentUsage {
-            agent: "agent:h/s/a".into(),
-            session: Some(old.into()),
-            rss_kb: Some(1),
-            cpu_pct: None,
-            procs: None,
-            cwd: None,
-        }))
-        .into_event());
+        s.apply(
+            &agent_ev(Known::AgentUsage(AgentUsage {
+                agent: "agent:h/s/a".into(),
+                session: Some(old.into()),
+                rss_kb: Some(1),
+                cpu_pct: None,
+                procs: None,
+                cwd: None,
+            }))
+            .into_event(),
+        );
         assert_eq!(s.agents["agent:h/s/a"].usage, None);
         // Away keeps the last session: an older up does not bring the agent back.
-        s.apply(&agent_ev(Known::AgentDown(AgentDown {
-            agent: "agent:h/s/a".into(),
-            reason: None,
-            session: Some(new.into()),
-        }))
-        .into_event());
+        s.apply(
+            &agent_ev(Known::AgentDown(AgentDown {
+                agent: "agent:h/s/a".into(),
+                reason: None,
+                session: Some(new.into()),
+            }))
+            .into_event(),
+        );
         s.apply(&up(old));
         assert!(!s.agents.contains_key("agent:h/s/a"));
     }
@@ -6134,8 +6142,10 @@ mod tests {
             },
         );
         // Down 11 min: its tells go. Down 2 min (a listing flap) with a 30 min old tell: it waits.
-        s.agents.insert_away("agent:h/s/gone".into(), now - chrono::Duration::minutes(11));
-        s.agents.insert_away("agent:h/s/flap".into(), now - chrono::Duration::minutes(2));
+        s.agents
+            .insert_away("agent:h/s/gone".into(), now - chrono::Duration::minutes(11));
+        s.agents
+            .insert_away("agent:h/s/flap".into(), now - chrono::Duration::minutes(2));
         s.msgs
             .insert("gone".into(), msg("agent:h/s/gone", "ASK", 12));
         s.msgs
@@ -7073,7 +7083,10 @@ mod tests {
             })
         };
         s.apply(&ev(ActorKind::Host, down()).into_event());
-        assert!(s.agents.away_ids().next().is_none(), "never up: no down time");
+        assert!(
+            s.agents.away_ids().next().is_none(),
+            "never up: no down time"
+        );
         s.apply(&ev(ActorKind::Host, up.clone()).into_event());
         let e = ev(ActorKind::Host, down()).into_event();
         s.apply(&e);

@@ -683,12 +683,7 @@ pub fn escalate<'a>(s: &'a State, id: &str) -> Option<&'a str> {
     // A lead that went down or was retired passes the notice up its own chain (#268); one the
     // log never saw up is still addressed, so its tells wait for it.
     let now = chrono::Utc::now();
-    let dead = |l: &str| {
-        matches!(
-            s.life(l, now),
-            Life::Down | Life::Gone | Life::Retired
-        )
-    };
+    let dead = |l: &str| matches!(s.life(l, now), Life::Down | Life::Gone | Life::Retired);
     let mut seen: Vec<&str> = vec![id];
     let first = s.roles.get(id).and_then(|r| r.lead.as_deref());
     let mut next = first;
@@ -1464,7 +1459,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     // it; `tell` refuses such a recipient.
     let mut waiting: BTreeMap<&str, (usize, DateTime<Utc>)> = BTreeMap::new();
     for m in s.msgs.values().filter(|m| now - m.since >= UNDELIVERED) {
-        let Some(r) = s.recipient(&m.to).filter(|r| s.agents.contains_key(*r)) else {
+        let Some(r) = s.recipient(&m.to).filter(|r| s.agents.contains_key(r)) else {
             continue;
         };
         let w = waiting.entry(r).or_insert((0, m.since));

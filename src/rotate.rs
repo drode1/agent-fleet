@@ -272,7 +272,7 @@ impl std::error::Error for AtShell {}
 pub fn standing_leads(s: &State) -> Vec<String> {
     s.roles
         .iter()
-        .filter(|(id, r)| r.level == Level::DomainLead && s.agents.contains_key(*id))
+        .filter(|(id, r)| r.level == Level::DomainLead && s.agents.contains_key(id))
         .map(|(id, _)| id.clone())
         .collect()
 }

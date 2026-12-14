@@ -2205,7 +2205,8 @@ esac
         let e = format!("{:#}", r.unwrap_err());
         assert!(e.contains("is due from agent:h/s/s-rv7-01234567"), "{e}");
         state
-            .agents.insert_away(agent, down - chrono::Duration::minutes(2));
+            .agents
+            .insert_away(agent, down - chrono::Duration::minutes(2));
         let (r, said) = f.run_review(H, None, None, Some(&state)).await;
         assert!(r.is_ok(), "{r:?}");
         assert!(

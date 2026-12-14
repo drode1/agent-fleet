@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{Duration, SystemTime};
 
-use crate::scan::Probe;
 use crate::presence::Life;
+use crate::scan::Probe;
 use crate::state::State;
 
 const FILE: &str = "agent-trees.json";
@@ -1827,7 +1827,8 @@ mod tests {
         let mut sp = spawn_of("agent:h/s/x-1", now - chrono::Duration::hours(2));
         sp.answered = Some(now - chrono::Duration::hours(2));
         s.spawns.insert("p".into(), sp);
-        s.agents.insert_away("agent:h/s/x-1".into(), now + chrono::Duration::hours(1));
+        s.agents
+            .insert_away("agent:h/s/x-1".into(), now + chrono::Duration::hours(1));
         assert_eq!(
             claim(&s, "h", &dir, None, now).as_deref(),
             Some("agent:h/s/x-1"),
@@ -1861,7 +1862,8 @@ mod tests {
         let mut sp = spawn_of("agent:h/s/x-1", now + chrono::Duration::hours(2));
         sp.answered = Some(now + chrono::Duration::hours(2));
         s.spawns.insert("p".into(), sp);
-        s.agents.insert_away("agent:h/s/x-1".into(), now + chrono::Duration::hours(3));
+        s.agents
+            .insert_away("agent:h/s/x-1".into(), now + chrono::Duration::hours(3));
         assert_eq!(claim(&s, "h", &t, None, now), None, "long before the spawn");
         let s = State::default();
         assert_eq!(
@@ -3613,10 +3615,12 @@ mod tests {
         // Answered and never up: the answer is the proof.
         let sp = s.spawns.get_mut("e0").unwrap();
         sp.answered = Some(sp.since);
-        sp.result = Some(serde_json::from_value(serde_json::json!({"agent": a, "ok": false})).unwrap());
+        sp.result =
+            Some(serde_json::from_value(serde_json::json!({"agent": a, "ok": false})).unwrap());
         assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 7 * 3600);
         // A later activity — a `gone` more recent than the request — is what counts.
-        s.agents.insert_away(a.into(), now - chrono::Duration::hours(2));
+        s.agents
+            .insert_away(a.into(), now - chrono::Duration::hours(2));
         assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 2 * 3600);
         // A respawn already requested: it may come up, it is not dead.
         s.spawns.insert(

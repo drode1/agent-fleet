@@ -229,7 +229,7 @@ fn lead_of<'a>(s: &'a State, owner: &str, t: &'a crate::state::Task) -> Option<&
 /// The root, when it runs on `host`: the fleet-wide notices are sent once, from its host.
 fn root_here<'a>(s: &'a State, host: &str) -> Option<&'a str> {
     s.coordinator()
-        .filter(|r| s.agents.get(*r).is_some_and(|a| a.host == host))
+        .filter(|r| s.agents.get(r).is_some_and(|a| a.host == host))
 }
 
 fn task_name(id: &str) -> &str {

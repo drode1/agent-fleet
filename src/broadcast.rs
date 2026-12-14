@@ -137,7 +137,7 @@ pub fn resolve(s: &State, audience: &Audience, sender: &str, checkouts: &Checkou
             .roles
             .iter()
             .filter(|(id, r)| {
-                s.agents.contains_key(*id)
+                s.agents.contains_key(id)
                     && matches!(
                         r.level,
                         Level::RootCoordinator | Level::DomainLead | Level::ImplementationLead
