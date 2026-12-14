@@ -512,8 +512,8 @@ enum ReviewDue {
 
 /// The independent review due for `<repo>#<pr>` at `sha`, if the hub shows one. A reviewer
 /// spawn is the durable evidence; before it lands, a fresh READY at the same sha from a worker
-/// whose profile names `review` is enough. A failed spawn, retired reviewer or closed reviewer
-/// task is gone, not pending.
+/// whose profile names `review` is enough. A failed spawn, retired reviewer, reviewer down past
+/// `GONE_AFTER` or closed reviewer task is gone, not pending.
 fn review_due(
     state: &crate::state::State,
     repo: &str,
@@ -548,6 +548,31 @@ fn review_due(
         if retired {
             return Some(ReviewDue::Gone {
                 why: "its agent is retired".into(),
+            });
+        }
+        // A handoff moved the review task to a replacement that is up: it still reviews.
+        let task = state.tasks.get(&crate::review::task_of(sp));
+        if let Some(t) = task
+            && !t.state.is_terminal()
+            && let Some(owner) = t.owner.as_deref()
+            && owner != sp.request.agent
+            && state.agents.contains_key(owner)
+        {
+            return Some(ReviewDue::Waiting {
+                agent: owner.to_string(),
+                since: t.assigned_at.unwrap_or(t.since),
+            });
+        }
+        // Down and not back past `GONE_AFTER` (any `agent.down`: a closed pane nobody retired,
+        // a herdr outage): nobody is left to post the review, so it must not hold the merge
+        // forever. A down older than this spawn belongs to an earlier agent of the name.
+        if !state.agents.contains_key(&sp.request.agent)
+            && let Some(down) = state.gone.get(&sp.request.agent)
+            && *down >= sp.since
+            && now - *down >= crate::state::GONE_AFTER
+        {
+            return Some(ReviewDue::Gone {
+                why: format!("its agent is down since {} UTC", down.format("%H:%M")),
             });
         }
         if state
@@ -2153,6 +2178,67 @@ esac
             "merge says who gave the verdict: {said:?}"
         );
         assert!(f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    /// A reviewer whose pane closed, never retired and never back past `GONE_AFTER`, does not
+    /// hold the merge forever; while it may still come back, it does.
+    #[tokio::test]
+    async fn a_reviewer_down_past_gone_after_merges_with_the_missing_note() {
+        let f = Fake::new();
+        let sp = reviewer_spawn(
+            H,
+            Some(crate::event::SpawnResult {
+                agent: "agent:h/s/s-rv7-01234567".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: None,
+                error: None,
+            }),
+        );
+        let agent = sp.request.agent.clone();
+        let task = crate::review::task_of(&sp);
+        let mut state = with_spawn(sp);
+        state.spawns.get_mut("sp").unwrap().since = chrono::Utc::now() - chrono::Duration::hours(1);
+        let down = chrono::Utc::now() - crate::state::GONE_AFTER + chrono::Duration::minutes(1);
+        state.gone.insert(agent.clone(), down);
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("is due from agent:h/s/s-rv7-01234567"), "{e}");
+        state
+            .gone
+            .insert(agent, down - chrono::Duration::minutes(2));
+        let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("review missing") && l.contains("its agent is down")),
+            "{said:?}"
+        );
+        assert!(f.calls().contains("pr merge"), "{}", f.calls());
+        // A handoff moved its task to a replacement that is up: that one still reviews.
+        let (f, mut state) = (Fake::new(), state);
+        let next = "agent:h/s/cx-rv7-01234567";
+        state.agents.insert(
+            next.into(),
+            serde_json::from_value(serde_json::json!({
+                "host": "h", "kind": null, "pane": null, "state": "working",
+                "since": chrono::Utc::now(), "worked": null, "finished": null,
+                "session": "x", "usage": null
+            }))
+            .unwrap(),
+        );
+        state.tasks.insert(
+            task,
+            serde_json::from_value(serde_json::json!({
+                "project": "r", "title": "review", "url": null, "state": "working",
+                "since": chrono::Utc::now(), "owner": next, "lead": null,
+                "blocked_by": [], "handoffs": ["h1"]
+            }))
+            .unwrap(),
+        );
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains(&format!("is due from {next}")), "{e}");
     }
 
     #[tokio::test]

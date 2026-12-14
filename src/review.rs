@@ -60,7 +60,10 @@ pub fn unassigned(s: &State, host: &str, session: &str) -> Vec<(String, TaskAssi
         .filter_map(|sp| {
             let task = task_of(sp);
             let t = s.tasks.get(&task)?;
-            (t.owner.is_none() && !t.state.is_terminal()).then(|| {
+            // A reviewer that came up and went down is not handed its task again.
+            let down =
+                s.gone.contains_key(&sp.request.agent) && !s.agents.contains_key(&sp.request.agent);
+            (t.owner.is_none() && !t.state.is_terminal() && !down).then(|| {
                 let a = TaskAssigned {
                     expect: None,
                     agent: sp.request.agent.clone(),
@@ -761,6 +764,64 @@ mod tests {
         );
         s.apply(&host_ev(Known::TaskAssigned(got[0].1.clone())));
         assert!(unassigned(&s, "h", "s").is_empty(), "assigned");
+        // Its pane closes: the down releases the task, and a reviewer that is down is never
+        // handed it again (it was, every tick, to a dead agent).
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "r",
+                Known::AgentUp(crate::event::AgentUp {
+                    agent: agent.clone(),
+                    host: "h".into(),
+                    kind: None,
+                    state: crate::event::AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "r",
+                Known::AgentDown(crate::event::AgentDown {
+                    agent: agent.clone(),
+                    reason: Some("pane closed".into()),
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(s.tasks[&w.task].owner.is_none(), "released on down");
+        assert!(
+            unassigned(&s, "h", "s").is_empty(),
+            "down: not handed again"
+        );
+        // Back up under the same id: handed again.
+        s.apply(
+            &Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "r",
+                Known::AgentUp(crate::event::AgentUp {
+                    agent: agent.clone(),
+                    host: "h".into(),
+                    kind: None,
+                    state: crate::event::AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert_eq!(unassigned(&s, "h", "s").len(), 1, "up again: handed again");
     }
 
     #[test]

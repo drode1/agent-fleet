@@ -1963,7 +1963,9 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    READY (under 1 h) at that sha from such a worker is there before its reviewer spawn. A PR
    comment by an owner, member or collaborator whose last line is `REVIEW: <sha or prefix>
    <n> findings` satisfies it, and merge prints `review at <sha8>: <n> findings`. A reviewer gone
-   without one does not block: its spawn failed, its agent was retired, or its task is terminal,
+   without one does not block: its spawn failed, its agent was retired, its agent is down and not
+   back for `GONE_AFTER` (10 min; any `agent.down`, such as a closed pane nobody retired or a
+   herdr outage) while no replacement that is up holds its task (a handoff), or its task is terminal,
    or (a fresh READY with no spawn yet) no host may take its claude reviewer ("no reviewer
    host", see Reviewer at READY); merge prints `review missing at <sha8>` with why. Otherwise the merge refuses, naming the
    reviewer agent and how long it has run. `--skip-review=<reason>` overrides; the reason is
