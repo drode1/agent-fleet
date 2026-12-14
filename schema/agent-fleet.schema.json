@@ -4779,6 +4779,14 @@
           },
           "type": "object"
         },
+        "OpenTaskState": {
+          "description": "The open states an owned or released task can be in. `submitted` is no state of an owned\ntask: it is what `Queued` means, so the impossible pair cannot be written.",
+          "enum": [
+            "working",
+            "input-required"
+          ],
+          "type": "string"
+        },
         "Orphan": {
           "description": "A process the host's scan proved an orphan: reparented to init or a dead group leader,\nits device gone, its lock's recorded owner dead, its worktree retired, gone or unheld,\nor a stray in a live agent's worktree (reported only — the fleet never proves that one\nkillable).",
           "properties": {
@@ -6350,7 +6358,7 @@
         "Task": {
           "properties": {
             "assigned_at": {
-              "description": "When the current owner's `task.assigned` was written. Unlike `since`, a later task-state\nchange does not move it.",
+              "description": "Compatibility view of when the current owner's `task.assigned` was written.",
               "format": "date-time",
               "type": [
                 "string",
@@ -6389,10 +6397,14 @@
               ]
             },
             "owner": {
+              "description": "Compatibility view of the current owner, or the owner a finished task had.",
               "type": [
                 "string",
                 "null"
               ]
+            },
+            "phase": {
+              "$ref": "#/$defs/TaskPhase"
             },
             "project": {
               "type": "string"
@@ -6402,7 +6414,17 @@
               "type": "string"
             },
             "state": {
-              "$ref": "#/$defs/TaskState"
+              "description": "Compatibility view of `phase` for readers before the task phase.",
+              "enum": [
+                "submitted",
+                "working",
+                "input-required",
+                "completed",
+                "failed",
+                "canceled"
+              ],
+              "title": "TaskState",
+              "type": "string"
             },
             "title": {
               "type": "string"
@@ -6417,24 +6439,134 @@
           "required": [
             "project",
             "title",
-            "state",
+            "phase",
             "since",
             "blocked_by",
-            "handoffs"
+            "handoffs",
+            "state"
           ],
           "type": "object"
         },
-        "TaskState": {
-          "description": "Task lifecycle, aligned with the A2A task states.",
+        "TaskOutcome": {
+          "description": "How a task finished.",
           "enum": [
-            "submitted",
-            "working",
-            "input-required",
             "completed",
             "failed",
             "canceled"
           ],
           "type": "string"
+        },
+        "TaskPhase": {
+          "description": "Task ownership as one explicit state. The id of the `task.assigned` that opened the current\nor last ownership is the attempt: state and release events name it in `re`, so a late event\nof an older ownership cannot change the task.",
+          "oneOf": [
+            {
+              "description": "Submitted work nobody has claimed.",
+              "properties": {
+                "kind": {
+                  "const": "queued",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "assigned_at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "assignment": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "owned",
+                  "type": "string"
+                },
+                "owner": {
+                  "type": "string"
+                },
+                "sub": {
+                  "$ref": "#/$defs/OpenTaskState"
+                }
+              },
+              "required": [
+                "kind",
+                "owner",
+                "assignment",
+                "assigned_at",
+                "sub"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Owned once, now released or its owner ended. The sub-state is kept for the next owner.",
+              "properties": {
+                "assignment": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "orphaned",
+                  "type": "string"
+                },
+                "last_owner": {
+                  "type": "string"
+                },
+                "sub": {
+                  "$ref": "#/$defs/OpenTaskState"
+                }
+              },
+              "required": [
+                "kind",
+                "last_owner",
+                "assignment",
+                "sub"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "assignment": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "by": {
+                  "type": "string"
+                },
+                "kind": {
+                  "const": "finished",
+                  "type": "string"
+                },
+                "last_owner": {
+                  "description": "Who owned the task when it finished; kept as history, never as a live claim.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "outcome": {
+                  "$ref": "#/$defs/TaskOutcome"
+                },
+                "terminal": {
+                  "description": "The id of the `task.state` event that closed the task; a reclaim names it in `re`.",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              },
+              "required": [
+                "kind",
+                "outcome",
+                "by"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "TreesRequested": {
           "additionalProperties": false,

@@ -133,8 +133,9 @@ agent-fleet ui                         # the same board in the browser, live
 ```
 
 `tell` refuses an agent that is not up: nothing would deliver the message. When the hub is down,
-ordinary writes go to a local spool and replay later; `task add` refuses instead, because only the
-hub can decide who owns a task. Reads fall back to the host's replica.
+ordinary writes go to a local spool and replay later; task-ownership writes (`task add`, `state`,
+`done` and `rm`) refuse instead, because only the hub can decide who owns a task and which assignment
+attempt a state write names. Reads fall back to the host's replica.
 
 To try it without touching a fleet you already run, give it its own data directory and port:
 
@@ -255,6 +256,12 @@ The file format, the commands and how slots are shared are in [docs/DEV.md](DEV.
 supervisor starts the new binary.
 A host started by hand stays down after an update. The hub follows a replaced binary by itself
 (same pid), so it needs a supervisor only to start at login and to recover from a crash.
+
+When a release tightens task-ownership attempts, upgrade the writers first and the hub last:
+a new writer's `re` is accepted by an old hub, while an old writer that omits it is refused by a
+new hub even for a task it already owns. The hub refolds the log on startup and keeps pre-attempt
+writes in the order they were originally accepted; their assignment and terminal event ids then
+become the attempts new writers name.
 
 **Linux, systemd `--user`.** `Restart=on-failure` restarts on any non-zero exit, 75 included.
 Put both files in `~/.config/systemd/user/`. `%h` is your home directory; take the socket and
@@ -636,9 +643,9 @@ raised, a message was delivered) is a typed event. The state is computed from th
    it writes `msg.delivered`. A message with no `delivered` is visibly lost, and the host retries
    it.
 5. **Only one thing needs the hub's permission.** Claiming a task is exclusive: if someone already
-   holds it, the hub answers 409. Everything else can wait. When the hub is down, the CLI keeps
-   writes in a local spool and sends them later; replaying is safe because every event has a
-   unique id.
+   holds it, the hub answers 409. Task-ownership writes go through the same decision and never
+   spool; everything else can wait. When the hub is down, the CLI keeps ordinary writes in a
+   local spool and sends them later; replaying is safe because every event has a unique id.
 6. **Every machine has a copy.** The host agent copies the whole log locally. When the hub is
    down, reads still work from that copy.
 

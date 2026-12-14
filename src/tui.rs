@@ -25,7 +25,9 @@ use crate::ui::ago;
 pub trait Fleet {
     /// The state, and a warning when it is not live (the hub unreachable, a replica instead).
     async fn snapshot(&self) -> Result<(State, Option<String>)>;
-    async fn task(&self, task: &str, body: Known) -> Result<String>;
+    /// An ownership write on `task`, sent with `attempt`: the one the operator decided on, read
+    /// from the screen's snapshot, so a newer claim made since refuses it.
+    async fn task(&self, task: &str, body: Known, attempt: Option<String>) -> Result<String>;
     async fn tell(&self, agent: &str, text: &str) -> Result<String>;
     /// Answers an Inbox ask, as the board does.
     async fn answer(&self, ask: &str, text: &str, approve: bool) -> Result<String>;
@@ -69,7 +71,8 @@ enum Pending {
         path: String,
         branch: Option<String>,
     },
-    Task(String, Box<Known>, &'static str),
+    /// The task, the write, its verb and the attempt the screen showed when it was asked.
+    Task(String, Box<Known>, &'static str, Option<String>),
     /// A CLI command, run in the background.
     Run(Vec<String>),
     Answer {
@@ -898,9 +901,10 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             app.say(msg);
         }
         (Tab::Tasks, 'd' | 'x' | 'u') => {
-            let Some(task) = app.state.tasks.keys().nth(at).cloned() else {
+            let Some((task, t)) = app.state.tasks.iter().nth(at) else {
                 return;
             };
+            let (task, attempt) = (task.clone(), t.attempt().map(str::to_string));
             let (body, verb) = match c {
                 'd' => (
                     Known::TaskState(TaskStateChanged {
@@ -921,7 +925,7 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             };
             app.mode = Mode::Confirm(
                 format!("{verb} {task}?"),
-                Pending::Task(task, Box::new(body), verb),
+                Pending::Task(task, Box::new(body), verb, attempt),
             );
         }
         (Tab::Worktrees, 'K') => {
@@ -1020,7 +1024,7 @@ pub fn hook(repo: &str) -> Option<std::path::PathBuf> {
 
 async fn act(fleet: &impl Fleet, pending: Pending) -> String {
     match pending {
-        Pending::Task(task, body, verb) => match fleet.task(&task, *body).await {
+        Pending::Task(task, body, verb, attempt) => match fleet.task(&task, *body, attempt).await {
             Ok(id) => format!("{verb}: {id}"),
             Err(e) => format!("{verb} failed: {e:#}"),
         },
@@ -1189,7 +1193,11 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
         .values()
         .filter(|a| a.state == AgentState::Working)
         .count();
-    let open = s.tasks.values().filter(|t| !t.state.is_terminal()).count();
+    let open = s
+        .tasks
+        .values()
+        .filter(|t| !t.state().is_terminal())
+        .count();
     let summary = Line::from(vec![
         Span::styled(
             format!("agent-fleet {}", fleet.instance()),
@@ -1395,7 +1403,7 @@ fn agents(app: &App, now: DateTime<Utc>) -> View<'_> {
     let owned = |id: &str| {
         s.tasks
             .iter()
-            .find(|(_, t)| t.owner.as_deref() == Some(id) && !t.state.is_terminal())
+            .find(|(_, t)| t.owner() == Some(id) && !t.state().is_terminal())
             .map(|(k, _)| short(k).to_string())
             .unwrap_or_default()
     };
@@ -1707,7 +1715,7 @@ fn tasks(app: &App, now: DateTime<Utc>) -> View<'_> {
         .tasks
         .iter()
         .map(|(id, t)| {
-            let color = match t.state {
+            let color = match t.state() {
                 TaskState::Working => Color::Green,
                 TaskState::InputRequired => Color::Yellow,
                 TaskState::Failed => Color::Red,
@@ -1720,9 +1728,9 @@ fn tasks(app: &App, now: DateTime<Utc>) -> View<'_> {
                 .count();
             Row::new(vec![
                 Cell::from(id.trim_start_matches("task:").to_string()),
-                Cell::from(state_name(t.state)).fg(color),
+                Cell::from(state_name(t.state())).fg(color),
                 Cell::from(ago(now, t.since)),
-                Cell::from(t.owner.as_deref().map(short).unwrap_or("-").to_string()),
+                Cell::from(t.owner_or_finisher().map(short).unwrap_or("-").to_string()),
                 Cell::from(if blockers > 0 {
                     blockers.to_string()
                 } else {
@@ -2159,7 +2167,7 @@ mod tests {
             );
             Ok((s, None))
         }
-        async fn task(&self, _: &str, _: Known) -> Result<String> {
+        async fn task(&self, _: &str, _: Known, _: Option<String>) -> Result<String> {
             unreachable!()
         }
         async fn tell(&self, a: &str, t: &str) -> Result<String> {
@@ -2239,7 +2247,7 @@ mod tests {
         async fn snapshot(&self) -> Result<(State, Option<String>)> {
             unreachable!()
         }
-        async fn task(&self, _: &str, _: Known) -> Result<String> {
+        async fn task(&self, _: &str, _: Known, _: Option<String>) -> Result<String> {
             unreachable!()
         }
         async fn tell(&self, _: &str, _: &str) -> Result<String> {
@@ -2730,6 +2738,8 @@ mod tests {
         state: Option<State>,
         warn: Option<&'static str>,
         did: std::sync::Mutex<Vec<String>>,
+        /// The attempt each task write carried.
+        attempts: std::sync::Mutex<Vec<Option<String>>>,
     }
 
     impl Inst {
@@ -2739,6 +2749,7 @@ mod tests {
                 state,
                 warn,
                 did: Default::default(),
+                attempts: Default::default(),
             }
         }
     }
@@ -2750,8 +2761,9 @@ mod tests {
                 None => Err(anyhow::anyhow!("{}: connection refused", self.name)),
             }
         }
-        async fn task(&self, task: &str, _: Known) -> Result<String> {
+        async fn task(&self, task: &str, _: Known, attempt: Option<String>) -> Result<String> {
             self.did.lock().unwrap().push(task.to_string());
+            self.attempts.lock().unwrap().push(attempt);
             Ok("e1".into())
         }
         async fn tell(&self, _: &str, _: &str) -> Result<String> {
@@ -2886,6 +2898,62 @@ mod tests {
             !shown.contains("[ ]") && !shown.contains("no state"),
             "{shown}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_task_action_carries_the_attempt_the_screen_showed() {
+        use crate::event::{Actor, ActorKind, Envelope, TaskAssigned, TaskCreated};
+        let ev = |body, re: Option<&str>| {
+            let by = Actor {
+                kind: ActorKind::Agent,
+                id: match re {
+                    Some(_) => "agent:h/s/x",
+                    None => "agent:h/s/lead",
+                }
+                .into(),
+            };
+            let e = Envelope::new(by, "p", body).task("task:p/0");
+            match re {
+                Some(re) => e.re(re),
+                None => e,
+            }
+            .into_event()
+        };
+        let claim = |agent: &str| {
+            Known::TaskAssigned(TaskAssigned {
+                agent: agent.into(),
+                lead: None,
+                expect: None,
+            })
+        };
+        let created = ev(
+            Known::TaskCreated(TaskCreated {
+                title: "t".into(),
+                url: None,
+            }),
+            None,
+        );
+        let first = ev(claim("agent:h/s/x"), None);
+        let seen = State::fold(&[created.clone(), first.clone()]);
+        let a1 = seen.tasks["task:p/0"].attempt().unwrap().to_string();
+        let fleets = [Inst::new("alpha", Some(seen.clone()), None)];
+        let mut app = App::new();
+        refresh(&mut app, &fleets).await;
+        app.tab = Tab::Tasks;
+        press(&mut app, &fleets, KeyCode::Char('x')).await;
+
+        // X releases and Y claims while the operator reads the prompt; the screen refreshes.
+        // (Here only X's release names an attempt, so `re` picks X as the actor.)
+        let released = ev(
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            Some(&a1),
+        );
+        let second = ev(claim("agent:h/s/y"), None);
+        app.state = State::fold(&[created, first, released, second]);
+        assert_ne!(app.state.tasks["task:p/0"].attempt(), Some(a1.as_str()));
+        press(&mut app, &fleets, KeyCode::Char('y')).await;
+
+        assert_eq!(*fleets[0].attempts.lock().unwrap(), [Some(a1)]);
     }
 
     #[tokio::test]

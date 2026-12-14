@@ -1321,23 +1321,44 @@ pub fn handoff_moves(s: &State, r: &SpawnRequested) -> Vec<String> {
     let mut out: Vec<String> = s
         .tasks
         .iter()
-        .filter(|(_, t)| !t.state.is_terminal() && t.owner.as_ref() == Some(old))
+        .filter(|(_, t)| !t.state().is_terminal() && t.owner() == Some(old))
         .map(|(id, _)| id.clone())
         .collect();
     if let Some(own) = spawn_task(r)
         && !out.contains(&own)
         && s.tasks
             .get(&own)
-            .is_some_and(|t| !t.state.is_terminal() && t.owner.is_none())
+            .is_some_and(|t| !t.state().is_terminal() && t.owner().is_none())
     {
         out.push(own);
     }
     out
 }
 
+/// The handoff moves with the ownership attempt each names. The assignment event carries it in
+/// `re`, so a takeover computed before the old owner released and reclaimed its task is refused.
+fn handoff_attempts(s: &State, r: &SpawnRequested) -> Vec<(String, Option<String>)> {
+    handoff_moves(s, r)
+        .into_iter()
+        .map(|task| {
+            let attempt = s
+                .tasks
+                .get(&task)
+                .and_then(|t| t.attempt().map(str::to_string));
+            (task, attempt)
+        })
+        .collect()
+}
+
 /// #474: the tell to `lead` that a handoff's replacement is up: both names, so review tells and
 /// FIX requests go to the new one.
-pub fn handoff_tell(r: &SpawnRequested, lead: &str) -> Option<MsgSent> {
+fn handoff_tell_result(
+    r: &SpawnRequested,
+    lead: &str,
+    untransferred: &[String],
+    tasks_known: bool,
+    landed: bool,
+) -> Option<MsgSent> {
     let old = r.replaces.as_deref()?;
     let old = old.rsplit('/').next().unwrap_or(old);
     // A handoff's why is `handoff: <old> → <profile> (<extra>)`: say the old name once.
@@ -1345,14 +1366,28 @@ pub fn handoff_tell(r: &SpawnRequested, lead: &str) -> Option<MsgSent> {
         Some(rest) => format!(", profile {rest}"),
         None => format!(": {}", r.why),
     };
+    let what = if !tasks_known {
+        format!(
+            "Its task list could not be read, so no task was moved. {old} was left running; move or release its tasks before closing it."
+        )
+    } else if !untransferred.is_empty() {
+        format!(
+            "These tasks did not transfer: {}. {old} was left running; move or release them before closing it.",
+            untransferred.join(", ")
+        )
+    } else if !landed {
+        format!(
+            "Its start could not be verified, so {old} was left running; its tasks moved to {}. Close {old} once {} is up.",
+            r.name, r.name
+        )
+    } else {
+        format!("It took over {old}'s work and tasks; send it what was {old}'s.")
+    };
     Some(MsgSent {
         to: lead.to_string(),
         kind: "HANDOFF".into(),
         reference: r.name.clone(),
-        text: format!(
-            "{old} → {}{how}. It took over {old}'s work and tasks; send it what was {old}'s.",
-            r.name
-        ),
+        text: format!("{old} → {}{how}. {what}", r.name),
         closes: Vec::new(),
         group: None,
     })
@@ -3041,16 +3076,14 @@ async fn undo(host: &Host, r: &SpawnRequested, made: &Made) {
     }
 }
 
-/// `task.assigned` for the spawned agent's task. A 409 means another agent holds the task —
-/// not a failure — and anything else only warns: the agent already has its brief.
-async fn assign_task(host: &Host, sp: &Spawn, task: &str) {
+fn task_assignment(host: &Host, sp: &Spawn, task: &str, attempt: Option<&str>) -> Envelope<Known> {
     let lead = sp
         .request
         .lead
         .clone()
         .filter(|l| is_agent_id(l))
         .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()));
-    let e = Envelope::new(
+    let mut e = Envelope::new(
         host.actor(),
         task_project(&sp.request.repo),
         Known::TaskAssigned(TaskAssigned {
@@ -3060,23 +3093,96 @@ async fn assign_task(host: &Host, sp: &Spawn, task: &str) {
         }),
     )
     .task(task);
-    match host.client.write_exclusive(&e).await {
-        Ok(_) => {
-            if let Err(err) = host.replica.lock().unwrap().append(&e.into_event()) {
-                eprintln!("agent-fleet host: replica append: {err}");
-            }
-        }
-        Err(err) => {
-            if err
-                .downcast_ref::<Refused>()
-                .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT)
-            {
-                eprintln!("agent-fleet host: {task} already has an owner; left as is");
-            } else {
-                eprintln!("agent-fleet host: task.assigned for {task} not written: {err:#}");
-            }
-        }
+    if let Some(attempt) = attempt {
+        e = e.re(attempt);
     }
+    e
+}
+
+async fn write_task_assignment(
+    host: &Host,
+    sp: &Spawn,
+    task: &str,
+    attempt: Option<&str>,
+) -> Result<()> {
+    let e = task_assignment(host, sp, task, attempt);
+    host.client.write_exclusive(&e).await?;
+    if let Err(err) = host.replica.lock().unwrap().append(&e.into_event()) {
+        eprintln!("agent-fleet host: replica append: {err}");
+    }
+    Ok(())
+}
+
+/// Whether a handoff may still move `task` in the hub's authoritative state. A task the old
+/// owner released while the replacement spawned is still its work when the orphan names that
+/// owner last; the spawn's own task is transferable whenever it is open and unowned.
+fn handoff_transferable(s: &State, r: &SpawnRequested, task: &str, by: &str) -> bool {
+    let Some(old) = r.replaces.as_deref() else {
+        return false;
+    };
+    let Some(t) = s.tasks.get(task) else {
+        return false;
+    };
+    if t.state().is_terminal() {
+        return false;
+    }
+    match t.owner() {
+        Some(owner) => owner == old && s.takes_over(&r.agent, old, by),
+        None => t.owner_or_last_owner() == Some(old) || spawn_task(r).as_deref() == Some(task),
+    }
+}
+
+/// `task.assigned` for the spawned agent's task. A handoff takeover computed from the host's
+/// replica can name an attempt the old owner has since replaced; on that conflict, re-read the
+/// hub and retry once against the attempt it actually has. Other assignment refusals are
+/// returned to the caller: the agent already has its brief, but a handoff must not report a
+/// transfer that did not happen.
+async fn assign_task(host: &Host, sp: &Spawn, task: &str, attempt: Option<&str>) -> Result<()> {
+    let first = match write_task_assignment(host, sp, task, attempt).await {
+        Ok(()) => return Ok(()),
+        Err(err) => err,
+    };
+    if first
+        .downcast_ref::<Refused>()
+        .is_none_or(|r| r.status != reqwest::StatusCode::CONFLICT)
+    {
+        return Err(first);
+    }
+    let Some(old) = sp.request.replaces.as_deref() else {
+        return Err(first);
+    };
+    let fresh = match host.client.state().await {
+        Ok(s) => s,
+        Err(err) => {
+            return Err(anyhow!(
+                "task.assigned for {task} refused ({first:#}); the authoritative state could not be read: {err:#}"
+            ));
+        }
+    };
+    // Taken over already, or finished since the view: either way nothing is left to move.
+    if fresh.owner_of(task) == Some(sp.request.agent.as_str())
+        || fresh
+            .tasks
+            .get(task)
+            .is_some_and(|t| t.state().is_terminal())
+    {
+        return Ok(());
+    }
+    if !handoff_transferable(&fresh, &sp.request, task, &host.actor().id) {
+        return Err(anyhow!(
+            "task.assigned for {task} refused ({first:#}); {task} is no longer {old}'s open work"
+        ));
+    }
+    let fresh_attempt = fresh
+        .tasks
+        .get(task)
+        .and_then(|t| t.attempt().map(str::to_string));
+    if fresh_attempt.as_deref() == attempt {
+        return Err(first);
+    }
+    write_task_assignment(host, sp, task, fresh_attempt.as_deref())
+        .await
+        .map_err(|err| anyhow!("task.assigned for {task} retry failed: {err:#}"))
 }
 
 /// The replaced agent's pane and workspace close once the new agent has its brief; its
@@ -3244,20 +3350,34 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
                 .await;
             }
             // A handoff moves what the old agent still owns now, not at the request.
-            let tasks = match (&r.replaces, host.view()) {
-                (None, _) => spawn_task(r).into_iter().collect(),
-                (Some(_), Ok(v)) => handoff_moves(&v.state, r),
-                (Some(_), Err(e)) => {
-                    eprintln!("agent-fleet host: handoff of {}: no view: {e:#}", r.agent);
-                    Vec::new()
+            let (tasks, tasks_known): (Vec<(String, Option<String>)>, bool) =
+                match (&r.replaces, host.view()) {
+                    (None, _) => (spawn_task(r).into_iter().map(|t| (t, None)).collect(), true),
+                    (Some(_), Ok(v)) => (handoff_attempts(&v.state, r), true),
+                    (Some(_), Err(e)) => {
+                        eprintln!("agent-fleet host: handoff of {}: no view: {e:#}", r.agent);
+                        (Vec::new(), false)
+                    }
+                };
+            let mut untransferred = Vec::new();
+            for (task, attempt) in &tasks {
+                if let Err(err) = assign_task(host, sp, task, attempt.as_deref()).await {
+                    eprintln!("agent-fleet host: task.assigned for {task} not written: {err:#}");
+                    if r.replaces.is_some() {
+                        untransferred.push(task.clone());
+                    }
                 }
-            };
-            for task in &tasks {
-                assign_task(host, sp, task).await;
             }
-            if landed && let Some(old) = &r.replaces {
-                close_replaced(host, old).await;
-                if let Some(m) = lead.as_deref().and_then(|l| handoff_tell(r, l)) {
+            // The old agent closes only once the start is verified and all its work moved; else
+            // it stays, and the lead hears why.
+            if let Some(old) = &r.replaces {
+                if landed && tasks_known && untransferred.is_empty() {
+                    close_replaced(host, old).await;
+                }
+                if let Some(m) = lead
+                    .as_deref()
+                    .and_then(|l| handoff_tell_result(r, l, &untransferred, tasks_known, landed))
+                {
                     host.publish(host.presence(Known::MsgSent(m))).await;
                 }
             }
@@ -3335,7 +3455,7 @@ fn never_started(
         .request
         .issue
         .map(|i| task_id(&sp.request.repo, i))
-        .and_then(|t| state.tasks.get(&t).map(|t| t.state))
+        .and_then(|t| state.tasks.get(&t).map(|t| t.state()))
         .is_some_and(|st| st.is_terminal());
     if a.worked.is_some()
         || reached_working(events, id, sp.since)
@@ -5962,6 +6082,13 @@ profile = "devin"
         r.replaces = Some("agent:h/s/dv-7".into());
         r.why = "3 compactions".into();
         assert_eq!(handoff_moves(&s, &r), ["task:r/7"]);
+        assert_eq!(
+            handoff_attempts(&s, &r),
+            [(
+                "task:r/7".to_string(),
+                s.tasks["task:r/7"].attempt().map(str::to_string)
+            )]
+        );
         // The spawn's own task: taken when open and unowned; never reopened when finished
         // or someone else's.
         r.issue = Some(10);
@@ -5985,7 +6112,7 @@ profile = "devin"
         assert_eq!(handoff_moves(&s, &r), ["task:r/7"], "finished");
         r.issue = None;
         assert!(handoff_moves(&s, &req(None)).is_empty(), "no handoff");
-        let m = handoff_tell(&r, "agent:h/s/me").unwrap();
+        let m = handoff_tell_result(&r, "agent:h/s/me", &[], true, true).unwrap();
         assert_eq!(
             (m.to.as_str(), m.kind.as_str()),
             ("agent:h/s/me", "HANDOFF")
@@ -5994,14 +6121,23 @@ profile = "devin"
         assert!(m.text.contains("3 compactions"), "{}", m.text);
         // #477: a real handoff's why starts with the old name again: said once.
         r.why = "handoff: dv-7 → claude (3 compactions)".into();
-        let m = handoff_tell(&r, "agent:h/s/me").unwrap();
+        let m = handoff_tell_result(&r, "agent:h/s/me", &[], true, true).unwrap();
         assert!(
             m.text
                 .starts_with("dv-7 → dv-7-2, profile claude (3 compactions). "),
             "{}",
             m.text
         );
-        assert!(handoff_tell(&req(None), "agent:h/s/me").is_none());
+        assert!(handoff_tell_result(&req(None), "agent:h/s/me", &[], true, true).is_none());
+        // An unverified start: the tasks moved, the old agent stays, and the tell says both.
+        let m = handoff_tell_result(&r, "agent:h/s/me", &[], true, false).unwrap();
+        assert!(
+            m.text.contains("could not be verified")
+                && m.text.contains("tasks moved to dv-7-2")
+                && !m.text.contains("no task was moved"),
+            "{}",
+            m.text
+        );
     }
 
     #[test]
@@ -7443,19 +7579,13 @@ profile = "devin"
         let mut s = hook_screen_state(AgentState::Idle);
         s.tasks.insert(
             "task:p/1".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "t".into(),
-                url: None,
-                state: TaskState::Working,
-                since: Utc::now(),
-                owner: Some("agent:h/s/a".into()),
-                lead: None,
-                assigned_at: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test(
+                "p",
+                "t",
+                TaskState::Working,
+                Some("agent:h/s/a".into()),
+                Utc::now(),
+            ),
         );
         s.blockers.insert(
             "b1".into(),
@@ -7872,6 +8002,298 @@ profile = "devin"
         assert_eq!(pane_close["pane_id"], "w9:p1");
         assert_eq!(ws_close["workspace_id"], "ws9");
         assert!(result(&host).unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn a_stale_handoff_takeover_is_retried_against_the_hub_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(
+            crate::hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "t".into(),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let cfg = host_cfg(dir.path(), dir.path().join("herdr.sock"), false);
+        let host = Arc::new(Host::new(
+            cfg,
+            Client::new(&base, "t".into(), dir.path().join("spool.jsonl")),
+            Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        let (old, new, task) = ("agent:h/s/dv-7", "agent:h/s/dv-7-2", "task:r/7");
+        let assign = |agent: &str| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: agent.into(),
+                },
+                "r",
+                Known::TaskAssigned(TaskAssigned {
+                    expect: None,
+                    agent: agent.into(),
+                    lead: None,
+                }),
+            )
+            .task(task)
+        };
+        let first = assign(old);
+        host.client.write_exclusive(&first).await.unwrap();
+        let release = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: old.into(),
+            },
+            "r",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        )
+        .task(task)
+        .re(&first.id);
+        host.client.write_unspooled(&release).await.unwrap();
+        let reclaim = assign(old);
+        host.client.write_exclusive(&reclaim).await.unwrap();
+
+        let mut r = req(None);
+        r.name = "dv-7-2".into();
+        r.agent = new.into();
+        r.replaces = Some(old.into());
+        let requested = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/me".into(),
+            },
+            "r",
+            Known::SpawnRequested(Box::new(r.clone())),
+        );
+        host.client.write(&requested).await.unwrap();
+        assert_ne!(
+            host.client.state().await.unwrap().tasks[task].attempt(),
+            Some(first.id.as_str()),
+            "the replica's attempt is stale after the release and reclaim"
+        );
+
+        assign_task(&host, &spawn_of(r), task, Some(&first.id))
+            .await
+            .unwrap();
+        let s = host.client.state().await.unwrap();
+        assert_eq!(
+            s.owner_of(task),
+            Some(new),
+            "the takeover is retried with the attempt the hub actually has"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_handoff_whose_task_does_not_transfer_leaves_the_replaced_agent_up_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let wt = dir.path().join("existing");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("workspace.create", vec![ws_created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let old = "agent:h/s/dv-7";
+        let task = "task:r/7";
+        let owned = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: old.into(),
+            },
+            "r",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: old.into(),
+                lead: None,
+            }),
+        )
+        .task(task)
+        .into_event();
+        host.replica.lock().unwrap().append(&owned).unwrap();
+        let mut r = req(Some(wt.to_str().unwrap().into()));
+        r.replaces = Some(old.into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+
+        let calls = stub.calls();
+        assert!(
+            !calls.contains(&"pane.close".into()) && !calls.contains(&"workspace.close".into()),
+            "the old agent stays up while its task did not move: {calls:?}"
+        );
+        let res = result(&host).unwrap();
+        assert!(res.ok, "the replacement itself did spawn");
+        assert!(
+            res.error.is_none(),
+            "an ok spawn result carries no error: {res:?}"
+        );
+        let tell = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == "HANDOFF" => Some(m.clone()),
+                _ => None,
+            })
+            .expect("the lead is told");
+        assert!(
+            tell.text.contains("did not transfer") && tell.text.contains(task),
+            "{}",
+            tell.text
+        );
+    }
+
+    #[tokio::test]
+    async fn a_task_the_old_agent_finished_during_the_handoff_does_not_keep_it_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let wt = dir.path().join("existing");
+        std::fs::create_dir(&wt).unwrap();
+        let stub = Arc::new(Stub::default());
+        stub.script.lock().unwrap().extend([
+            (
+                "workspace.create".to_string(),
+                vec![ws_created(wt.to_str().unwrap())],
+            ),
+            (
+                "agent.get".to_string(),
+                vec![json!({"result": {"agent": {"pane_id": "w9:p1", "workspace_id": "ws9"}}})],
+            ),
+        ]);
+        let sock = dir.path().join("herdr.sock");
+        tokio::spawn(stub.clone().serve(UnixListener::bind(&sock).unwrap()));
+        let old = "agent:h/s/dv-7";
+        let task = "task:r/7";
+        let by = Actor {
+            kind: ActorKind::Agent,
+            id: old.into(),
+        };
+        let owned = Envelope::new(
+            by.clone(),
+            "r",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: old.into(),
+                lead: None,
+            }),
+        )
+        .task(task)
+        .into_event();
+        let done = Envelope::new(
+            by,
+            "r",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        )
+        .task(task)
+        .re(&owned.id)
+        .into_event();
+        // The hub has the finish; the host's view still shows the task owned.
+        let hub_store = Store::open(&dir.path().join("hub.db")).unwrap();
+        hub_store.append(&owned).unwrap();
+        hub_store.append(&done).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(crate::hub::Hub::new(hub_store).unwrap(), "t".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = Arc::new(Host::new(
+            host_cfg(dir.path(), sock, false),
+            Client::new(&base, "t".into(), dir.path().join("spool.jsonl")),
+            Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        host.replica.lock().unwrap().append(&owned).unwrap();
+        let mut r = req(Some(wt.to_str().unwrap().into()));
+        r.replaces = Some(old.into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+
+        let events = host.client.all_events().await.unwrap();
+        let tell = events
+            .iter()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == "HANDOFF" => Some(m.clone()),
+                _ => None,
+            })
+            .expect("the lead is told");
+        assert!(!tell.text.contains("did not transfer"), "{}", tell.text);
+        assert!(
+            stub.calls().contains(&"pane.close".into()),
+            "nothing is left to move, so the old agent closes: {:?}",
+            stub.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_handoff_whose_task_view_cannot_be_read_leaves_the_replaced_agent_up_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let wt = dir.path().join("existing");
+        std::fs::create_dir(&wt).unwrap();
+        let stub = Arc::new(Stub::default());
+        stub.script.lock().unwrap().extend([
+            (
+                "workspace.create".to_string(),
+                vec![ws_created(wt.to_str().unwrap())],
+            ),
+            (
+                "agent.get".to_string(),
+                vec![json!({"result": {"agent": {"pane_id": "w9:p1", "workspace_id": "ws9"}}})],
+            ),
+        ]);
+        let sock = dir.path().join("herdr.sock");
+        tokio::spawn(stub.clone().serve(UnixListener::bind(&sock).unwrap()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(
+            crate::hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
+            "t".into(),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = Arc::new(Host::new(
+            host_cfg(dir.path(), sock, false),
+            Client::new(&base, "t".into(), dir.path().join("spool.jsonl")),
+            Store::open(&dir.path().join("replica.db")).unwrap(),
+        ));
+        // The log is readable when the spawn starts and gone by the time it hands off.
+        let replica = dir.path().join("replica.db");
+        *stub.on_call.lock().unwrap() = Some(Box::new(move |m| {
+            if m == "agent.start" {
+                rusqlite::Connection::open(&replica)
+                    .unwrap()
+                    .execute_batch("DROP TABLE IF EXISTS events")
+                    .unwrap();
+            }
+        }));
+        let old = "agent:h/s/dv-7";
+        let mut r = req(Some(wt.to_str().unwrap().into()));
+        r.replaces = Some(old.into());
+        r.name = "dv-7-2".into();
+        r.agent = "agent:h/s/dv-7-2".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+
+        let calls = stub.calls();
+        assert!(
+            !calls.contains(&"pane.close".into()) && !calls.contains(&"workspace.close".into()),
+            "an unreadable task list is not an empty one: {calls:?}"
+        );
+        let events = host.client.all_events().await.unwrap();
+        let tell = events
+            .iter()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::MsgSent(m)) if m.kind == "HANDOFF" => Some(m.clone()),
+                _ => None,
+            })
+            .expect("the lead is told");
+        assert!(
+            tell.text.contains("could not be read") && !tell.text.contains("took over"),
+            "{}",
+            tell.text
+        );
     }
 
     #[tokio::test]
@@ -8694,19 +9116,7 @@ profile = "devin"
         // a completed task is never reported
         s.tasks.insert(
             task_id("o/r", 7),
-            crate::state::Task {
-                project: "r".into(),
-                title: "t".into(),
-                url: None,
-                state: TaskState::Completed,
-                since: Utc::now(),
-                owner: None,
-                lead: None,
-                assigned_at: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test("r", "t", TaskState::Completed, None, Utc::now()),
         );
         assert_eq!(
             never_started(&s, &[], &a, &sp, &prof, "h", Utc::now()),
@@ -9074,19 +9484,13 @@ profile = "devin"
             if case == "closed" {
                 s.tasks.insert(
                     "t1".into(),
-                    crate::state::Task {
-                        project: "p".into(),
-                        title: "T".into(),
-                        url: None,
-                        state: crate::event::TaskState::Completed,
-                        since: Utc::now() - chrono::Duration::hours(1),
-                        owner: Some("agent:h/s/a".into()),
-                        lead: None,
-                        assigned_at: None,
-                        expect: None,
-                        blocked_by: Default::default(),
-                        handoffs: vec![],
-                    },
+                    crate::state::task_for_test(
+                        "p",
+                        "T",
+                        crate::event::TaskState::Completed,
+                        Some("agent:h/s/a".into()),
+                        Utc::now() - chrono::Duration::hours(1),
+                    ),
                 );
             }
             if case == "resource" {

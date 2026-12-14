@@ -2328,9 +2328,9 @@ pub fn stale(state: &crate::state::State, r: &crate::retire_state::Retire) -> Op
                 .is_some_and(|t| t > r.since - crate::idle::RETIRE_AFTER)
             || crate::idle::told_unanswered(state, agent, a)
             || state.tasks.values().any(|t| {
-                !t.state.is_terminal()
-                    && t.owner.as_ref() == Some(agent)
-                    && t.assigned_at.is_some_and(|at| at > stretch)
+                !t.state().is_terminal()
+                    && t.owner() == Some(agent.as_str())
+                    && t.assigned_at().is_some_and(|at| at > stretch)
             })
     });
     (idle_rule && new_work).then(|| format!("{agent} has new work since it was idle"))

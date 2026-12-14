@@ -471,11 +471,11 @@ pub fn stuck_cause(
 fn task_closed(s: &State, id: &str) -> bool {
     s.tasks
         .values()
-        .any(|t| t.owner.as_deref() == Some(id) && t.state.is_terminal())
+        .any(|t| t.owner_or_finisher() == Some(id) && t.state().is_terminal())
         && !s
             .tasks
             .values()
-            .any(|t| t.owner.as_deref() == Some(id) && !t.state.is_terminal())
+            .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal())
 }
 
 /// The cause the program's own signal names — the latest `agent.signal` stored for `id` —
@@ -1994,19 +1994,13 @@ mod tests {
         let mut st = State::fold(&log);
         st.tasks.insert(
             "t".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "T".into(),
-                url: None,
-                state: crate::event::TaskState::Completed,
-                since: t0,
-                owner: Some(a.into()),
-                lead: None,
-                assigned_at: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test(
+                "p",
+                "T",
+                crate::event::TaskState::Completed,
+                Some(a.into()),
+                t0,
+            ),
         );
         assert!(
             worn_out(&st, &log, "h", "agent:h/s/").is_empty(),
@@ -3010,19 +3004,7 @@ mod tests {
         // a held task: the cause is held whatever the screen says
         s.tasks.insert(
             "task:p/1".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "t".into(),
-                url: None,
-                state: TaskState::Working,
-                since: now,
-                owner: Some(id.into()),
-                lead: None,
-                assigned_at: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test("p", "t", TaskState::Working, Some(id.into()), now),
         );
         s.blockers.insert(
             "b1".into(),
@@ -3225,19 +3207,13 @@ mod tests {
         // But a finished task is never a quota handoff — the work is done.
         s.tasks.insert(
             "task:p/1".into(),
-            crate::state::Task {
-                project: "p".into(),
-                title: "t".into(),
-                url: None,
-                state: TaskState::Completed,
-                since: t_out + Duration::minutes(5),
-                owner: Some(id.into()),
-                lead: None,
-                assigned_at: None,
-                expect: None,
-                blocked_by: Default::default(),
-                handoffs: vec![],
-            },
+            crate::state::task_for_test(
+                "p",
+                "t",
+                TaskState::Completed,
+                Some(id.into()),
+                t_out + Duration::minutes(5),
+            ),
         );
         assert!(signal_cause(&s, id, &a, now).is_none());
         assert_eq!(cause_of(&s, id, &a, None).kind, StuckCause::Waiting);

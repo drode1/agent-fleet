@@ -316,8 +316,15 @@ impl Client {
     /// The event is checked here first, so nothing the hub would refuse is ever spooled.
     pub async fn write(&self, e: &Envelope<Known>) -> Result<Sent> {
         let raw = self.check(e)?;
-        if let Known::TaskAssigned(_) = e.body {
-            bail!("task.assigned is exclusive: use write_exclusive, it is never spooled");
+        match e.body {
+            Known::TaskAssigned(_) => {
+                bail!("task.assigned is exclusive: use write_exclusive, it is never spooled");
+            }
+            Known::TaskUnassigned(_) | Known::TaskState(_) => bail!(
+                "{} is exclusive: use write_unspooled, it is never spooled",
+                e.body.type_name()
+            ),
+            _ => {}
         }
         let f = self.flush_spool().await?;
         if f.left > 0 {
@@ -371,8 +378,15 @@ impl Client {
     /// is safe before any network wait, and `flush_spool` sends it when the hub answers.
     pub fn queue(&self, e: &Envelope<Known>) -> Result<()> {
         let raw = self.check(e)?;
-        if let Known::TaskAssigned(_) = e.body {
-            bail!("task.assigned is exclusive: use write_exclusive, it is never spooled");
+        match e.body {
+            Known::TaskAssigned(_) => {
+                bail!("task.assigned is exclusive: use write_exclusive, it is never spooled");
+            }
+            Known::TaskUnassigned(_) | Known::TaskState(_) => bail!(
+                "{} is exclusive: use write_unspooled, it is never spooled",
+                e.body.type_name()
+            ),
+            _ => {}
         }
         self.spool_append(&raw)
     }
@@ -880,6 +894,32 @@ mod tests {
             c.write(&assign).await.is_err(),
             "task.assigned never goes to the spool"
         );
+        for body in [
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        ] {
+            let ownership = Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: "agent:h/s/a".into(),
+                },
+                "p",
+                body,
+            )
+            .task("task:p/1");
+            assert!(
+                c.write(&ownership).await.is_err(),
+                "{} never goes to the spool",
+                ownership.body.type_name()
+            );
+            assert!(
+                c.queue(&ownership).is_err(),
+                "{} is never queued",
+                ownership.body.type_name()
+            );
+        }
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());

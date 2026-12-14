@@ -147,10 +147,10 @@ pub fn due(
 ) -> Vec<Notice> {
     let mut out = Vec::new();
     for (task_id, t) in &s.tasks {
-        if t.state.is_terminal() {
+        if t.state().is_terminal() {
             continue;
         }
-        let Some(owner) = t.owner.as_deref() else {
+        let Some(owner) = t.owner() else {
             continue;
         };
         let Some(a) = s.agents.get(owner) else {
@@ -165,7 +165,7 @@ pub fn due(
         ) {
             continue;
         }
-        let Some(assigned_at) = t.assigned_at else {
+        let Some(assigned_at) = t.assigned_at() else {
             continue;
         };
         let c = cfg(&t.project);
@@ -243,14 +243,14 @@ fn task_name(id: &str) -> &str {
 }
 
 fn open(s: &State, id: &str) -> bool {
-    s.tasks.get(id).is_some_and(|t| !t.state.is_terminal())
+    s.tasks.get(id).is_some_and(|t| !t.state().is_terminal())
 }
 
 /// Open tasks that wait, directly or through others, on `head`.
 fn behind<'a>(s: &'a State, head: &'a str) -> Vec<&'a str> {
     let mut waits: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
     for (id, t) in &s.tasks {
-        if !t.state.is_terminal() {
+        if !t.state().is_terminal() {
             for on in &t.blocked_by {
                 waits.entry(on.as_str()).or_default().push(id);
             }
@@ -392,9 +392,9 @@ fn ask_line(s: &State, id: &str, a: &crate::state::Ask, now: DateTime<Utc>) -> S
 fn moot(s: &State, a: &crate::state::Ask) -> Option<String> {
     if let Some(id) = a.task.as_deref()
         && let Some(t) = s.tasks.get(id)
-        && t.state.is_terminal()
+        && t.state().is_terminal()
     {
-        let state = format!("{:?}", t.state).to_lowercase();
+        let state = format!("{:?}", t.state()).to_lowercase();
         return Some(format!("{} is {state}", task_name(id)));
     }
     let context = a.context.as_deref().unwrap_or_default();
@@ -454,10 +454,10 @@ pub fn digest(s: &State, now: DateTime<Utc>, cfg: &dyn Fn(&str) -> Config) -> St
     use std::fmt::Write;
     let mut per: std::collections::BTreeMap<String, Vec<(f64, String)>> = Default::default();
     for (id, t) in &s.tasks {
-        let (Some(owner), Some(at)) = (t.owner.as_deref(), t.assigned_at) else {
+        let (Some(owner), Some(at)) = (t.owner(), t.assigned_at()) else {
             continue;
         };
-        if t.state.is_terminal() || !s.agents.contains_key(owner) {
+        if t.state().is_terminal() || !s.agents.contains_key(owner) {
             continue;
         }
         if matches!(
@@ -1078,12 +1078,19 @@ mod tests {
     #[test]
     fn age_is_the_current_assignment_not_the_tasks_age() {
         let mut events = fixture();
-        events.push(event(
+        let mut unassign = event(
             "unassign",
             30,
             "r",
             Known::TaskUnassigned(TaskUnassigned { reason: None }),
-        ));
+        );
+        unassign.actor = Actor {
+            kind: ActorKind::Agent,
+            id: WORKER.into(),
+        };
+        unassign.task = Some(TASK.into());
+        unassign.re = Some("assign".into());
+        events.push(unassign);
         let mut again = assigned_with_expect(40, None);
         again.id = "assign-again".into();
         events.push(again);
@@ -1137,7 +1144,13 @@ mod tests {
         .task(TASK);
         terminal.id = "terminal".into();
         terminal.ts = at(62);
-        events.push(terminal.into_event());
+        let mut terminal = terminal.into_event();
+        terminal.actor = Actor {
+            kind: ActorKind::Agent,
+            id: WORKER.into(),
+        };
+        terminal.re = Some("assign".into());
+        events.push(terminal);
         let s = fold(&events);
         assert!(due_at(&s, &events, 121).is_empty());
 
@@ -1575,6 +1588,11 @@ mod tests {
             }),
         );
         done.task = Some(TASK.into());
+        done.actor = Actor {
+            kind: ActorKind::Agent,
+            id: WORKER.into(),
+        };
+        done.re = Some("assign".into());
         log.push(done);
         let mut pr_ask = ask(WORKER, 7, None);
         pr_ask.id = "ask2".into();

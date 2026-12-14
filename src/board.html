@@ -258,6 +258,17 @@ const plural = (n, w) => `${n} ${w}${n === 1 ? "" : "s"}`;
 const st = (state, label = state) => `<span class="st ${esc(state)}">${esc(label)}</span>`;
 const badge = (cls, text, title = "") => `<span class="badge ${cls}"${title ? ` title="${esc(title)}"` : ""}>${esc(text)}</span>`;
 const match = (...parts) => !filter || parts.join(" ").toLowerCase().includes(filter);
+// Task ownership is one nested phase in the state. These two views flatten it for display;
+// the fallbacks read a state written by an older hub.
+const taskState = t => {
+  const p = t?.phase;
+  if (!p) return t?.state;
+  if (p.kind === "queued") return "submitted";
+  if (p.kind === "finished") return p.outcome;
+  return p.sub;
+};
+const taskOwner = t => !t?.phase ? t?.owner : t.phase.kind === "owned" ? t.phase.owner : null;
+const taskOwnerOrFinisher = t => !t?.phase ? t?.owner : t.phase.kind === "owned" ? t.phase.owner : t.phase.kind === "finished" ? t.phase.last_owner : null;
 const det = (key, dflt) => `data-k="${esc(key)}"${(key in openState ? openState[key] : dflt) ? " open" : ""}`;
 const n0 = (v, cls) => v ? `<span class="${cls}">${v}</span>` : `<span class="zero">0</span>`;
 
@@ -283,7 +294,7 @@ function indexes(s) {
   const flags = {};
   for (const f of data.findings) for (const subj of f.subject.split(" + ")) (flags[subj] = flags[subj] || []).push(f);
   const tasksOf = {};
-  for (const [id, t] of Object.entries(s.tasks)) if (t.owner && !TERMINAL.includes(t.state)) (tasksOf[t.owner] = tasksOf[t.owner] || []).push([id, t]);
+  for (const [id, t] of Object.entries(s.tasks)) if (taskOwner(t) && !TERMINAL.includes(taskState(t))) (tasksOf[taskOwner(t)] = tasksOf[taskOwner(t)] || []).push([id, t]);
   const blockers = {};
   for (const b of Object.values(s.blockers)) if (b.task) (blockers[b.task] = blockers[b.task] || []).push(b);
   const inWt = {};
@@ -306,7 +317,7 @@ function treeTab(s) {
   const taskLeaf = ([id, t]) => {
     const bs = ix.blockers[id] || [];
     const title = t.url ? `<a href="${esc(t.url)}" target="_blank" rel="noopener">${esc(t.title)}</a>` : esc(t.title);
-    return `<div class="row leaf task">${st(t.state)}<span class="mono">${esc(id.replace(/^task:/, ""))}</span><span class="title">${title}</span>
+    return `<div class="row leaf task">${st(taskState(t))}<span class="mono">${esc(id.replace(/^task:/, ""))}</span><span class="title">${title}</span>
       <span class="right">${bs.map(b => badge("b-bad", "blocked", b.what + (b.unblocks_when ? " · until " + b.unblocks_when : ""))).join("")}<span class="meta num">${ago(t.since)}</span></span></div>`;
   };
   const agentLeaf = id => {
@@ -369,7 +380,7 @@ function treeTab(s) {
   const loose = Object.keys(s.agents).filter(id => !placed.has(id) && match(id, s.agents[id].host, s.agents[id].state)).sort();
   const looseNode = loose.length ? `<details class="repo" ${det("loose", true)}><summary><div class="row">${ICON.chev}<span class="name">Outside a known worktree</span>
     <span class="meta">${plural(loose.length, "agent")} · their host has not placed them yet</span><span></span></div></summary><div class="kids">${loose.map(agentLeaf).join("")}</div></details>` : "";
-  const unowned = Object.entries(s.tasks).filter(([id, t]) => !TERMINAL.includes(t.state) && !(t.owner && s.agents[t.owner]) && match(id, t.title));
+  const unowned = Object.entries(s.tasks).filter(([id, t]) => !TERMINAL.includes(taskState(t)) && !(taskOwner(t) && s.agents[taskOwner(t)]) && match(id, t.title));
   const byProject = {};
   for (const e of unowned) (byProject[e[1].project] = byProject[e[1].project] || []).push(e);
   const taskNode = unowned.length ? `<details class="repo" ${det("tasks", true)}><summary><div class="row">${ICON.chev}<span class="name">Open tasks with no agent up</span>
@@ -394,11 +405,11 @@ function kanbanCards(s) {
     const ask = (task && asks[task[0]]) || (id && asks[id]);
     if (ask) return ["you", ask.question, ask.since];
     if (sig?.signal === "question") return ["you", sig.detail || "asks a question", sig.since];
-    if (t?.state === "input-required") return ["you", "input required", t.since];
+    if (taskState(t) === "input-required") return ["you", "input required", t.since];
     if (stuck && FOR_YOU.includes(stuck.cause)) return ["you", stuck.cause + (stuck.detail ? ": " + stuck.detail : ""), stuck.since];
     const bs = task ? ix.blockers[task[0]] || [] : [];
     if (bs.length) return ["blocked", bs[0].what, bs[0].since];
-    const deps = t ? t.blocked_by.filter(d => s.tasks[d] && !TERMINAL.includes(s.tasks[d].state)) : [];
+    const deps = t ? t.blocked_by.filter(d => s.tasks[d] && !TERMINAL.includes(taskState(s.tasks[d]))) : [];
     if (deps.length) return ["blocked", "waits on " + deps.map(d => d.replace(/^task:/, "")).join(", "), t.since];
     if (stuck) return ["blocked", stuck.cause + (stuck.detail ? ": " + stuck.detail : ""), stuck.since];
     if (a?.state === "blocked") return ["blocked", "blocked", a.since];
@@ -407,14 +418,14 @@ function kanbanCards(s) {
     return [task ? "queued" : "idle", "", t ? t.since : a.since];
   };
   for (const [id, t] of Object.entries(s.tasks)) {
-    if (TERMINAL.includes(t.state)) {
-      if (Date.now() - Date.parse(t.since) < 864e5) cards.push({ col: "done", id, t, who: t.owner, since: t.since });
+    if (TERMINAL.includes(taskState(t))) {
+      if (Date.now() - Date.parse(t.since) < 864e5) cards.push({ col: "done", id, t, who: taskOwnerOrFinisher(t), since: t.since });
       continue;
     }
-    const owner = s.agents[t.owner] ? t.owner : null;
+    const owner = s.agents[taskOwner(t)] ? taskOwner(t) : null;
     if (owner) tasked.add(owner);
     const [col, reason, since] = why(owner, [id, t]);
-    cards.push({ col, id, t, who: t.owner, reason, since });
+    cards.push({ col, id, t, who: taskOwner(t), reason, since });
   }
   for (const id of Object.keys(s.agents)) if (!tasked.has(id)) {
     const [col, reason, since] = why(id, null);
@@ -430,7 +441,7 @@ function kanbanCard(c) {
   const title = !c.t ? `<span class="dim">no task</span>` : c.t.title !== c.id ? esc(c.t.title) : "";
   const who = c.t ? (c.who ? esc(short(c.who)) + (a ? " · " + esc(a.host) : " · gone") : "no owner") : esc(a.host);
   const meta = [who, lead ? "lead " + esc(short(lead)) : ""].filter(Boolean).join(" · ");
-  const end = c.col === "done" && c.t.state !== "completed" ? badge("b-bad", c.t.state) : "";
+  const end = c.col === "done" && taskState(c.t) !== "completed" ? badge("b-bad", taskState(c.t)) : "";
   return `<article class="kcard"><div class="kc-top">${head}${end}<span class="meta num" title="in this column">${ago(c.since)}</span></div>
     ${title ? `<div class="kc-title">${title}</div>` : ""}<div class="kc-meta">${meta}</div>
     ${c.reason ? `<div class="kwhy ${c.col}" title="${esc(c.reason)}">${esc(c.reason)}</div>` : ""}</article>`;
@@ -512,7 +523,7 @@ function agentsTab(s) {
   const ix = indexes(s);
   const order = { blocked: 0, unknown: 1, working: 2, idle: 3, done: 4 };
   const owned = {};
-  for (const [id, t] of Object.entries(s.tasks)) if (t.owner && !TERMINAL.includes(t.state)) owned[t.owner] = id;
+  for (const [id, t] of Object.entries(s.tasks)) if (taskOwner(t) && !TERMINAL.includes(taskState(t))) owned[taskOwner(t)] = id;
   const rows = Object.entries(s.agents)
     .filter(([id, a]) => match(id, a.host, a.state, owned[id], data.worktree_of[id], s.roles?.[id]?.level, s.roles?.[id]?.domain))
     .sort(([ia, a], [ib, b]) => (order[a.state] - order[b.state]) || a.host.localeCompare(b.host) || ia.localeCompare(ib));
@@ -543,12 +554,12 @@ function worktreesTab(s) {
 
 function tasksTab(s) {
   const ix = indexes(s);
-  const rows = Object.entries(s.tasks).filter(([id, t]) => match(id, t.title, t.owner, t.state))
-    .sort(([, a], [, b]) => (TERMINAL.includes(a.state) - TERMINAL.includes(b.state)) || Date.parse(b.since) - Date.parse(a.since));
+  const rows = Object.entries(s.tasks).filter(([id, t]) => match(id, t.title, taskOwnerOrFinisher(t), taskState(t)))
+    .sort(([, a], [, b]) => (TERMINAL.includes(taskState(a)) - TERMINAL.includes(taskState(b))) || Date.parse(b.since) - Date.parse(a.since));
   return table([["Task"], ["State"], ["Owner"], ["Blockers", "r"], ["For", "r"], ["Title"]], rows.map(([id, t]) => {
     const bs = ix.blockers[id] || [];
     const title = t.url ? `<a href="${esc(t.url)}" target="_blank" rel="noopener">${esc(t.title)}</a>` : esc(t.title);
-    return `<tr><td class="mono">${esc(id.replace(/^task:/, ""))}</td><td>${st(t.state)}</td><td class="mono">${esc(short(t.owner || "")) || `<span class="zero">–</span>`}</td>
+    return `<tr><td class="mono">${esc(id.replace(/^task:/, ""))}</td><td>${st(taskState(t))}</td><td class="mono">${esc(short(taskOwnerOrFinisher(t) || "")) || `<span class="zero">–</span>`}</td>
       <td class="r num" title="${esc(bs.map(b => b.what).join("\n"))}">${n0(bs.length, "count-bad")}</td><td class="r num">${ago(t.since)}</td><td class="wrap">${title}</td></tr>`;
   }), ["No tasks yet", "Agents record theirs with agent-fleet task add when they start an issue."]);
 }
@@ -658,7 +669,7 @@ function render() {
   }
   const s = data.state, a = Object.values(s.agents);
   const count = x => a.filter(v => v.state === x).length;
-  const open = Object.values(s.tasks).filter(t => !TERMINAL.includes(t.state)).length;
+  const open = Object.values(s.tasks).filter(t => !TERMINAL.includes(taskState(t))).length;
   const undelivered = mailIn(s, "sent").length;
   const deadLetters = [...mailIn(s, "sent"), ...mailIn(s, "delivered")].filter(m => m.kind === "DEADLETTER").length;
   const n = {

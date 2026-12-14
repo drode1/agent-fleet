@@ -2708,8 +2708,12 @@ esac
         state.tasks.insert(
             task.clone(),
             serde_json::from_value(serde_json::json!({
-                "project": "r", "title": "review", "url": null, "state": "working",
-                "since": chrono::Utc::now(), "owner": next, "lead": null,
+                "project": "r", "title": "review", "url": null,
+                "phase": {
+                    "kind": "owned", "owner": next, "assignment": "h1",
+                    "assigned_at": chrono::Utc::now(), "sub": "working"
+                },
+                "since": chrono::Utc::now(), "lead": null,
                 "blocked_by": [], "handoffs": ["h1"]
             }))
             .unwrap(),

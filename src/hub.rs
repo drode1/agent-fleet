@@ -135,36 +135,9 @@ impl Hub {
                 e.actor.id
             )));
         }
-        // A handoff's host moves the replaced agent's task to its replacement (#474).
-        if let (Known::TaskAssigned(d), Some(task)) = (&e.body, &e.task)
-            && let Some(owner) = self.state.owner_of(task)
-            && !self.state.takes_over(&d.agent, owner, &e.actor.id)
-        {
-            return Err(Reject::Conflict(format!(
-                "{task} is already assigned to {owner}"
-            )));
-        }
-        // A takeover moves open work only: it never reopens a task finished after the host's
-        // view (#477).
-        if let (Known::TaskAssigned(d), Some(task)) = (&e.body, &e.task)
-            && self
-                .state
-                .tasks
-                .get(task)
-                .is_some_and(|t| t.state.is_terminal())
-            && self
-                .state
-                .replaced_by(&d.agent, &e.actor.id)
-                .next()
-                .is_some()
-        {
-            return Err(Reject::Conflict(format!(
-                "{task} is finished: a handoff does not reopen it"
-            )));
-        }
-        if let (Known::TaskAssigned(d), Some(task)) = (&e.body, &e.task)
-            && let Some(why) = self.state.refuses_assignment(&d.agent, task, &e.actor.id)
-        {
+        // Assignment, release and every task-state write move through the same ownership table
+        // the fold uses: the sequencer refuses what the table does not list.
+        if let Some(why) = self.state.refuses_task_event(&e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
         // A withdrawal decides nothing, but it still closes someone's ask: only the asker, an
@@ -1381,8 +1354,8 @@ mod tests {
     /// in this incarnation claims no other task and is given none by another agent; its lead
     /// chain and the root coordinator may still give it more. A task done or a tell sent
     /// without a READY binds nothing, a non-implementer is not bound, an owned task may be
-    /// assigned again, and a new incarnation starts clean. The hub alone refuses: the fold
-    /// keeps what the hub accepted.
+    /// assigned again, and a new incarnation starts clean. The sequencer and the fold use the
+    /// same table.
     #[test]
     fn an_implementer_that_delivered_gets_no_second_task_but_from_its_lead() {
         let ev = |kind, id: &str, body, task: Option<&str>| {
@@ -1473,6 +1446,10 @@ mod tests {
         );
         let mut h = hub();
         let post = |h: &mut Hub, v: Value| h.submit(&v);
+        let with_attempt = |h: &Hub, task: &str, mut e: Value| {
+            e["re"] = h.state.tasks[task].attempt().unwrap().into();
+            e
+        };
         for v in [
             up(a),
             role(a, Level::Implementer, Some(lead)),
@@ -1488,11 +1465,17 @@ mod tests {
         post(&mut h, assign(a, a, "task:p/1")).unwrap();
         post(&mut h, assign(a, a, "task:p/2")).unwrap(); // an issue and its PR: before delivery
         // A task done, or a tell that is not a READY, delivers nothing.
-        post(&mut h, done(a, "task:p/1")).unwrap();
+        let finished = with_attempt(&h, "task:p/1", done(a, "task:p/1"));
+        let close = finished["id"].clone();
+        post(&mut h, finished).unwrap();
         post(&mut h, tell(a, "DONE")).unwrap();
         post(&mut h, assign(a, a, "task:p/3")).unwrap();
-        // After a READY: no claim of its own, nothing from another agent.
+        // After a READY: reclaiming the task it finished is still its own work, but no claim of
+        // a new one is its own to make, and another agent may not give it one either.
         post(&mut h, tell(a, "READY")).unwrap();
+        let mut reopen = assign(a, a, "task:p/1");
+        reopen["re"] = close;
+        post(&mut h, reopen).unwrap();
         let refused = post(&mut h, assign(a, a, "task:p/4"));
         assert!(
             matches!(&refused, Err(Reject::Conflict(m)) if m.contains("one implementer, one PR") && m.contains("READY o/r#12")),
@@ -1505,13 +1488,24 @@ mod tests {
         // Its lead chain decides: one PR or several is the lead's call.
         post(&mut h, assign(lead, a, "task:p/4")).unwrap();
         post(&mut h, assign(root, a, "task:p/5")).unwrap();
-        // The fold keeps what the hub accepted: an older log with a self-claim replays.
+        // A pre-attempt log folds as it was written: the same self-claim, if an older hub
+        // already accepted it, is not dropped retroactively. The sequencer above still refuses
+        // its modern counterpart.
         let mut events = h.store.all().unwrap();
         events.push(serde_json::from_value(assign(a, a, "task:p/6")).unwrap());
         let folded = crate::state::State::fold(&events);
-        assert_eq!(folded.tasks["task:p/6"].owner.as_deref(), Some(a));
-        // A task it already owns may be assigned again.
+        assert_eq!(folded.owner_of("task:p/6"), Some(a));
+        // The one-PR rule itself does not bind a task it already owns, nor one it owned last.
         assert!(h.state.refuses_assignment(a, "task:p/2", a).is_none());
+        let release = ev(
+            ActorKind::Agent,
+            a,
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            Some("task:p/2"),
+        );
+        let release = with_attempt(&h, "task:p/2", release);
+        post(&mut h, release).unwrap();
+        post(&mut h, assign(a, a, "task:p/2")).unwrap();
         // b has not delivered; a domain-lead that sent a READY is not bound.
         post(&mut h, assign(b, b, "task:p/7")).unwrap();
         // b has no lead, so no chain: after its READY the root coordinator may still assign it.
@@ -1555,13 +1549,163 @@ mod tests {
         assert_eq!(h.store.len().unwrap(), 1);
     }
 
+    #[test]
+    fn foreign_task_state_and_release_writes_are_conflicts() {
+        let mut h = hub();
+        let first = assign("agent:h/s/a");
+        let attempt = first["id"].as_str().unwrap().to_string();
+        h.submit(&first).unwrap();
+        let write = |actor: &str, body: Known| {
+            let e = Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: actor.into(),
+                },
+                "p",
+                body,
+            )
+            .task("task:p/1");
+            serde_json::to_value(e).unwrap()
+        };
+        let done = write(
+            "agent:h/s/b",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+        );
+        let release = write(
+            "agent:h/s/b",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        );
+        let mut foreign_done = done;
+        foreign_done["re"] = attempt.clone().into();
+        let mut foreign_release = release;
+        foreign_release["re"] = attempt.into();
+        assert!(matches!(h.submit(&foreign_done), Err(Reject::Conflict(_))));
+        assert!(matches!(
+            h.submit(&foreign_release),
+            Err(Reject::Conflict(_))
+        ));
+        assert_eq!(h.state.owner_of("task:p/1"), Some("agent:h/s/a"));
+        assert_eq!(h.state.tasks["task:p/1"].state(), TaskState::Working);
+    }
+
+    #[test]
+    fn stale_and_unknown_task_writes_are_conflicts() {
+        let mut h = hub();
+        let owner = "agent:h/s/a";
+        let first = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: owner.into(),
+            },
+            "p",
+            Known::TaskAssigned(TaskAssigned {
+                expect: None,
+                agent: owner.into(),
+                lead: None,
+            }),
+        )
+        .task("task:p/1");
+        let first_id = first.id.clone();
+        h.submit(&serde_json::to_value(first).unwrap()).unwrap();
+        let write = |actor: &str, task: &str, body: Known, re: Option<&str>| {
+            let mut e = Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: actor.into(),
+                },
+                "p",
+                body,
+            )
+            .task(task);
+            if let Some(re) = re {
+                e = e.re(re);
+            }
+            serde_json::to_value(e).unwrap()
+        };
+        for (body, what) in [
+            (
+                Known::TaskState(TaskStateChanged {
+                    state: TaskState::Completed,
+                }),
+                "state",
+            ),
+            (
+                Known::TaskUnassigned(TaskUnassigned { reason: None }),
+                "release",
+            ),
+        ] {
+            let e = write(owner, "task:p/1", body, None);
+            assert!(
+                matches!(h.submit(&e), Err(Reject::Conflict(ref m)) if m.contains("must name the current assignment")),
+                "a {what} without its assignment attempt is refused"
+            );
+        }
+        assert_eq!(h.state.tasks["task:p/1"].state(), TaskState::Working);
+        h.submit(&write(
+            owner,
+            "task:p/1",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            Some(&first_id),
+        ))
+        .unwrap();
+        h.submit(&assign(owner)).unwrap();
+        let stale_state = write(
+            owner,
+            "task:p/1",
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+            Some(&first_id),
+        );
+        let stale_release = write(
+            owner,
+            "task:p/1",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            Some(&first_id),
+        );
+        for (e, what) in [(stale_state, "state"), (stale_release, "release")] {
+            assert!(
+                matches!(h.submit(&e), Err(Reject::Conflict(ref m)) if m.contains("names an older assignment")),
+                "stale {what}"
+            );
+        }
+        for body in [
+            Known::TaskState(TaskStateChanged {
+                state: TaskState::Completed,
+            }),
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+            Known::DepAdded(Dep {
+                on: "task:p/0".into(),
+            }),
+            Known::DepRemoved(Dep {
+                on: "task:p/0".into(),
+            }),
+            Known::Handoff(Handoff {
+                to: "agent:h/s/b".into(),
+                next: "continue".into(),
+                done: None,
+                evidence: Vec::new(),
+                learned: None,
+            }),
+        ] {
+            let e = write(owner, "task:p/never-created", body, None);
+            assert!(
+                matches!(h.submit(&e), Err(Reject::Conflict(ref m)) if m.contains("no task task:p/never-created"))
+            );
+        }
+    }
+
     /// #474: a handoff's replacement takes the replaced agent's task over: its host may assign
     /// it to the new agent while the old one still owns it. Nobody else may, and not for an
     /// agent whose spawn replaces someone else.
     #[test]
     fn a_handoffs_host_moves_the_replaced_agents_task_to_the_new_agent() {
         let mut h = hub();
-        h.submit(&assign("agent:h/s/a")).unwrap();
+        let first = assign("agent:h/s/a");
+        let first_id = first["id"].as_str().unwrap().to_string();
+        h.submit(&first).unwrap();
         let spawn = |agent: &str, replaces: &str| {
             let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
                 "name": "x", "agent": agent, "host": "h", "session": "s", "repo": "o/r",
@@ -1607,8 +1751,17 @@ mod tests {
                 "{actor} → {to}"
             );
         }
-        h.submit(&by("host:h", ActorKind::Host, "agent:h/s/a-2"))
-            .unwrap();
+        assert!(
+            matches!(
+                h.submit(&by("host:h", ActorKind::Host, "agent:h/s/a-2")),
+                Err(Reject::Conflict(ref m)) if m.contains("takeover must name")
+            ),
+            "a new takeover without its assignment attempt is refused"
+        );
+        let mut takeover = by("host:h", ActorKind::Host, "agent:h/s/a-2");
+        takeover["re"] = first_id.into();
+        let takeover_id = takeover["id"].as_str().unwrap().to_string();
+        h.submit(&takeover).unwrap();
         assert_eq!(h.state.owner_of("task:p/1"), Some("agent:h/s/a-2"));
         // The replaced agent's down leaves the task with the new one.
         let down = Envelope::new(
@@ -1637,13 +1790,16 @@ mod tests {
             }),
         )
         .task("task:p/1");
-        h.submit(&serde_json::to_value(done).unwrap()).unwrap();
+        let mut done = serde_json::to_value(done).unwrap();
+        done["re"] = takeover_id.into();
+        h.submit(&done).unwrap();
         assert!(matches!(
             h.submit(&by("host:h", ActorKind::Host, "agent:h/s/a-2")),
             Err(Reject::Conflict(_))
         ));
-        h.submit(&by("agent:h/s/lead", ActorKind::Agent, "agent:h/s/a-2"))
-            .unwrap();
+        let mut reopen = by("agent:h/s/lead", ActorKind::Agent, "agent:h/s/a-2");
+        reopen["re"] = done["id"].clone();
+        h.submit(&reopen).unwrap();
         assert_eq!(
             h.state.owner_of("task:p/1"),
             Some("agent:h/s/a-2"),
@@ -1663,7 +1819,9 @@ mod tests {
     #[test]
     fn released_or_finished_tasks_can_be_assigned_again() {
         let mut h = hub();
-        h.submit(&assign("agent:h/s/a")).unwrap();
+        let first = assign("agent:h/s/a");
+        let attempt = first["id"].as_str().unwrap().to_string();
+        h.submit(&first).unwrap();
         let release = Envelope::new(
             Actor {
                 kind: ActorKind::Agent,
@@ -1672,7 +1830,8 @@ mod tests {
             "p",
             Known::TaskUnassigned(TaskUnassigned { reason: None }),
         )
-        .task("task:p/1");
+        .task("task:p/1")
+        .re(attempt);
         h.submit(&serde_json::to_value(release).unwrap()).unwrap();
         h.submit(&assign("agent:h/s/b")).unwrap();
         assert_eq!(h.state.owner_of("task:p/1"), Some("agent:h/s/b"));
@@ -1681,7 +1840,9 @@ mod tests {
     #[test]
     fn a_reclaimed_finished_task_is_exclusive_again() {
         let mut h = hub();
-        h.submit(&assign("agent:h/s/a")).unwrap();
+        let first = assign("agent:h/s/a");
+        let attempt = first["id"].as_str().unwrap().to_string();
+        h.submit(&first).unwrap();
         let done = Envelope::new(
             Actor {
                 kind: ActorKind::Agent,
@@ -1692,9 +1853,14 @@ mod tests {
                 state: TaskState::Completed,
             }),
         )
-        .task("task:p/1");
-        h.submit(&serde_json::to_value(done).unwrap()).unwrap();
-        h.submit(&assign("agent:h/s/b")).unwrap();
+        .task("task:p/1")
+        .re(attempt);
+        let done = serde_json::to_value(done).unwrap();
+        let close = done["id"].as_str().unwrap().to_string();
+        h.submit(&done).unwrap();
+        let mut reopen = assign("agent:h/s/b");
+        reopen["re"] = close.into();
+        h.submit(&reopen).unwrap();
         assert!(matches!(
             h.submit(&assign("agent:h/s/c")),
             Err(Reject::Conflict(_))
