@@ -38,7 +38,7 @@ impl State {
         }
         let spawn = crate::spawn::find_spawn(self, agent);
         if let Some(sp) = spawn
-            && crate::cache::respawning(self, agent)
+            && sp.result.is_none()
         {
             return Life::Requested { at: sp.since };
         }
@@ -110,11 +110,12 @@ fn same(a: &Agent, session: Option<&str>) -> bool {
     session.is_none_or(|s| s == a.session)
 }
 
-/// Whether `session` was opened before `last`. Ids are ULIDs: only their millisecond is
-/// compared, two of one millisecond have no order.
+/// Whether `session` was opened before `last`, by the time each ULID carries (either case).
+/// Two of one millisecond have no order: the one folded later wins. An id that is no ULID is
+/// never older.
 fn older(session: &str, last: &str) -> bool {
-    let time = |id: &str| id.get(..10).unwrap_or(id).to_string();
-    time(session) < time(last)
+    let time = |id: &str| ulid::Ulid::from_string(id).map(|u| u.timestamp_ms());
+    matches!((time(session), time(last)), (Ok(s), Ok(l)) if s < l)
 }
 
 /// The transition table: `None` refuses the move, `Some(None)` forgets the agent.
@@ -442,6 +443,36 @@ mod tests {
         assert_eq!(crate::doctor::escalate(&s, a), None);
     }
 
+    #[test]
+    fn a_lowercase_older_id_is_still_older() {
+        let now = after(None, up("01BBBBBBBBBBBBBBBBBBBBBBBB"));
+        let late = up("01aaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(next(now.as_ref(), &late).is_none());
+    }
+
+    #[test]
+    fn an_older_open_request_does_not_make_a_newer_answered_one_requested() {
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        let spawn = |since, result: Option<serde_json::Value>| {
+            serde_json::from_value::<crate::state::Spawn>(serde_json::json!({
+                "request": {
+                    "name": "a", "agent": a, "host": "h", "session": "s", "repo": "r",
+                    "branch": "b", "profile": "p", "brief": "x", "why": "t"
+                },
+                "by": "human:x", "project": "p", "since": since, "result": result
+            }))
+            .unwrap()
+        };
+        s.spawns.insert("old".into(), spawn(t(1), None));
+        let failed = serde_json::json!({ "agent": a, "ok": false });
+        s.spawns.insert("new".into(), spawn(t(2), Some(failed)));
+        assert_eq!(s.life(a, t(3)), Life::Unknown);
+        // Its caches and trees stay in use while the older request is open.
+        assert!(crate::cache::in_use(&s, a));
+        assert_eq!(crate::sweep::dead_for(&s, a, t(3)), None);
+    }
+
     fn up(session: &str) -> Move<'_> {
         Move::Up {
             host: "h",
@@ -457,10 +488,15 @@ mod tests {
         next(from, &m).expect("legal").filter(|_| true)
     }
 
+    /// ULIDs, oldest first.
+    const A: &str = "01AAAAAAAAAAAAAAAAAAAAAAAA";
+    const B: &str = "01BBBBBBBBBBBBBBBBBBBBBBBB";
+    const C: &str = "01CCCCCCCCCCCCCCCCCCCCCCCC";
+
     /// Every presence with every move, against the list of the legal ones.
     #[test]
     fn only_the_listed_moves_are_legal() {
-        let is_up = after(None, up("B"));
+        let is_up = after(None, up(B));
         let away = after(
             is_up.as_ref(),
             Move::Down {
@@ -479,10 +515,10 @@ mod tests {
         };
         let moves = || {
             let mut all = Vec::new();
-            for session in ["A", "B", "C"] {
-                all.push((format!("up {session}"), up(session)));
+            for (name, session) in [("A", A), ("B", B), ("C", C)] {
+                all.push((format!("up {name}"), up(session)));
             }
-            for (name, session) in [("none", None), ("A", Some("A")), ("B", Some("B"))] {
+            for (name, session) in [("none", None), ("A", Some(A)), ("B", Some(B))] {
                 all.push((
                     format!("run {name}"),
                     Move::Run {

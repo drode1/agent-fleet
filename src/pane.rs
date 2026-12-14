@@ -28,6 +28,8 @@ pub enum Pane {
     /// The program exited and the shell is alive. herdr forgets the name when an agent restarts
     /// in the pane (#201): the next one there gets it back.
     Left {
+        /// The generation that exited: an older detection does not bring it back.
+        epoch: u64,
         name: Option<String>,
         agent: String,
     },
@@ -43,6 +45,10 @@ pub enum Pane {
 #[derive(Debug)]
 pub enum PaneMove {
     Detected(Local),
+    /// Its `agent.up` did not take: it speaks for whatever session the replica has.
+    Unsessioned {
+        epoch: u64,
+    },
     Status {
         epoch: u64,
         state: AgentState,
@@ -88,6 +94,12 @@ pub fn next(now: Option<&Pane>, m: &PaneMove) -> Option<Option<Pane>> {
     use PaneMove as M;
     let kept = || now.and_then(Pane::name).map(str::to_string);
     Some(match (now, m) {
+        // A detection older than the one the pane holds, or saw exit, is late.
+        (Some(Agent(Local { epoch, .. }) | Left { epoch, .. }), M::Detected(l))
+            if l.epoch <= *epoch =>
+        {
+            return None;
+        }
         (_, M::Detected(l)) => Some(Agent(l.clone())),
         (
             Some(Agent(l)),
@@ -101,12 +113,18 @@ pub fn next(now: Option<&Pane>, m: &PaneMove) -> Option<Option<Pane>> {
             working: l.working + u64::from(*logged && *state == AgentState::Working),
             ..l.clone()
         })),
+        (Some(Agent(l)), M::Unsessioned { epoch }) if l.epoch == *epoch => Some(Agent(Local {
+            session: None,
+            ..l.clone()
+        })),
         (Some(Agent(l)), M::Left { epoch }) if l.epoch == *epoch => Some(Left {
+            epoch: l.epoch,
             name: l.name.clone(),
             agent: l.agent.clone(),
         }),
         (Some(_), M::Closed) => None,
         (Some(Agent(l)), M::Unlisted { listed: true }) => Some(Left {
+            epoch: l.epoch,
             name: l.name.clone(),
             agent: l.agent.clone(),
         }),
@@ -137,16 +155,6 @@ impl Panes {
         let Some(to) = next(self.0.get(pane), &m) else {
             return false;
         };
-        // One agent has one session, in however many panes it is seen.
-        if let PaneMove::Detected(new) = &m {
-            for p in self.0.values_mut() {
-                if let Pane::Agent(l) = p
-                    && l.agent == new.agent
-                {
-                    l.session.clone_from(&new.session);
-                }
-            }
-        }
         match to {
             Some(p) => self.0.insert(pane.to_string(), p),
             None => self.0.remove(pane),
@@ -209,8 +217,24 @@ mod tests {
 
     /// Every pane state with every move, against the list of the legal ones.
     #[test]
+    fn a_detection_elsewhere_leaves_the_other_panes_session() {
+        let mut panes = Panes::default();
+        let with = |epoch, session: &str| Local {
+            session: Some(session.into()),
+            ..local(epoch)
+        };
+        panes.apply("w:1", PaneMove::Detected(with(1, "one")));
+        panes.apply("w:2", PaneMove::Detected(with(2, "two")));
+        assert_eq!(
+            panes.running("w:1").unwrap().session.as_deref(),
+            Some("one")
+        );
+    }
+
+    #[test]
     fn only_the_listed_moves_are_legal() {
         let left = Pane::Left {
+            epoch: 2,
             name: None,
             agent: "a".into(),
         };
@@ -234,8 +258,10 @@ mod tests {
             let a = || "a".to_string();
             [
                 ("detected", PaneMove::Detected(local(3))),
+                ("detected late", PaneMove::Detected(local(1))),
                 ("status old", status(1)),
                 ("status", status(2)),
+                ("unsessioned", PaneMove::Unsessioned { epoch: 2 }),
                 ("left old", PaneMove::Left { epoch: 1 }),
                 ("left", PaneMove::Left { epoch: 2 }),
                 ("closed", PaneMove::Closed),
@@ -247,12 +273,25 @@ mod tests {
             ]
         };
         let legal: [&[&str]; 4] = [
-            &["detected", "owed"],
+            &["detected", "detected late", "owed"],
             &[
-                "detected", "status", "left", "closed", "unlisted", "at shell",
+                "detected",
+                "status",
+                "unsessioned",
+                "left",
+                "closed",
+                "unlisted",
+                "at shell",
             ],
             &["detected", "closed", "unlisted", "owed"],
-            &["detected", "closed", "unlisted", "owed", "reported"],
+            &[
+                "detected",
+                "detected late",
+                "closed",
+                "unlisted",
+                "owed",
+                "reported",
+            ],
         ];
         for (state, want) in states.iter().zip(legal) {
             let got: Vec<&str> = moves()

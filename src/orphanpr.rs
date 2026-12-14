@@ -358,15 +358,21 @@ pub fn live_branches(s: &crate::state::State) -> (BTreeSet<String>, bool) {
     }
     // An agent down under an hour may be back: its spawn's branch is still its own.
     let now = chrono::Utc::now();
-    for sp in s.spawns.values() {
-        if s.life(&sp.request.agent, now) != crate::presence::Life::Down {
+    for id in s.agents.away_ids() {
+        if s.life(id, now) != crate::presence::Life::Down {
             continue;
         }
-        let Some(tree) = sp.result.as_ref().and_then(|r| r.worktree.as_deref()) else {
-            continue;
-        };
-        let key = crate::state::worktree_key(&sp.request.host, tree);
-        set.extend(s.worktrees.get(&key).and_then(|w| w.state.branch.clone()));
+        let branch = crate::spawn::find_spawn(s, id).and_then(|sp| {
+            let tree = sp.result.as_ref()?.worktree.as_deref()?;
+            let key = crate::state::worktree_key(&sp.request.host, tree);
+            s.worktrees.get(&key)?.state.branch.clone()
+        });
+        match branch {
+            Some(b) => {
+                set.insert(b);
+            }
+            None => unknown = true,
+        }
     }
     (set, unknown)
 }
@@ -1084,6 +1090,14 @@ esac
         let s = state_with(&[("a", Some("/w/a/src"), Some("s-1"))]);
         let (set, unknown) = live_branches(&s);
         assert_eq!((set.contains("s-1"), unknown), (true, false));
+    }
+
+    #[test]
+    fn a_briefly_down_agent_with_no_nameable_branch_makes_the_set_unknown() {
+        let mut s = crate::state::State::default();
+        s.agents
+            .insert_away("agent:h/s/a".into(), chrono::Utc::now());
+        assert!(live_branches(&s).1);
     }
 
     #[test]

@@ -1261,6 +1261,8 @@ impl Host {
     /// session (`agent.seen`), not born again (#455). Without the hub's word it is a birth, so
     /// an agent the hub lost (a replaced log, a refused `agent.up`) comes back.
     async fn agent_listed(&self, pane: &str, info: &Value, hub: Option<&State>) -> u64 {
+        // Taken before any await, so detections are ordered as they arrived.
+        let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
         let named = info["name"].as_str().filter(|n| !n.is_empty());
         let kept = match named {
             Some(_) => None,
@@ -1302,7 +1304,6 @@ impl Host {
         }
         self.note_session(&agent, pane, info);
         let state = agent_state(&info["agent_status"]);
-        let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
         // The same agent re-detected keeps its counter, so a delivery in flight still sees it.
         let held = self
             .panes
@@ -1350,10 +1351,14 @@ impl Host {
                     panes.get(pane)?.name().map(str::to_string)
                 }),
         };
-        self.panes
+        let newest = self
+            .panes
             .lock()
             .unwrap()
             .apply(pane, PaneMove::Detected(local));
+        if !newest {
+            return epoch;
+        }
         let (id, born) = (event.id.clone(), seen.is_none());
         let written = self.publish(event).await;
         // The fold refuses an `agent.up` older than the id's last session (a clock stepped back):
@@ -1366,13 +1371,7 @@ impl Host {
         }
         if born && (!written || refused) {
             let mut panes = self.panes.lock().unwrap();
-            if let Some(l) = panes.running(pane).filter(|l| l.epoch == epoch) {
-                let local = Local {
-                    session: None,
-                    ..l.clone()
-                };
-                panes.apply(pane, PaneMove::Detected(local));
-            }
+            panes.apply(pane, PaneMove::Unsessioned { epoch });
         }
         self.wake.notify_one();
         epoch
@@ -1633,6 +1632,19 @@ impl Host {
         let closed = matches!(reason, Down::PaneClosed | Down::WorkspaceClosed);
         let target = closed.then(|| self.retire_target(&agent)).flatten();
         self.publish_down(&l, reason).await;
+        // The fold may have refused that down, or a newer incarnation registered while it was
+        // being written: then nothing here is this pane's to clean.
+        let ours = self.view().is_ok_and(|v| {
+            !v.state.agents.contains_key(&agent) && !crate::cache::respawning(&v.state, &agent)
+        }) && !self
+            .panes
+            .lock()
+            .unwrap()
+            .agents()
+            .any(|(_, o)| o.agent == agent);
+        if !ours {
+            return;
+        }
         // A closed pane's agent is gone, so is any use of its scratch dir: remove it now,
         // not in the retire that may follow. That one can end minutes later, when a respawn
         // under the same name already uses the dir; and none follows for a handoff's old
@@ -2661,9 +2673,9 @@ impl Host {
                 .is_some_and(|w| scan::real(w) == t)
                 || claim.marked.as_deref() == Some(s.request.agent.as_str());
             // An unanswered spawn ages from its request: that is what this answers.
-            let age = match cx.state.life(&s.request.agent, cx.now) {
-                crate::presence::Life::Requested { at } => (cx.now - at).to_std().ok(),
-                _ => crate::sweep::dead_for(cx.state, &s.request.agent, cx.now),
+            let age = match &s.result {
+                None => (cx.now - s.since).to_std().ok(),
+                Some(_) => crate::sweep::dead_for(cx.state, &s.request.agent, cx.now),
             };
             let stale = age.is_some_and(|d| d >= claim.after);
             if claims && stale {
@@ -3022,6 +3034,11 @@ impl Host {
     /// herdr's current list, reconciled against what the hub believes about this session: agents
     /// it has but herdr does not are marked down. Returns the panes to watch.
     async fn inventory(self: &Arc<Self>) -> Result<Vec<(String, u64)>> {
+        // The hub's view, not the replica's: at start the replica may not have synced yet. Read
+        // before herdr's list, so a session opened in between is never taken for one herdr no
+        // longer has, and before this pass takes anyone down: who was up decides who is
+        // reported at a shell.
+        let hub = self.client.state().await.ok();
         let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
         let entries: Vec<&Value> = list["agents"].as_array().into_iter().flatten().collect();
         // A pane at its shell holds no agent (#402): it is not up, only maybe reported below.
@@ -3030,9 +3047,6 @@ impl Host {
             .filter(|a| !a["agent"].is_null())
             .filter_map(|a| a["pane_id"].as_str())
             .collect();
-        // The hub's view, not the replica's: at start the replica may not have synced yet. Read
-        // before this pass takes anyone down: who was up decides who is reported at a shell.
-        let hub = self.client.state().await.ok();
         let known = match &hub {
             Some(s) => s.clone(),
             None => self.view()?.state.clone(),
@@ -3071,16 +3085,20 @@ impl Host {
             .map(|(_, l)| l.agent.clone())
             .collect();
         let prefix = self.agent_id("");
-        // The session this host held it in; the replica's for an agent it never held.
+        // The session the snapshot saw up; this host's for one the snapshot does not have. Never
+        // looked up again: a replacement that came up meanwhile is another session.
         let mut down: BTreeMap<String, Option<String>> =
-            known.agents.keys().map(|a| (a.clone(), None)).collect();
-        down.extend(gone.into_iter().map(|l| (l.agent, l.session)));
+            gone.into_iter().map(|l| (l.agent, l.session)).collect();
+        down.extend(known.agents.iter().map(|(id, a)| {
+            let session = (!a.session.is_empty()).then(|| a.session.clone());
+            (id.clone(), session)
+        }));
         for (agent, session) in down {
             if !agent.starts_with(&prefix) || live.contains(&agent) {
                 continue;
             }
             self.publish(self.presence(Known::AgentDown(AgentDown {
-                session: session.or_else(|| self.session_of(&agent)),
+                session,
                 agent,
                 reason: Some(Down::GoneFromHerdr.to_string()),
             })))
@@ -3538,6 +3556,8 @@ impl Host {
                 .as_str()
                 .or(a["cwd"].as_str())
                 .map(str::to_string);
+            // The agent the sample is of, read before asking about its processes.
+            let held = self.panes.lock().unwrap().running(pane).cloned();
             let target = json!({ "pane_id": pane });
             let info = match herdr_call(&self.cfg.herdr_socket, "pane.process_info", target).await {
                 Ok(info) => info,
@@ -3553,15 +3573,15 @@ impl Host {
             let tree = procs.tree(shell as u32);
             // Every pane herdr reports is managed, whether or not the fleet knows its agent yet.
             agent_pids.extend(&tree);
-            let Some(agent) = self
-                .panes
-                .lock()
-                .unwrap()
-                .running(pane)
-                .map(|l| l.agent.clone())
-            else {
+            // Another agent, or a new incarnation, took the pane meanwhile: not its sample.
+            let Some(local) = held.filter(|l| self.current(pane, l.epoch)) else {
                 continue;
             };
+            let session = local
+                .session
+                .clone()
+                .or_else(|| self.session_of(&local.agent));
+            let agent = local.agent;
             for dir in tree
                 .iter()
                 .filter_map(|p| procs.0.get(p))
@@ -3583,7 +3603,7 @@ impl Host {
                 // No process tree: where the agent works still places it in a worktree.
                 if cwd.is_some() {
                     self.publish(self.presence(Known::AgentUsage(AgentUsage {
-                        session: self.session_of(&agent),
+                        session: session.clone(),
                         agent,
                         rss_kb: None,
                         cpu_pct: None,
@@ -3607,7 +3627,7 @@ impl Host {
             };
             sampled.insert(agent.clone());
             self.publish(self.presence(Known::AgentUsage(AgentUsage {
-                session: self.session_of(&agent),
+                session,
                 agent,
                 rss_kb: Some(rss_kb),
                 cpu_pct: Some(cpu_pct),
@@ -7461,6 +7481,34 @@ pub(crate) mod tests {
 
     /// #402: the agent left before the watch subscribed; the catch-up read finds the named pane
     /// at its shell, which is no idle agent.
+    #[tokio::test]
+    async fn a_close_whose_down_the_fold_refuses_cleans_nothing() {
+        // The replica already has a newer incarnation: the closing pane speaks for an old one.
+        let d = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(d.path(), "idle").await;
+        let info = json!({ "name": "stale-close-guard", "agent": "claude",
+                           "agent_status": "idle" });
+        host.agent_up("w:9", &info).await;
+        let id = "agent:h/s/stale-close-guard";
+        let mut newer = host
+            .presence(Known::AgentUp(AgentUp {
+                agent: id.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: Some("w:8".into()),
+            }))
+            .into_event();
+        newer.id = "7ZZZZZZZZZZZZZZZZZZZZZZZZZ".into();
+        host.replica.lock().unwrap().append(&newer).unwrap();
+        let tmp = crate::tmpdir::dir(id).unwrap();
+        std::fs::create_dir_all(&tmp).unwrap();
+        host.agent_down("w:9", Down::PaneClosed).await;
+        let kept = tmp.exists();
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(kept, "the newer incarnation's scratch dir");
+    }
+
     #[tokio::test]
     async fn an_up_the_fold_refuses_leaves_the_pane_speaking_for_the_hubs_session() {
         // #502: a clock stepped back makes a new `agent.up` older than the session the id has.

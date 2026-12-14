@@ -250,6 +250,10 @@ pub fn retired(s: &State, agent: &str) -> bool {
 }
 
 fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    // Any request still open under the id, not only the latest, may bring it back.
+    if crate::cache::in_use(s, agent) {
+        return false;
+    }
     match s.life(agent, now) {
         Life::Retired => true,
         Life::Gone => crate::spawn::find_spawn(s, agent).is_some_and(|sp| sp.result.is_some()),
@@ -1466,7 +1470,7 @@ async fn uv_prune(rep: &mut Report) {
 /// requested is not dead. `None` while it is up, or nothing remembers a down: an owner a
 /// marker names with no record and no `gone` is unproven, not dead-forever.
 pub fn dead_for(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
-    if matches!(s.life(agent, now), Life::Up | Life::Requested { .. }) {
+    if crate::cache::in_use(s, agent) {
         return None;
     }
     let spawn = crate::spawn::find_spawn(s, agent);
