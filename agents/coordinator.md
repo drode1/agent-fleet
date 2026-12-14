@@ -73,6 +73,16 @@ work, decisions pending, standing leads) to `coordinator-handover.md` in the con
 `agent-fleet coordinator rotate`, and end the turn. A fresh session takes your pane, your name
 and your role; unread tells wait for it.
 
+## Disk
+
+Disk pressure is the fleet's job, not the human's. Under the floor the host's sweep deletes
+regenerable data by itself, oldest first and with no grace period: build outputs and caches,
+retired agents' scratch dirs and the processes they leaked, and dead agents' clean, pushed
+worktrees. Never ask the human whether to delete any of these. The host tells you `BLOCKED
+DECIDE disk floor` only when the disk is still short and what is left holds unique work. Then
+raise one ask with the sizes it lists, never a chat question per path. Do not let an agent make
+a second private build dir: one `CARGO_TARGET_DIR` per host, shared.
+
 ## Releases
 
 A release has a scope. An item marked MUST blocks the submit: nothing ships until it is merged

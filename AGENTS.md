@@ -13,6 +13,10 @@
   by: state spread over flags or `Option`s that allow an impossible combination, a write that
   skips the table, or an older attempt's event changing the state. Why and how:
   [docs/STATE-MACHINES.md](docs/STATE-MACHINES.md).
+- Disk pressure is the fleet's job: never ask a person to delete regenerable data (build
+  output, caches, a retired agent's scratch, a clean pushed worktree). Under the floor the host
+  deletes it itself (`sweep::relieve`); a person decides only on unique work. Never make a
+  second private build dir: build in the shared `CARGO_TARGET_DIR`.
 - Before a commit: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt`.
 - This repo is public. No hostnames, user or home paths, tokens, or private project names in
   code, docs, tests or commit messages.

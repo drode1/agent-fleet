@@ -956,11 +956,28 @@ impl std::fmt::Display for OverLimits {
 
 impl std::error::Error for OverLimits {}
 
+/// What a spawn's own worktree and build take (#577): 3-5 GB a cargo target, measured.
+pub const SPAWN_DISK: u64 = 5_000_000_000;
+
 fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
-    state
-        .hosts
-        .get(host)
-        .map_or_else(Vec::new, |h| h.pressure(&cfg.limits()))
+    let Some(h) = state.hosts.get(host) else {
+        return Vec::new();
+    };
+    let limits = cfg.limits();
+    let mut out = h.pressure(&limits);
+    // A spawn that would take the host under its floor is refused like one already under it.
+    if h.disk_total > 0
+        && h.disk_free >= limits.min_disk_free
+        && h.disk_free < limits.min_disk_free.saturating_add(SPAWN_DISK)
+    {
+        out.push(format!(
+            "disk free {:.1} GB: a spawn's tree and build ({:.1} GB) would take it under the {:.1} GB floor",
+            h.disk_free as f64 / 1e9,
+            SPAWN_DISK as f64 / 1e9,
+            limits.min_disk_free as f64 / 1e9
+        ));
+    }
+    out
 }
 
 /// The host a spawn may use after machine pressure is applied. A strict host refuses; an open
@@ -1021,7 +1038,7 @@ fn choose_host(
         if h.machine.is_some() && !h.repos.iter().any(|r| r == repo) {
             continue;
         }
-        let pressure = h.pressure(&cfg.limits());
+        let pressure = host_pressure(cfg, state, &host);
         if !pressure.is_empty() {
             why.push(format!("{host} skipped: {}", pressure.join("; ")));
             continue;
@@ -4909,6 +4926,36 @@ host = [\"laptop\", \"backup\"]",
         assert!(
             e.contains("disk free 1.0 GB below 5.0 GB") && e.contains("/u/big 8.0 GB"),
             "{e}"
+        );
+
+        // Above the floor, but a spawn's own tree and build would take it under (#577).
+        s.hosts.insert("backup".into(), host(1.0, 8, 7_000_000_000));
+        let e = decide(
+            &strict,
+            &issue("x", &[]),
+            &Overrides::default(),
+            &s,
+            "laptop",
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            e.contains("disk free 7.0 GB: a spawn's tree and build (5.0 GB) would take it under the 5.0 GB floor"),
+            "{e}"
+        );
+
+        // A reroute holds an alternate to the same line: one a spawn would take under its
+        // floor is skipped, and the refusal says why.
+        s.hosts
+            .insert("laptop".into(), host(30.0, 8, 50_000_000_000));
+        let e = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap_err();
+        assert!(e.downcast_ref::<OverLimits>().is_some(), "{e:#}");
+        s.hosts
+            .insert("backup".into(), host(1.0, 8, 10_000_000_000));
+        let d = decide(&open, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(
+            d.host, "backup",
+            "exactly floor + a spawn's build is enough"
         );
 
         // Both limits are fleet.toml settings.

@@ -65,7 +65,8 @@ pub enum Event {
         at: DateTime<Utc>,
     },
     /// `after` is how long the tree must have been dead: the caller's policy, at least
-    /// `DEAD_AFTER` unless a successful retire of the owner is the proof (`reap_extras`).
+    /// `DEAD_AFTER` unless a successful retire of the owner is the proof (`reap_extras`), or
+    /// the tree's own filesystem is under the disk floor (`sweep::FLOOR_DOWN`, #577).
     RetireStart {
         by: String,
         at: DateTime<Utc>,
