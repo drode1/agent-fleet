@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::event::{
     ActorKind, AgentState, Body, COORDINATOR, Event, Known, Level, MergeRequested, MergeResult,
     MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit, RetireRequested,
-    RetireResult, SpawnQueued, SpawnRequested, SpawnResult, StuckCause, TYPE_VERSION, TaskState,
-    TreesRequested, TreesResult, UpdateResult, WorktreeProcs, WorktreeState,
+    RetireResult, SpawnQueued, SpawnRequested, SpawnResult, StuckCause, SweepResult, TYPE_VERSION,
+    TaskState, TreesRequested, TreesResult, UpdateResult, WorktreeProcs, WorktreeState,
 };
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -145,6 +145,9 @@ pub struct State {
     /// Self-update requests by their `update.requested` id, kept for 24 h.
     #[serde(default)]
     pub updates: BTreeMap<String, Update>,
+    /// Disk sweeps `agent-fleet sweep` asked for, by their `sweep.requested` id, kept for 24 h.
+    #[serde(default)]
+    pub disk_sweeps: BTreeMap<String, DiskSweep>,
     /// Agent programs outside herdr on each host, keyed `<host>:<pid>`.
     #[serde(default)]
     pub unmanaged: BTreeMap<String, Unmanaged>,
@@ -345,6 +348,20 @@ pub struct Update {
     pub host: Option<String>,
     /// Each host's answer, by host name.
     pub results: BTreeMap<String, UpdateResult>,
+}
+
+/// A `sweep.requested`, with each host's answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DiskSweep {
+    /// Who asked (the request's actor id).
+    pub by: String,
+    /// The request's `ts`; pruned `UPDATE_KEPT` after it.
+    pub since: DateTime<Utc>,
+    /// The one host it asks, or every host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Each host's answer, by host name.
+    pub results: BTreeMap<String, SweepResult>,
 }
 
 pub const UPDATE_KEPT: chrono::Duration = chrono::Duration::hours(24);
@@ -3157,6 +3174,26 @@ impl State {
                     u.results.entry(d.host.clone()).or_insert_with(|| d.clone());
                 }
             }
+            Known::SweepRequested(d) => {
+                self.disk_sweeps.insert(
+                    e.id.clone(),
+                    DiskSweep {
+                        by: e.actor.id.clone(),
+                        since: ts,
+                        host: d.host.clone(),
+                        results: BTreeMap::new(),
+                    },
+                );
+            }
+            // Only the host it names may answer for it, and only once.
+            Known::SweepResult(d) => {
+                if e.actor.id == format!("host:{}", d.host)
+                    && let Some(re) = &e.re
+                    && let Some(u) = self.disk_sweeps.get_mut(re)
+                {
+                    u.results.entry(d.host.clone()).or_insert_with(|| d.clone());
+                }
+            }
             // Only the rotating coordinator's own report counts.
             Known::RotateFailed(d) => {
                 if e.actor.id == d.agent {
@@ -3193,6 +3230,8 @@ impl State {
             .collect();
         self.updates
             .retain(|id, u| e.ts - u.since <= UPDATE_KEPT || keep.contains(id));
+        self.disk_sweeps
+            .retain(|_, u| e.ts - u.since <= UPDATE_KEPT);
         self.answers
             .retain(|_, a| e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT);
         self.withdrawn.retain(|_, w| e.ts - w.at <= ANSWER_KEPT);
@@ -8424,6 +8463,45 @@ mod tests {
         late.ts += UPDATE_KEPT + chrono::Duration::seconds(1);
         s.apply(&late.into_event());
         assert!(s.updates.is_empty(), "pruned a day after the request");
+    }
+
+    #[test]
+    fn a_disk_sweep_ask_is_answered_once_by_the_host_it_names_and_pruned_after_a_day() {
+        use crate::event::{SweepRequested, SweepResult};
+        let answer = |h: &str, r: &str| {
+            Known::SweepResult(SweepResult {
+                host: h.into(),
+                report: r.into(),
+            })
+        };
+        let req = by(
+            "agent:h/s/a",
+            Known::SweepRequested(SweepRequested {
+                host: Some("h1".into()),
+            }),
+        );
+        let id = req.id.clone();
+        let mut s = State::default();
+        s.apply(&req.into_event());
+        assert_eq!(s.disk_sweeps[&id].by, "agent:h/s/a");
+        assert_eq!(s.disk_sweeps[&id].host.as_deref(), Some("h1"));
+        let forged = by("host:h2", answer("h1", "bad")).re(&id);
+        s.apply(&forged.into_event());
+        assert!(
+            s.disk_sweeps[&id].results.is_empty(),
+            "another host may not answer for h1"
+        );
+        for r in ["freed 1.0 GB", "again"] {
+            s.apply(&by("host:h1", answer("h1", r)).re(&id).into_event());
+        }
+        assert_eq!(
+            s.disk_sweeps[&id].results["h1"].report, "freed 1.0 GB",
+            "first answer stands"
+        );
+        let mut late = by("host:h1", answer("h1", "x")).re("other");
+        late.ts += UPDATE_KEPT + chrono::Duration::seconds(1);
+        s.apply(&late.into_event());
+        assert!(s.disk_sweeps.is_empty(), "pruned a day after the request");
     }
 
     #[test]

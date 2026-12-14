@@ -304,6 +304,15 @@ pub struct SweepConfig {
     /// image is gone for good.
     #[serde(default)]
     pub docker_prune: bool,
+    /// How often the regular disk sweep runs (#226): `<n>d` or `<n>h`, at least 1h. Every
+    /// removal is proved however often it runs; the cost is a sweep's reads and its GitHub
+    /// lookups, one per proven detached tree whose HEAD no remote branch holds.
+    #[serde(default = "default_every")]
+    pub every: String,
+}
+
+fn default_every() -> String {
+    "3h".into()
 }
 
 fn default_target_cache_free_gb() -> f64 {
@@ -332,6 +341,7 @@ impl Default for SweepConfig {
             dead_tree_after: default_dead_tree_after(),
             detached_tree_globs: Vec::new(),
             docker_prune: false,
+            every: default_every(),
         }
     }
 }
@@ -357,6 +367,7 @@ impl SweepConfig {
             bail!("sweep.clean: no empty words");
         }
         self.dead_tree_after()?;
+        self.every()?;
         Ok(())
     }
 
@@ -380,6 +391,20 @@ impl SweepConfig {
     /// How long a dead agent's worktree must stand before the sweep may take it.
     pub fn dead_tree_after(&self) -> Result<std::time::Duration> {
         Self::age_of("dead_tree_after", &self.dead_tree_after)
+    }
+
+    /// The settings an asked sweep (`agent-fleet sweep`, #226) uses: stale target caches go
+    /// however much room the disk has; their age and in-use proofs stand.
+    pub fn asked(&self) -> Self {
+        Self {
+            target_cache_free_gb: f64::INFINITY,
+            ..self.clone()
+        }
+    }
+
+    /// The regular disk sweep's interval.
+    pub fn every(&self) -> Result<std::time::Duration> {
+        Self::age_of("every", &self.every)
     }
 
     pub fn max_age(&self) -> Result<std::time::Duration> {
@@ -1081,11 +1106,27 @@ digest_sec = 0
         assert_eq!(d, SweepConfig::default());
         assert_eq!(d.max_age().unwrap().as_secs(), 2 * 86_400);
         assert_eq!(d.dead_tree_after().unwrap().as_secs(), 6 * 3_600);
+        assert_eq!(d.every().unwrap().as_secs(), 3 * 3_600);
+        let asked = d.asked();
+        assert!(
+            asked.short_on_disk(u64::MAX, u64::MAX),
+            "an ask takes caches with room to spare"
+        );
+        assert_eq!(
+            asked.max_age().unwrap(),
+            d.max_age().unwrap(),
+            "the age proof stands"
+        );
         let put = |t: &str| std::fs::write(dir.path().join("fleet.toml"), t).unwrap();
         put(
             "[sweep]\ntarget_cache_free_gb = 30\ntarget_cache_max_age = \"12h\"\ntarget_cache_globs = [\"x-*\"]\n",
         );
         let c = sweep_config(dir.path()).unwrap();
+        put("[sweep]\nevery = \"1h\"\n");
+        assert_eq!(
+            sweep_config(dir.path()).unwrap().every().unwrap().as_secs(),
+            3_600
+        );
         assert_eq!(c.target_cache_free_gb, 30.0);
         assert_eq!(c.max_age().unwrap().as_secs(), 12 * 3_600);
         assert!(c.short_on_disk(29_999_999_999, 1), "just under 30 GB");
@@ -1101,6 +1142,8 @@ digest_sec = 0
             "target_cache_max_age = \"0d\"",
             "dead_tree_after = \"soon\"",
             "dead_tree_after = \"30m\"",
+            "every = \"30m\"",
+            "every = \"0h\"",
             "target_cache_globs = [\"*\"]",
             "target_cache_globs = [\"../x-*\"]",
             "detached_tree_globs = [\"*\"]",

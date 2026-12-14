@@ -312,6 +312,10 @@ pub enum Known {
     UpdateRequested(UpdateRequested),
     #[serde(rename = "update.result")]
     UpdateResult(UpdateResult),
+    #[serde(rename = "sweep.requested")]
+    SweepRequested(SweepRequested),
+    #[serde(rename = "sweep.result")]
+    SweepResult(SweepResult),
     #[serde(rename = "rotate.failed")]
     RotateFailed(RotateFailed),
 }
@@ -1321,6 +1325,25 @@ pub struct UpdateRequested {
     pub host: Option<String>,
 }
 
+/// `agent-fleet sweep` asks a host (or every host) to run its disk sweep now (#226): the same
+/// proofs as its own, with no pressure threshold. Only a host acts on it, for itself.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SweepRequested {
+    /// Only this host runs it. Absent: every host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+/// One host's answer to the `sweep.requested` named by `re`: its sweep's report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SweepResult {
+    pub host: String,
+    /// What it freed on each filesystem, what it removed and what it kept, and why.
+    pub report: String,
+}
+
 /// One host's answer to the `update.requested` named by `re`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -1409,6 +1432,8 @@ impl Known {
             Self::AgentSignal(_) => "agent.signal",
             Self::UpdateRequested(_) => "update.requested",
             Self::UpdateResult(_) => "update.result",
+            Self::SweepRequested(_) => "sweep.requested",
+            Self::SweepResult(_) => "sweep.result",
             Self::RotateFailed(_) => "rotate.failed",
         }
     }
@@ -1444,7 +1469,9 @@ impl Known {
             | Self::TreesResult(_)
             | Self::MergeResult(_)
             | Self::UpdateRequested(_)
-            | Self::UpdateResult(_) => &[Host],
+            | Self::UpdateResult(_)
+            | Self::SweepResult(_) => &[Host],
+            Self::SweepRequested(_) => &[Agent, Host, Human],
             Self::AskRaised(_)
             | Self::AskWithdrawn(_)
             | Self::Handoff(_)
@@ -1488,6 +1515,7 @@ impl Known {
                 | Self::TreesResult(_)
                 | Self::MergeResult(_)
                 | Self::UpdateResult(_)
+                | Self::SweepResult(_)
         )
     }
 }

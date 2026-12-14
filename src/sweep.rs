@@ -5,7 +5,7 @@
 //! connected repo's own `[sweep] clean` (#430): the repo vouches for its argv, the sweep only
 //! runs it under pressure, at most once an interval, and reports what it did.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -17,7 +17,7 @@ use crate::state::State;
 const FILE: &str = "agent-trees.json";
 /// The shortest gap between two sweeps that disk pressure triggers.
 const PRESSURE_EVERY: Duration = Duration::from_secs(30 * 60);
-const DAILY: Duration = Duration::from_secs(24 * 3600);
+pub(crate) const DAILY: Duration = Duration::from_secs(24 * 3600);
 /// An orphan tree must be untouched this long.
 const TREE_IDLE: Duration = Duration::from_secs(6 * 3600);
 /// An orphan cargo target must be older than this.
@@ -320,10 +320,14 @@ impl Schedule {
     }
 
     /// Whether a sweep is due at `now` (epoch seconds); the claim is saved under `dir`.
+    /// `asked`: `agent-fleet sweep` asked for one now, which waits for no timer (#226).
+    /// `every`: the machine's `[sweep] every`, the regular sweep's interval.
     pub fn due(
         &mut self,
         disk_pressure: bool,
         retired: Option<i64>,
+        asked: bool,
+        every: Duration,
         now: i64,
         dir: &Path,
     ) -> Option<&'static str> {
@@ -332,14 +336,16 @@ impl Schedule {
         // is due then, unless one already ran since (every sweep sets `daily`; #226).
         let ripe = retired.map(|r| r + TREE_IDLE.as_secs() as i64);
         let unswept = ripe.is_some_and(|r| now >= r && self.daily.is_none_or(|d| d < r));
-        let why = if disk_pressure && past(self.pressure, PRESSURE_EVERY) {
+        let why = if asked {
+            "asked"
+        } else if disk_pressure && past(self.pressure, PRESSURE_EVERY) {
             self.pressure = Some(now);
             "disk pressure"
         } else if unswept && past(self.retire, PRESSURE_EVERY) {
             self.retire = Some(now);
             "retire"
-        } else if past(self.daily, DAILY) {
-            "daily"
+        } else if past(self.daily, every) {
+            "interval"
         } else {
             return None;
         };
@@ -385,6 +391,29 @@ impl Report {
             && self.kept.is_empty()
             && self.ran.is_empty()
             && self.transcripts.count == 0
+    }
+
+    /// This report for a tell: each `kept` line only once per path and reason (`told` holds
+    /// the keys already said), so a sweep every few hours does not repeat an unchanged one;
+    /// removals and the rest stay. Also returns the keys of the kept lines it says.
+    pub fn untold(&self, told: &HashSet<String>) -> (Report, Vec<String>) {
+        let key = |p: &str, w: &str| format!("kept {p} {w}");
+        let kept: Vec<_> = self
+            .kept
+            .iter()
+            .filter(|(p, _, w)| !told.contains(&key(p, w)))
+            .cloned()
+            .collect();
+        let fresh = kept.iter().map(|(p, _, w)| key(p, w)).collect();
+        let r = Report {
+            freed: self.freed,
+            removed: self.removed.clone(),
+            kept,
+            ran: self.ran.clone(),
+            transcripts: self.transcripts.clone(),
+            short: self.short.clone(),
+        };
+        (r, fresh)
     }
 
     pub fn text(&self, why: &str) -> String {
@@ -788,6 +817,111 @@ pub fn short_filesystems(
         }
     }
     out
+}
+
+/// The `sweep.requested` asks this host runs now (#226): for it or for every host, unanswered
+/// by it and not already answered here (`sent`, ahead of the hub's state), at most an hour old,
+/// so a host that comes up late does not act on a stale one.
+pub fn asked_of(
+    s: &State,
+    me: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    sent: &HashSet<String>,
+) -> Vec<String> {
+    s.disk_sweeps
+        .iter()
+        .filter(|(id, a)| {
+            a.host.as_deref().is_none_or(|h| h == me)
+                && !a.results.contains_key(me)
+                && !sent.contains(*id)
+                && now - a.since <= chrono::Duration::hours(1)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// How long `agent-fleet sweep` waits for the hosts' answers: a sweep runs its GitHub lookups
+/// (20 s each at most) and its repos' and caches' walks first.
+pub const ASK_WAIT: Duration = Duration::from_secs(20 * 60);
+
+/// Follows the hub until each of `hosts` answered the `sweep.requested` `id`, handing each
+/// report to `on` once as it lands. Fails naming the hosts that did not answer within `limit`.
+pub async fn wait_asked<F, Fut>(
+    fetch: F,
+    id: &str,
+    hosts: &[String],
+    poll: Duration,
+    limit: Duration,
+    mut on: impl FnMut(&str, &str),
+) -> anyhow::Result<()>
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = anyhow::Result<State>>,
+{
+    let deadline = tokio::time::Instant::now() + limit;
+    let mut done = BTreeSet::new();
+    loop {
+        // A hub hiccup is retried until the deadline.
+        if let Ok(s) = fetch().await
+            && let Some(a) = s.disk_sweeps.get(id)
+        {
+            for h in hosts {
+                if let Some(r) = a.results.get(h)
+                    && done.insert(h.clone())
+                {
+                    on(h, &r.report);
+                }
+            }
+        }
+        if done.len() == hosts.len() {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            let silent: Vec<_> = hosts
+                .iter()
+                .filter(|h| !done.contains(*h))
+                .cloned()
+                .collect();
+            anyhow::bail!(
+                "no answer in {} min from {} (a host older than #226 ignores the ask)",
+                limit.as_secs() / 60,
+                silent.join(", ")
+            );
+        }
+        tokio::time::sleep(poll).await;
+    }
+}
+
+/// The bytes free on each filesystem under `roots`, one entry per device, named by its first
+/// root: `(root, device, free)`.
+pub fn free_by_fs(
+    roots: &[PathBuf],
+    fs: impl Fn(&Path) -> Option<(u64, u64, u64)>,
+) -> Vec<(PathBuf, u64, u64)> {
+    let mut seen = BTreeSet::new();
+    roots
+        .iter()
+        .filter_map(|r| fs(r).map(|(dev, free, _)| (r.clone(), dev, free)))
+        .filter(|(_, dev, _)| seen.insert(*dev))
+        .collect()
+}
+
+/// `free on <root>: <before> → <after> (+<gain>)`, in GB, for each filesystem read both times.
+pub fn free_lines(before: &[(PathBuf, u64, u64)], after: &[(PathBuf, u64, u64)]) -> Vec<String> {
+    let gb = |b: u64| b as f64 / 1e9;
+    before
+        .iter()
+        .filter_map(|(root, dev, b)| {
+            let (_, _, a) = after.iter().find(|(_, d, _)| d == dev)?;
+            Some(format!(
+                "free on {}: {:.1} GB → {:.1} GB ({:+.1})",
+                root.display(),
+                gb(*b),
+                gb(*a),
+                gb(*a) - gb(*b)
+            ))
+        })
+        .collect()
 }
 
 /// `short_filesystems`' `fs` on this machine: the device of `p`, and the bytes free and in all
@@ -1815,18 +1949,206 @@ mod tests {
     fn the_schedule_runs_on_pressure_every_30_minutes_and_daily_and_survives_a_restart() {
         let d = tmp("sched");
         let mut s = Schedule::default();
-        assert_eq!(s.due(false, None, 1000, &d), Some("daily"), "first scan");
-        assert_eq!(s.due(false, None, 1060, &d), None, "no pressure, no sweep");
-        assert_eq!(s.due(true, None, 1060, &d), Some("disk pressure"));
-        assert_eq!(s.due(true, None, 1660, &d), None, "inside 30 minutes");
-        assert_eq!(s.due(true, None, 1060 + 1800, &d), Some("disk pressure"));
+        assert_eq!(
+            s.due(false, None, false, DAILY, 1000, &d),
+            Some("interval"),
+            "first scan"
+        );
+        assert_eq!(
+            s.due(false, None, false, DAILY, 1060, &d),
+            None,
+            "no pressure, no sweep"
+        );
+        assert_eq!(
+            s.due(true, None, false, DAILY, 1060, &d),
+            Some("disk pressure")
+        );
+        assert_eq!(
+            s.due(true, None, false, DAILY, 1660, &d),
+            None,
+            "inside 30 minutes"
+        );
+        assert_eq!(
+            s.due(true, None, false, DAILY, 1060 + 1800, &d),
+            Some("disk pressure")
+        );
         let day = 1060 + 1800 + 24 * 3600;
-        assert_eq!(s.due(false, None, day, &d), Some("daily"));
+        assert_eq!(s.due(false, None, false, DAILY, day, &d), Some("interval"));
         let mut again = Schedule::load(&d);
         assert_eq!(
-            again.due(false, None, day + 60, &d),
+            again.due(false, None, false, DAILY, day + 60, &d),
             None,
             "a restart is not a daily sweep"
+        );
+    }
+
+    #[test]
+    fn a_host_runs_the_asks_for_it_or_every_host_it_has_not_answered_within_an_hour() {
+        use crate::event::SweepResult;
+        use crate::state::DiskSweep;
+        let now = chrono::Utc::now();
+        let ask = |host: Option<&str>, age: i64, answered: &[&str]| DiskSweep {
+            by: "agent:x/s/a".into(),
+            since: now - chrono::Duration::minutes(age),
+            host: host.map(str::to_string),
+            results: answered
+                .iter()
+                .map(|h| {
+                    let r = SweepResult {
+                        host: h.to_string(),
+                        report: String::new(),
+                    };
+                    (h.to_string(), r)
+                })
+                .collect(),
+        };
+        let mut s = State::default();
+        for (id, a) in [
+            ("all", ask(None, 1, &[])),
+            ("mine", ask(Some("h"), 1, &[])),
+            ("theirs", ask(Some("other"), 1, &[])),
+            ("done", ask(None, 1, &["h"])),
+            ("stale", ask(Some("h"), 61, &[])),
+            ("sent", ask(Some("h"), 1, &[])),
+        ] {
+            s.disk_sweeps.insert(id.into(), a);
+        }
+        let sent: HashSet<String> = ["sent".to_string()].into();
+        assert_eq!(asked_of(&s, "h", now, &sent), ["all", "mine"]);
+    }
+
+    #[tokio::test]
+    async fn the_asker_prints_each_hosts_report_as_it_lands_and_names_the_silent_ones() {
+        use crate::event::SweepResult;
+        use crate::state::DiskSweep;
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let fetch = || {
+            let n = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move {
+                let mut s = State::default();
+                let mut a = DiskSweep {
+                    by: "host:me".into(),
+                    since: chrono::Utc::now(),
+                    host: None,
+                    results: BTreeMap::new(),
+                };
+                if n >= 1 {
+                    let r = SweepResult {
+                        host: "h1".into(),
+                        report: "disk sweep (asked): freed 2.0 GB".into(),
+                    };
+                    a.results.insert("h1".into(), r);
+                }
+                s.disk_sweeps.insert("id".into(), a);
+                Ok(s)
+            }
+        };
+        let mut got = Vec::new();
+        let hosts = ["h1".to_string(), "h2".to_string()];
+        let poll = Duration::from_millis(5);
+        let e = wait_asked(
+            fetch,
+            "id",
+            &hosts,
+            poll,
+            Duration::from_millis(60),
+            |h, r| got.push(format!("{h}: {r}")),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(got, ["h1: disk sweep (asked): freed 2.0 GB"], "once each");
+        assert!(format!("{e:#}").contains("h2"), "{e:#}");
+        let one = ["h1".to_string()];
+        let mut n = 0;
+        wait_asked(fetch, "id", &one, poll, Duration::from_secs(5), |_, _| {
+            n += 1
+        })
+        .await
+        .unwrap();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn a_tell_repeats_no_kept_line_but_says_every_removal() {
+        let mut rep = Report::default();
+        rep.removed.push("/t/a (1.0 GB)".into());
+        rep.kept.push(("/t/b".into(), 5, "dirty".into()));
+        rep.kept.push(("/t/c".into(), 5, "in use".into()));
+        let (tell, fresh) = rep.untold(&HashSet::new());
+        assert_eq!(tell.kept.len(), 2);
+        let told: HashSet<String> = fresh.into_iter().collect();
+        let mut again = Report::default();
+        again.kept.push(("/t/b".into(), 5, "dirty".into()));
+        again.kept.push(("/t/c".into(), 5, "held by pid 7".into()));
+        let (tell, fresh) = again.untold(&told);
+        assert_eq!(
+            tell.kept,
+            [("/t/c".to_string(), 5, "held by pid 7".to_string())],
+            "a new reason is news"
+        );
+        assert_eq!(fresh.len(), 1);
+        let (tell, _) = rep.untold(&told);
+        assert!(
+            !tell.empty() && tell.kept.is_empty(),
+            "the removal is still said"
+        );
+    }
+
+    #[test]
+    fn free_space_is_read_once_per_filesystem_and_said_before_and_after() {
+        let roots: Vec<PathBuf> = ["/home/u", "/tmp", "/var/tmp", "/gone"]
+            .map(PathBuf::from)
+            .into();
+        let at = |free_tmp: u64| {
+            move |p: &Path| match p.to_str()? {
+                "/home/u" => Some((1, 10_000_000_000, 100_000_000_000)),
+                "/tmp" | "/var/tmp" => Some((2, free_tmp, 80_000_000_000)),
+                _ => None,
+            }
+        };
+        let before = free_by_fs(&roots, at(1_000_000_000));
+        assert_eq!(
+            before,
+            [
+                (PathBuf::from("/home/u"), 1, 10_000_000_000),
+                (PathBuf::from("/tmp"), 2, 1_000_000_000)
+            ]
+        );
+        let after = free_by_fs(&roots, at(4_250_000_000));
+        assert_eq!(
+            free_lines(&before, &after),
+            [
+                "free on /home/u: 10.0 GB → 10.0 GB (+0.0)",
+                "free on /tmp: 1.0 GB → 4.2 GB (+3.2)"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_interval_is_the_machines_and_an_ask_runs_now_whatever_the_timers_say() {
+        let d = tmp("sched-every");
+        let every = Duration::from_secs(3 * 3600);
+        let mut s = Schedule::default();
+        assert_eq!(s.due(false, None, false, every, 1000, &d), Some("interval"));
+        assert_eq!(
+            s.due(false, None, false, every, 1000 + 3 * 3600 - 60, &d),
+            None
+        );
+        assert_eq!(
+            s.due(false, None, false, every, 1000 + 3 * 3600, &d),
+            Some("interval")
+        );
+        let t = 1000 + 3 * 3600;
+        assert_eq!(s.due(false, None, true, every, t + 60, &d), Some("asked"));
+        assert_eq!(
+            s.due(true, None, true, every, t + 120, &d),
+            Some("asked"),
+            "no 30-minute wait"
+        );
+        assert_eq!(
+            s.due(false, None, false, every, t + 180, &d),
+            None,
+            "an ask counts as the interval's sweep"
         );
     }
 
@@ -1835,31 +2157,37 @@ mod tests {
         let d = tmp("sched-retire");
         let idle = TREE_IDLE.as_secs() as i64;
         let mut s = Schedule::default();
-        assert_eq!(s.due(false, None, 1000, &d), Some("daily"));
+        assert_eq!(s.due(false, None, false, DAILY, 1000, &d), Some("interval"));
         assert_eq!(
-            s.due(false, Some(1050), 1060, &d),
+            s.due(false, Some(1050), false, DAILY, 1060, &d),
             None,
             "its trees are too new"
         );
-        assert_eq!(s.due(false, Some(1050), 1050 + idle, &d), Some("retire"));
         assert_eq!(
-            s.due(false, Some(1050), 1110 + idle, &d),
+            s.due(false, Some(1050), false, DAILY, 1050 + idle, &d),
+            Some("retire")
+        );
+        assert_eq!(
+            s.due(false, Some(1050), false, DAILY, 1110 + idle, &d),
             None,
             "that retire is swept"
         );
         assert_eq!(
-            s.due(false, Some(1100), 1200 + idle, &d),
+            s.due(false, Some(1100), false, DAILY, 1200 + idle, &d),
             None,
             "inside 30 minutes"
         );
         assert_eq!(
-            s.due(false, Some(1100), 1050 + idle + 1800, &d),
+            s.due(false, Some(1100), false, DAILY, 1050 + idle + 1800, &d),
             Some("retire")
         );
         let mut swept = Schedule::default();
-        assert_eq!(swept.due(false, None, 5000 + idle, &d), Some("daily"));
         assert_eq!(
-            swept.due(false, Some(5000), 5060 + idle, &d),
+            swept.due(false, None, false, DAILY, 5000 + idle, &d),
+            Some("interval")
+        );
+        assert_eq!(
+            swept.due(false, Some(5000), false, DAILY, 5060 + idle, &d),
             None,
             "a sweep ran after its trees could be idle"
         );
@@ -2721,7 +3049,10 @@ mod tests {
     fn the_last_report_is_kept_beside_the_schedule_and_an_old_file_still_loads() {
         let d = tmp("t28note");
         let mut s = Schedule::default();
-        assert_eq!(s.due(true, None, 1000, &d), Some("disk pressure"));
+        assert_eq!(
+            s.due(true, None, false, DAILY, 1000, &d),
+            Some("disk pressure")
+        );
         s.note("disk sweep (x): freed 1.0 GB".into(), &d);
         let mut again = Schedule::load(&d);
         assert_eq!(
@@ -2729,14 +3060,14 @@ mod tests {
             Some("disk sweep (x): freed 1.0 GB")
         );
         assert_eq!(
-            again.due(true, None, 1060, &d),
+            again.due(true, None, false, DAILY, 1060, &d),
             None,
             "the note kept the times"
         );
         std::fs::write(d.join(LAST), r#"{"pressure":1000,"daily":1000}"#).unwrap();
         let mut old = Schedule::load(&d);
         assert_eq!(
-            old.due(true, None, 1060, &d),
+            old.due(true, None, false, DAILY, 1060, &d),
             None,
             "a file without `report` keeps its times"
         );

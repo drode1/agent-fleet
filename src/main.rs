@@ -156,6 +156,15 @@ enum Cmd {
     /// restarts when the pulled commits change the binary, and prints the commit each one then
     /// runs. A dirty clone or one not on `main` refuses.
     SelfUpdate,
+    /// Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as
+    /// its own, past its timers and pressure triggers (stale target caches go even with room;
+    /// Docker prune and repo cleans keep their gates), and prints its report: the space freed
+    /// on each filesystem, what it removed, and what it kept and why.
+    Sweep {
+        /// Only this host.
+        #[arg(long)]
+        host: Option<String>,
+    },
     /// The agent-fleet instances on this machine and the hub each one uses.
     Instances,
     /// Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir
@@ -2085,6 +2094,43 @@ async fn main() -> Result<()> {
                 eprintln!("\nWARNING: {}: {w}", ctx.host_name());
             }
             waited?;
+        }
+        Cmd::Sweep { host } => {
+            let s = ctx.client()?.state().await?;
+            // Up = a `host.health` in the last 3 minutes, as for `self-update`.
+            let up: Vec<String> = s
+                .hosts
+                .iter()
+                .filter(|(_, h)| now - h.ts < chrono::Duration::minutes(3))
+                .map(|(name, _)| name.clone())
+                .collect();
+            let hosts = match &host {
+                Some(h) if up.contains(h) => vec![h.clone()],
+                Some(h) => bail!("host {h} has not reported in the last 3 minutes"),
+                None if up.is_empty() => bail!("no host has reported in the last 3 minutes"),
+                None => up,
+            };
+            // Any agent may ask; a shell outside a pane asks as this machine's host.
+            let by = match ctx.me().await {
+                Ok(a) => a,
+                Err(_) => Actor {
+                    kind: ActorKind::Host,
+                    id: format!("host:{}", ctx.host_name()),
+                },
+            };
+            let body = Known::SweepRequested(crate::event::SweepRequested { host: host.clone() });
+            let id = ctx.write(Envelope::new(by, &ctx.cli.project, body)).await?;
+            eprintln!("asked {}; waiting for the sweep", hosts.join(", "));
+            let client = ctx.client()?;
+            crate::sweep::wait_asked(
+                || client.state(),
+                &id,
+                &hosts,
+                std::time::Duration::from_secs(2),
+                crate::sweep::ASK_WAIT,
+                |h, r| println!("== {h}\n{r}\n"),
+            )
+            .await?;
         }
         Cmd::Digest => {
             let state = ctx.client()?.state().await?;

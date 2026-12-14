@@ -36,6 +36,11 @@ pub fn config_dir(
 /// The per-uid scratch root claude names its per-directory scratch dirs under:
 /// `/tmp/claude-<uid>`.
 pub fn scratch_root() -> PathBuf {
+    if cfg!(test) {
+        // A test's sweep never reads, much less removes, the real scratchpads.
+        return std::env::temp_dir()
+            .join(format!("agent-fleet-scratch-test-{}", std::process::id()));
+    }
     // SAFETY: getuid only reads the process's real user id.
     PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }))
 }
@@ -205,7 +210,7 @@ pub fn project_dirs_here<'a>(
 }
 
 /// What a transcript sweep removed: folder count and bytes freed.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Swept {
     pub count: usize,
     pub bytes: u64,

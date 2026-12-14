@@ -1991,6 +1991,38 @@
             }
           ]
         },
+        "SweepRequested": {
+          "additionalProperties": false,
+          "description": "`agent-fleet sweep` asks a host (or every host) to run its disk sweep now (#226): the same\nproofs as its own, with no pressure threshold. Only a host acts on it, for itself.",
+          "properties": {
+            "host": {
+              "description": "Only this host runs it. Absent: every host.",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "SweepResult": {
+          "additionalProperties": false,
+          "description": "One host's answer to the `sweep.requested` named by `re`: its sweep's report.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "report": {
+              "description": "What it freed on each filesystem, what it removed and what it kept, and why.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "report"
+          ],
+          "type": "object"
+        },
         "TaskAssigned": {
           "additionalProperties": false,
           "properties": {
@@ -3249,6 +3281,38 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/SweepRequested"
+            },
+            "type": {
+              "const": "sweep.requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/SweepResult"
+            },
+            "type": {
+              "const": "sweep.result",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/RotateFailed"
             },
             "type": {
@@ -3703,6 +3767,40 @@
           },
           "required": [
             "sampled_at"
+          ],
+          "type": "object"
+        },
+        "DiskSweep": {
+          "description": "A `sweep.requested`, with each host's answer.",
+          "properties": {
+            "by": {
+              "description": "Who asked (the request's actor id).",
+              "type": "string"
+            },
+            "host": {
+              "description": "The one host it asks, or every host.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "results": {
+              "additionalProperties": {
+                "$ref": "#/$defs/SweepResult"
+              },
+              "description": "Each host's answer, by host name.",
+              "type": "object"
+            },
+            "since": {
+              "description": "The request's `ts`; pruned `UPDATE_KEPT` after it.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "since",
+            "results"
           ],
           "type": "object"
         },
@@ -5262,6 +5360,24 @@
           ],
           "type": "object"
         },
+        "SweepResult": {
+          "additionalProperties": false,
+          "description": "One host's answer to the `sweep.requested` named by `re`: its sweep's report.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "report": {
+              "description": "What it freed on each filesystem, what it removed and what it kept, and why.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "report"
+          ],
+          "type": "object"
+        },
         "Task": {
           "properties": {
             "assigned_at": {
@@ -5905,6 +6021,14 @@
           },
           "default": {},
           "description": "Relayed tells folded into a coordinator digest, by their own `msg.sent` id, until the\ndigest is read or handed over as a dead letter.",
+          "type": "object"
+        },
+        "disk_sweeps": {
+          "additionalProperties": {
+            "$ref": "#/$defs/DiskSweep"
+          },
+          "default": {},
+          "description": "Disk sweeps `agent-fleet sweep` asked for, by their `sweep.requested` id, kept for 24 h.",
           "type": "object"
         },
         "done_prs": {
