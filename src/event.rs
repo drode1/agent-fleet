@@ -268,6 +268,8 @@ pub enum Known {
     Handoff(Handoff),
     #[serde(rename = "spawn.requested")]
     SpawnRequested(Box<SpawnRequested>),
+    #[serde(rename = "spawn.started")]
+    SpawnStarted(SpawnStarted),
     #[serde(rename = "spawn.result")]
     SpawnResult(SpawnResult),
     #[serde(rename = "spawn.queued")]
@@ -1151,6 +1153,16 @@ pub struct SpawnResult {
     pub error: Option<String>,
 }
 
+/// The host began the `spawn.requested` named by `re` and will run it. Written before the host
+/// touches a worktree, pane or agent, so a restarted host can tell a spawn its old run began
+/// from one nobody started (#503). `run` names the host process that began it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnStarted {
+    pub agent: String,
+    pub run: String,
+}
+
 /// A spawn refused because its host is over its load, disk, memory or swap limit, kept for the
 /// host it was asked on to start once the limits allow (`queued::serve`). The actor is the
 /// requester: the start is written as it, and its lead hears of one that cannot start.
@@ -1415,6 +1427,7 @@ impl Known {
             Self::MsgRead(_) => "msg.read",
             Self::Handoff(_) => "handoff",
             Self::SpawnRequested(_) => "spawn.requested",
+            Self::SpawnStarted(_) => "spawn.started",
             Self::SpawnResult(_) => "spawn.result",
             Self::SpawnQueued(_) => "spawn.queued",
             Self::SpawnUnqueued(_) => "spawn.unqueued",
@@ -1469,6 +1482,7 @@ impl Known {
             | Self::ProcessHung(_)
             | Self::AgentStuck(_) => &[Host],
             Self::MsgDelivered(_)
+            | Self::SpawnStarted(_)
             | Self::SpawnResult(_)
             | Self::RetireResult(_)
             | Self::TreesResult(_)
@@ -1514,6 +1528,7 @@ impl Known {
                 | Self::AskWithdrawn(_)
                 | Self::MsgDelivered(_)
                 | Self::MsgRead(_)
+                | Self::SpawnStarted(_)
                 | Self::SpawnResult(_)
                 | Self::SpawnUnqueued(_)
                 | Self::RetireResult(_)
@@ -1663,6 +1678,7 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
             .chain(s.replaces.iter())
             .chain([&s.agent])
             .collect(),
+        Known::SpawnStarted(s) => vec![&s.agent],
         Known::SpawnResult(r) => vec![&r.agent],
         Known::AgentStuck(s) => vec![&s.agent],
         Known::ProcessHung(h) => h.agent.iter().collect(),

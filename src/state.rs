@@ -105,6 +105,9 @@ pub struct State {
     /// Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.
     #[serde(default)]
     pub spawns: BTreeMap<String, Spawn>,
+    /// The `spawn.started` of each spawn its host began, by the request id; pruned with it (#503).
+    #[serde(default)]
+    pub spawn_started: BTreeMap<String, SpawnStart>,
     /// Spawns refused for machine pressure and waiting to start, by their `spawn.queued` id.
     #[serde(default)]
     pub queued: BTreeMap<String, Queued>,
@@ -755,6 +758,52 @@ pub struct Spawn {
     /// The answering event's `ts`; finished spawns are pruned 24 h after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered: Option<DateTime<Utc>>,
+}
+
+/// The `answered` error of a spawn that ran out of time before its host began it.
+pub const SPAWN_EXPIRED: &str = "expired";
+
+/// Where a spawn request stands (#503). Never stored beside the record it describes: `State::
+/// spawn_phase` derives it from the answer and the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnPhase {
+    Requested,
+    Running,
+    Up,
+    Failed,
+    Expired,
+}
+
+/// What a writer tries to do to a spawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnStep {
+    Start,
+    Ok,
+    Fail,
+    Expire,
+}
+
+/// The spawn transition table. A pair it does not list is refused; no side effects.
+pub fn spawn_next(from: SpawnPhase, step: SpawnStep) -> Option<SpawnPhase> {
+    use SpawnPhase as P;
+    use SpawnStep as T;
+    match (from, step) {
+        (P::Requested, T::Start) => Some(P::Running),
+        (P::Requested | P::Running, T::Ok) => Some(P::Up),
+        (P::Requested | P::Running, T::Fail) => Some(P::Failed),
+        (P::Requested | P::Running, T::Expire) => Some(P::Expired),
+        // The pane came up after all: a correction, not a second answer.
+        (P::Failed | P::Expired, T::Ok) => Some(P::Up),
+        _ => None,
+    }
+}
+
+/// When a host began a spawn: the `spawn.started` that named it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SpawnStart {
+    /// The host process that began it.
+    pub run: String,
+    pub at: DateTime<Utc>,
 }
 
 /// A `retire.requested` and the `retire.result` that answered it.
@@ -3029,13 +3078,42 @@ impl State {
                     self.hung.remove(&key);
                 }
             }
-            // Only the host it names may answer, once, for the agent it asked for (#503).
-            Known::SpawnResult(d) => {
+            // Only the host it names may start its spawn, for the agent it asked for, before
+            // an answer (#503).
+            Known::SpawnStarted(d) => {
                 if let Some(re) = &e.re
+                    && self.spawns.get(re).is_some_and(|s| {
+                        e.actor.id == format!("host:{}", s.request.host)
+                            && d.agent == s.request.agent
+                    })
+                    && spawn_next(self.spawn_phase(re), SpawnStep::Start).is_some()
+                {
+                    self.spawn_started.insert(
+                        re.clone(),
+                        SpawnStart {
+                            run: d.run.clone(),
+                            at: ts,
+                        },
+                    );
+                }
+            }
+            // Only the host it names may answer, for the agent it asked for, and only where the
+            // spawn table lists the move (#503).
+            Known::SpawnResult(d) => {
+                let step = if d.ok {
+                    SpawnStep::Ok
+                } else if d.error.as_deref() == Some(SPAWN_EXPIRED) {
+                    SpawnStep::Expire
+                } else {
+                    SpawnStep::Fail
+                };
+                if let Some(re) = &e.re
+                    && self.spawns.get(re).is_some_and(|s| {
+                        e.actor.id == format!("host:{}", s.request.host)
+                            && d.agent == s.request.agent
+                    })
+                    && spawn_next(self.spawn_phase(re), step).is_some()
                     && let Some(s) = self.spawns.get_mut(re)
-                    && s.result.is_none()
-                    && e.actor.id == format!("host:{}", s.request.host)
-                    && d.agent == s.request.agent
                 {
                     if d.ok {
                         self.spawned.insert(s.request.agent.clone());
@@ -3254,6 +3332,8 @@ impl State {
                 || left.contains_key(&s.request.agent)
                 || e.ts - s.answered.unwrap_or(s.since) <= SPAWN_KEPT
         });
+        self.spawn_started
+            .retain(|id, _| self.spawns.contains_key(id));
     }
 
     /// The (repo, worktree, issue) to retire when `agent`'s last pane on `host` closes: the worktree of
@@ -3288,6 +3368,20 @@ impl State {
         });
         (made && !held).then(|| (mine.request.repo.clone(), tree, mine.request.issue))
     }
+    /// Where the spawn `id` stands, read from its answer and its start (#503).
+    pub fn spawn_phase(&self, id: &str) -> SpawnPhase {
+        let Some(s) = self.spawns.get(id) else {
+            return SpawnPhase::Requested;
+        };
+        match &s.result {
+            Some(r) if r.ok => SpawnPhase::Up,
+            Some(r) if r.error.as_deref() == Some(SPAWN_EXPIRED) => SpawnPhase::Expired,
+            Some(_) => SpawnPhase::Failed,
+            None if self.spawn_started.contains_key(id) => SpawnPhase::Running,
+            None => SpawnPhase::Requested,
+        }
+    }
+
     /// The worktree the fleet assigned each agent at spawn on `host`, by agent id: the host's
     /// `spawn.result`, never where the agent's pane stands now (`usage.cwd` follows a `cd`).
     /// Exact rule: among the spawns of an agent that is up (in `agents`) on `host`, drop any the
@@ -3556,6 +3650,164 @@ mod tests {
 
     fn agent_ev(body: Known) -> Envelope<Known> {
         ev(ActorKind::Agent, body).task("task:p/1")
+    }
+
+    #[test]
+    fn the_spawn_table_moves_only_along_its_listed_edges() {
+        use SpawnPhase as P;
+        use SpawnStep as T;
+        let phases = [P::Requested, P::Running, P::Up, P::Failed, P::Expired];
+        let steps = [T::Start, T::Ok, T::Fail, T::Expire];
+        let legal = [
+            (P::Requested, T::Start, P::Running),
+            (P::Requested, T::Ok, P::Up),
+            (P::Requested, T::Fail, P::Failed),
+            (P::Requested, T::Expire, P::Expired),
+            (P::Running, T::Ok, P::Up),
+            (P::Running, T::Fail, P::Failed),
+            (P::Running, T::Expire, P::Expired),
+            // A pane that came up after its request failed or expired is a correction.
+            (P::Failed, T::Ok, P::Up),
+            (P::Expired, T::Ok, P::Up),
+        ];
+        for from in phases {
+            for step in steps {
+                let want = legal
+                    .iter()
+                    .find(|(f, s, _)| *f == from && *s == step)
+                    .map(|(_, _, to)| *to);
+                assert_eq!(spawn_next(from, step), want, "{from:?} + {step:?}");
+            }
+        }
+    }
+
+    /// The `spawn.requested` for `dv-1` on host `h`, asked by an agent, and its id.
+    fn spawn_asked() -> (Event, String) {
+        let request: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "dv-1", "agent": "agent:h/s/dv-1", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        }))
+        .unwrap();
+        let req = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(request))).into_event();
+        (req.clone(), req.id)
+    }
+
+    fn spawn_answer(host: &str, re: &str, result: SpawnResult) -> Event {
+        let mut e = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: format!("host:{host}"),
+            },
+            "p",
+            Known::SpawnResult(result),
+        );
+        e.re = Some(re.into());
+        e.into_event()
+    }
+
+    fn spawn_started(host: &str, re: &str, run: &str) -> Event {
+        let mut e = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: format!("host:{host}"),
+            },
+            "p",
+            Known::SpawnStarted(SpawnStarted {
+                agent: "agent:h/s/dv-1".into(),
+                run: run.into(),
+            }),
+        );
+        e.re = Some(re.into());
+        e.into_event()
+    }
+
+    fn spawn_ok(pane: &str) -> SpawnResult {
+        SpawnResult {
+            agent: "agent:h/s/dv-1".into(),
+            ok: true,
+            pane: Some(pane.into()),
+            worktree: Some("/w".into()),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn a_started_spawn_answered_ok_by_its_host_is_up() {
+        let (req, re) = spawn_asked();
+        let events = [
+            req,
+            spawn_started("h", &re, "run1"),
+            spawn_answer("h", &re, spawn_ok("p1")),
+        ];
+        let s = State::fold(&events);
+        assert_eq!(s.spawn_phase(&re), SpawnPhase::Up);
+        assert_eq!(s.spawn_started[&re].run, "run1");
+        assert!(s.spawned.contains("agent:h/s/dv-1"));
+    }
+
+    #[test]
+    fn a_start_from_another_host_or_after_the_answer_is_refused() {
+        let (req, re) = spawn_asked();
+        let other = State::fold(&[req.clone(), spawn_started("other", &re, "r")]);
+        assert!(
+            other.spawn_started.is_empty(),
+            "only the named host starts it"
+        );
+        let late = State::fold(&[
+            req,
+            spawn_answer("h", &re, spawn_ok("p1")),
+            spawn_started("h", &re, "r"),
+        ]);
+        assert!(
+            late.spawn_started.is_empty(),
+            "a late start of an answered spawn"
+        );
+    }
+
+    #[test]
+    fn a_result_from_another_host_or_a_second_ok_on_up_is_refused() {
+        let (req, re) = spawn_asked();
+        let other = State::fold(&[req.clone(), spawn_answer("other", &re, spawn_ok("p0"))]);
+        assert_eq!(other.spawn_phase(&re), SpawnPhase::Requested);
+        let twice = State::fold(&[
+            req,
+            spawn_answer("h", &re, spawn_ok("p1")),
+            spawn_answer("h", &re, spawn_ok("p2")),
+        ]);
+        assert_eq!(
+            twice.spawns[&re].result.as_ref().unwrap().pane.as_deref(),
+            Some("p1")
+        );
+    }
+
+    #[test]
+    fn an_ok_after_the_spawn_expired_corrects_it_to_up() {
+        let (req, re) = spawn_asked();
+        let expired = SpawnResult {
+            agent: "agent:h/s/dv-1".into(),
+            ok: false,
+            pane: None,
+            worktree: None,
+            error: Some(SPAWN_EXPIRED.into()),
+        };
+        let s = State::fold(&[
+            req,
+            spawn_answer("h", &re, expired),
+            spawn_answer("h", &re, spawn_ok("p1")),
+        ]);
+        assert_eq!(s.spawn_phase(&re), SpawnPhase::Up);
+        assert!(
+            s.spawned.contains("agent:h/s/dv-1"),
+            "the correction counts as spawned"
+        );
+    }
+
+    #[test]
+    fn a_spawn_that_was_never_started_still_takes_its_answer() {
+        // Logs written before the started event have no `spawn.started`.
+        let (req, re) = spawn_asked();
+        let s = State::fold(&[req, spawn_answer("h", &re, spawn_ok("p1"))]);
+        assert_eq!(s.spawn_phase(&re), SpawnPhase::Up);
     }
 
     #[test]

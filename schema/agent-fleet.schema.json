@@ -1916,6 +1916,23 @@
           ],
           "type": "object"
         },
+        "SpawnStarted": {
+          "additionalProperties": false,
+          "description": "The host began the `spawn.requested` named by `re` and will run it. Written before the host\ntouches a worktree, pane or agent, so a restarted host can tell a spawn its old run began\nfrom one nobody started (#503). `run` names the host process that began it.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            },
+            "run": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent",
+            "run"
+          ],
+          "type": "object"
+        },
         "SpawnUnqueued": {
           "additionalProperties": false,
           "description": "The `spawn.queued` named by `re` leaves the queue.",
@@ -2924,6 +2941,22 @@
             },
             "type": {
               "const": "spawn.requested",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/SpawnStarted"
+            },
+            "type": {
+              "const": "spawn.started",
               "type": "string"
             }
           },
@@ -5294,6 +5327,24 @@
           ],
           "type": "object"
         },
+        "SpawnStart": {
+          "description": "When a host began a spawn: the `spawn.started` that named it.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "run": {
+              "description": "The host process that began it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "run",
+            "at"
+          ],
+          "type": "object"
+        },
         "Stuck": {
           "description": "An agent's current stuck record: the latest `agent.stuck` with a cause.",
           "properties": {
@@ -6310,6 +6361,14 @@
           },
           "default": {},
           "description": "The latest `agent.signal` per agent, keyed by agent id; cleared when a `prompt` or\n`turn_end` signal opens a new episode, and when the agent turns `working` or goes down.",
+          "type": "object"
+        },
+        "spawn_started": {
+          "additionalProperties": {
+            "$ref": "#/$defs/SpawnStart"
+          },
+          "default": {},
+          "description": "The `spawn.started` of each spawn its host began, by the request id; pruned with it (#503).",
           "type": "object"
         },
         "spawned": {

@@ -720,13 +720,13 @@ async fn tick<I: Io>(io: &I, c: &Ctx<'_>, seen: &mut Seen) {
                 "agent-fleet host: update.result for {id} not written; the restarted host answers it"
             );
         }
-        // A spawn or handoff cut off by the exit would be run again from scratch.
+        // A spawn cut off by the exit is answered "host restarted" and not run again.
         io.drain();
         let deadline = tokio::time::Instant::now() + c.drain_max;
         while io.busy() {
             if tokio::time::Instant::now() >= deadline {
                 let text = format!(
-                    "{}: self-update restarts this host after {} min with work still running: {}. It runs again from scratch.",
+                    "{}: self-update restarts this host after {} min with work still running: {}. A spawn cut off by it is answered \"host restarted\" and must be re-requested; its worktree may stay.",
                     c.me,
                     c.drain_max.as_secs() / 60,
                     io.busy_work().join(", ")
@@ -1484,7 +1484,7 @@ chmod +x "$root/bin/agent-fleet"
         assert_eq!(log.last().unwrap(), "exit 75");
         let warn = log.iter().find(|l| l.starts_with("warn ")).expect("told");
         assert!(
-            warn.contains("spawn of agent:h/s/x") && warn.contains("from scratch"),
+            warn.contains("spawn of agent:h/s/x") && warn.contains("host restarted"),
             "{warn}"
         );
     }
