@@ -125,7 +125,7 @@ pub fn tree_owner(s: &State, dir_name: &str) -> Option<String> {
         .map(|sp| sp.request.agent.as_str())
         .chain(s.spawned.iter().map(String::as_str))
         .chain(s.agents.keys().map(String::as_str))
-        .chain(s.gone.keys().map(String::as_str))
+        .chain(s.agents.away_ids().map(String::as_str))
         .collect();
     let mut claim = ids
         .into_iter()
@@ -846,7 +846,7 @@ pub(crate) mod tests {
         }
         // The same short name on two hosts: neither owns what it claims.
         s.spawned.insert("agent:a/s/r-2000".into());
-        s.gone.insert("agent:b/s/r-2000".into(), Utc::now());
+        s.agents.insert_away("agent:b/s/r-2000".into(), Utc::now());
         let owner = |dir: &str| tree_owner(&s, dir);
         for (dir, want) in [
             ("dv-1050-check", Some("agent:a/s/dv-1050")),

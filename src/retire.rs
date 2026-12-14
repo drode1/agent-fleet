@@ -1821,9 +1821,9 @@ async fn try_path(h: &PathArgs<'_>, up: Option<(&Unrecorded, Option<&Path>)>) ->
     let marked = crate::scan::marked_agent(&wt);
     let dead = |s: &crate::state::Spawn| {
         h.state
-            .gone
-            .get(&s.request.agent)
-            .is_some_and(|t| *t >= s.answered.unwrap_or(s.since))
+            .agents
+                        .away_since(&s.request.agent)
+                        .is_some_and(|t| t >= s.answered.unwrap_or(s.since))
     };
     if let Some(s) = h.state.spawns.values().find(|s| match &s.result {
         None => {
@@ -3679,7 +3679,7 @@ mod tests {
                     answered: None,
                 },
             );
-            s.gone.insert("agent:h/s/dv-9".into(), chrono::Utc::now());
+            s.agents.insert_away("agent:h/s/dv-9".into(), chrono::Utc::now());
             let done = run_path(&PathArgs {
                 state: &s,
                 wt: f.wt(),
@@ -3725,7 +3725,7 @@ mod tests {
                 answered: None,
             },
         );
-        s.gone.insert(
+        s.agents.insert_away(
             "agent:h/s/dv-9".into(),
             chrono::Utc::now() - chrono::Duration::hours(1),
         );

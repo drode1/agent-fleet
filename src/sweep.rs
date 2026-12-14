@@ -130,7 +130,7 @@ fn up_since(
                         .or(sp.result.as_ref().filter(|r| r.ok).map(|_| sp.since))
                 })
                 .max()?;
-            (up, s.gone.get(agent).copied().unwrap_or(now))
+            (up, s.agents.away_since(agent).unwrap_or(now))
         }
     };
     (up <= down).then_some((up, down))
@@ -183,7 +183,7 @@ pub fn claim(
     let dir = Path::new(tree).file_name()?.to_str()?;
     let mut ids: BTreeSet<&str> = BTreeSet::new();
     ids.extend(s.agents.keys().map(String::as_str));
-    ids.extend(s.gone.keys().map(String::as_str));
+    ids.extend(s.agents.away_ids().map(String::as_str));
     ids.extend(s.spawns.values().map(|sp| sp.request.agent.as_str()));
     let mut claimant = None;
     for id in ids
@@ -262,7 +262,7 @@ fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> boo
             && r.result.as_ref().is_some_and(|x| x.ok)
             && since.is_none_or(|t| r.since >= t)
     }) || (spawn.is_some_and(|sp| sp.result.is_some())
-        && s.gone.get(agent).is_some_and(|t| now - *t >= DOWN_FOR))
+        && s.agents.away_since(agent).is_some_and(|t| now - t >= DOWN_FOR))
 }
 
 const LAST: &str = "sweep-last.json";
@@ -1479,7 +1479,7 @@ pub fn dead_for(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> O
     }
     let spawn = crate::spawn::find_spawn(s, agent);
     let last = [
-        s.gone.get(agent).copied(),
+        s.agents.away_since(agent),
         spawn
             .and_then(|sp| sp.answered)
             .or(spawn.map(|sp| sp.since)),
@@ -1835,8 +1835,7 @@ mod tests {
         let mut sp = spawn_of("agent:h/s/x-1", now - chrono::Duration::hours(2));
         sp.answered = Some(now - chrono::Duration::hours(2));
         s.spawns.insert("p".into(), sp);
-        s.gone
-            .insert("agent:h/s/x-1".into(), now + chrono::Duration::hours(1));
+        s.agents.insert_away("agent:h/s/x-1".into(), now + chrono::Duration::hours(1));
         assert_eq!(
             claim(&s, "h", &dir, None, now).as_deref(),
             Some("agent:h/s/x-1"),
@@ -1870,8 +1869,7 @@ mod tests {
         let mut sp = spawn_of("agent:h/s/x-1", now + chrono::Duration::hours(2));
         sp.answered = Some(now + chrono::Duration::hours(2));
         s.spawns.insert("p".into(), sp);
-        s.gone
-            .insert("agent:h/s/x-1".into(), now + chrono::Duration::hours(3));
+        s.agents.insert_away("agent:h/s/x-1".into(), now + chrono::Duration::hours(3));
         assert_eq!(claim(&s, "h", &t, None, now), None, "long before the spawn");
         let s = State::default();
         assert_eq!(
@@ -2850,7 +2848,7 @@ mod tests {
         respawn.spawns.insert("p".into(), sp);
         assert!(!retired(&respawn, a), "spawn in flight");
         let mut down = State::default();
-        down.gone.insert(a.into(), chrono::Utc::now());
+        down.agents.insert_away(a.into(), chrono::Utc::now());
         assert!(!retired(&down, a), "down, no spawn record");
         down.spawns
             .insert("p".into(), crate::cache::tests::spawn(a, "h", true));
@@ -2861,7 +2859,7 @@ mod tests {
             "down for hours with an answered spawn"
         );
         let mut open = State::default();
-        open.gone.insert(a.into(), chrono::Utc::now());
+        open.agents.insert_away(a.into(), chrono::Utc::now());
         let mut sp = crate::cache::tests::spawn(a, "h", true);
         sp.result = None;
         open.spawns.insert("p".into(), sp);
@@ -3621,7 +3619,7 @@ mod tests {
             .insert("e0".into(), spawn_of(a, now - chrono::Duration::hours(7)));
         assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 7 * 3600);
         // A later activity — a `gone` more recent than the request — is what counts.
-        s.gone.insert(a.into(), now - chrono::Duration::hours(2));
+        s.agents.insert_away(a.into(), now - chrono::Duration::hours(2));
         assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 2 * 3600);
         // A respawn already requested: it may come back, it is not dead-yet.
         s.spawns.insert(

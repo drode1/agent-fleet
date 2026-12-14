@@ -3037,7 +3037,7 @@ impl Host {
             .await;
         }
         // After every pane is up: a domain lead listed after the pane hears it too.
-        let was_up: HashSet<String> = known.agents.into_keys().collect();
+        let was_up: HashSet<String> = known.agents.keys().cloned().collect();
         for a in entries.iter().filter(|a| a["agent"].is_null()) {
             let pane = a["pane_id"].as_str().unwrap_or_default();
             self.at_shell(pane, a, &was_up).await;
@@ -3533,6 +3533,7 @@ impl Host {
                 // No process tree: where the agent works still places it in a worktree.
                 if cwd.is_some() {
                     self.publish(self.presence(Known::AgentUsage(AgentUsage {
+                        session: self.session_of(&agent),
                         agent,
                         rss_kb: None,
                         cpu_pct: None,
@@ -3556,6 +3557,7 @@ impl Host {
             };
             sampled.insert(agent.clone());
             self.publish(self.presence(Known::AgentUsage(AgentUsage {
+                session: self.session_of(&agent),
                 agent,
                 rss_kb: Some(rss_kb),
                 cpu_pct: Some(cpu_pct),

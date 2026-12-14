@@ -683,7 +683,7 @@ pub fn escalate<'a>(s: &'a State, id: &str) -> Option<&'a str> {
     // log never saw up is still addressed, so its tells wait for it.
     let dead = |l: &str| {
         !s.agents.contains_key(l)
-            && (s.gone.contains_key(l)
+            && (s.agents.away_since(l).is_some()
                 || s.retires
                     .values()
                     .any(|r| r.request.agent == l && r.result.as_ref().is_some_and(|x| x.ok)))
@@ -1840,6 +1840,7 @@ mod tests {
             .insert(b.into(), agent(AgentState::Working, t0, "/elsewhere", 0, 0));
         let usage = |cwd: &str| {
             Known::AgentUsage(crate::event::AgentUsage {
+                session: None,
                 agent: b.into(),
                 rss_kb: None,
                 cpu_pct: None,
@@ -1852,6 +1853,7 @@ mod tests {
         s.apply(&at(
             104,
             Known::AgentUsage(crate::event::AgentUsage {
+                session: None,
                 agent: b.into(),
                 rss_kb: None,
                 cpu_pct: None,
@@ -1868,6 +1870,7 @@ mod tests {
         s.apply(&at(
             105,
             Known::AgentUsage(crate::event::AgentUsage {
+                session: None,
                 agent: b.into(),
                 rss_kb: None,
                 cpu_pct: None,
@@ -3013,14 +3016,14 @@ mod tests {
         // a transient owner down inside the grace still covers: a restart or a reboot
         // gap proves nothing
         s.agents.remove("agent:h/s/gate");
-        s.gone.insert(
+        s.agents.insert_away(
             "agent:h/s/gate".into(),
             now - crate::state::KEEP_DOWN_GRACE / 2,
         );
         assert!(crate::ui::ps(&s, now, &Default::default()).contains("KEPT"));
         // past the grace the keep lapses: ORPHAN returns with the kill lines, and `ps`
         // drops the KEPT line
-        s.gone.insert(
+        s.agents.insert_away(
             "agent:h/s/gate".into(),
             now - crate::state::KEEP_DOWN_GRACE - Duration::minutes(1),
         );

@@ -795,13 +795,15 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
     let at = app.at();
     match (app.tab, c) {
         (Tab::Agents, 't') => {
-            if let Some(agent) = app.state.agents.keys().nth(at) {
+            let agent = app.state.agents.keys().nth(at).cloned();
+            if let Some(agent) = agent {
                 app.mode = Mode::Input(Input::Tell(agent.clone()), String::new());
             }
         }
         (Tab::Agents, 'R' | 'H') => {
-            if let Some(agent) = app.state.agents.keys().nth(at) {
-                let a = short(agent);
+            let agent = app.state.agents.keys().nth(at).cloned();
+            if let Some(agent) = agent {
+                let a = short(&agent);
                 command(
                     app,
                     &if c == 'R' {

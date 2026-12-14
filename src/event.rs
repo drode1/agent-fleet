@@ -381,6 +381,29 @@ pub struct AgentRenamed {
     pub rule: String,
 }
 
+/// The reasons the host writes on `agent.down`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Down {
+    /// The program exited; its pane and shell stay.
+    Left,
+    PaneClosed,
+    WorkspaceClosed,
+    GoneFromHerdr,
+    AdoptedAs(String),
+}
+
+impl std::fmt::Display for Down {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Down::Left => f.write_str("agent left the pane"),
+            Down::PaneClosed => f.write_str("pane closed"),
+            Down::WorkspaceClosed => f.write_str("workspace closed"),
+            Down::GoneFromHerdr => f.write_str("gone from herdr"),
+            Down::AdoptedAs(name) => write!(f, "adopted as {name}"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentDown {
@@ -512,6 +535,9 @@ pub struct AgentUsage {
     /// Where the agent works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// The session (`agent.up` id) the sample is of; the fold refuses another one's (#502).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// An agent's declared level and the lead it reports to. Without `level` the agent's role is

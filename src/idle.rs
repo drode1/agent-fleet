@@ -363,7 +363,7 @@ mod tests {
         let root = "agent:h/s/root";
         let lead = s.agents["agent:h/s/lead"].clone();
         s.agents.remove("agent:h/s/lead");
-        s.gone.insert("agent:h/s/lead".into(), t0());
+        s.agents.insert_away("agent:h/s/lead".into(), t0());
         let ring_to = |s: &State| match &acts(s, 30, Config::default())[..] {
             [(_, Act::Ring { to, .. })] => Some(to.clone()),
             [] => None,
