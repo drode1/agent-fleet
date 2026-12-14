@@ -224,10 +224,10 @@ pub fn has_pending_tick(s: &crate::state::State) -> bool {
     let Some(root) = s.coordinator() else {
         return false;
     };
-    s.msgs
+    s.msgs()
         .values()
         .any(|m| m.reference == TICK_REF && s.recipient(&m.to) == Some(root))
-        || s.unread
+        || s.unread()
             .values()
             .any(|u| u.msg.reference == TICK_REF && s.recipient(&u.msg.to) == Some(root))
 }
@@ -449,16 +449,16 @@ mod tests {
     #[test]
     fn the_tick_snapshot_is_only_host_pressure_and_quota_exhaustion() {
         let mut s = base_state();
-        s.msgs.insert(
+        s.mail.insert(
             "m1".into(),
-            Msg {
+            crate::tell::Mail::sent(Msg {
                 from: "agent:h/s/worker".into(),
                 to: "coordinator".into(),
                 kind: "READY".into(),
                 reference: "owner/repo#1".into(),
                 text: "ready".into(),
                 since: at(),
-            },
+            }),
         );
         let got = snap(&s);
         assert_eq!(got.entries.len(), 1, "{got:?}");
@@ -533,19 +533,19 @@ mod tests {
     fn a_pending_tick_counts_undelivered_unread_and_dead_lettered_wakes() {
         let mut s = base_state();
         for (id, kind) in [("plain", TICK_KIND), ("dead", crate::state::DEADLETTER)] {
-            s.msgs.insert(
+            s.mail.insert(
                 id.into(),
-                Msg {
+                crate::tell::Mail::sent(Msg {
                     from: "host:h".into(),
                     to: "coordinator".into(),
                     kind: kind.into(),
                     reference: TICK_REF.into(),
                     text: "wake".into(),
                     since: at(),
-                },
+                }),
             );
             assert!(has_pending_tick(&s), "{kind}");
-            s.msgs.remove(id);
+            s.mail.remove(id);
         }
         assert!(!has_pending_tick(&s));
     }

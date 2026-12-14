@@ -705,7 +705,7 @@ async fn board_page() -> Response {
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
             (header::CACHE_CONTROL, "no-store"),
         ],
-        include_str!("board.html"),
+        BOARD,
     )
         .into_response()
 }
@@ -882,8 +882,21 @@ async fn stream(AxState(hub): AxState<Shared>, Query(q): Query<Cursor>) -> Respo
         .into_response()
 }
 
+const BOARD: &str = include_str!("board.html");
+
 #[cfg(test)]
 mod tests {
+    /// #504: the board reads the maps `/state` serves; a removed one throws on every render.
+    #[test]
+    fn the_board_reads_tells_from_the_mail_map() {
+        let state = serde_json::to_value(crate::state::State::default()).unwrap();
+        assert!(state.get("mail").is_some());
+        for gone in ["s.msgs", "s.unread", "s.digested", "s.read["] {
+            assert!(!super::BOARD.contains(gone), "{gone}");
+        }
+        assert!(super::BOARD.contains("s.mail"));
+    }
+
     #[tokio::test]
     async fn a_file_replaced_again_while_it_was_being_checked_is_checked_again_before_the_exec() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1776,7 +1789,8 @@ mod tests {
 
         h.answer(&ask, "b", false).unwrap();
         assert!(h.state.asks.is_empty());
-        let (mid, m) = h.state.msgs.iter().next().expect("a doorbell is queued");
+        let msgs = h.state.msgs();
+        let (mid, m) = msgs.iter().next().expect("a doorbell is queued");
         assert_eq!(
             (m.to.as_str(), m.kind.as_str(), m.text.as_str()),
             (lead, "ANSWER", "b")
@@ -1797,6 +1811,7 @@ mod tests {
                 rung: None,
                 attempts: None,
                 ack: false,
+                session: None,
             }),
         )
         .re(mid.clone());
@@ -1816,7 +1831,8 @@ mod tests {
         let a = &h.state.answers[&ask];
         assert!(a.approve);
         assert_eq!(a.approves.as_deref(), Some("which one?"));
-        let m = h.state.msgs.values().next().unwrap();
+        let msgs = h.state.msgs();
+        let m = msgs.values().next().unwrap();
         assert_eq!(m.kind, "APPROVED");
     }
 
@@ -1828,7 +1844,7 @@ mod tests {
             h.answer(&ask, "a", false),
             Err(Reject::Forbidden(_))
         ));
-        assert!(h.state.msgs.is_empty() && h.state.answers.is_empty());
+        assert!(h.state.msgs().is_empty() && h.state.answers.is_empty());
 
         let ask = lead_asks(&mut h, "agent:h/s/lead", Level::ImplementationLead);
         assert!(matches!(

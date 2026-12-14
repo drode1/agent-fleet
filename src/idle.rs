@@ -206,9 +206,9 @@ pub fn due(
         // An earlier ring still queued or unread already says it: no identical copy that would
         // expire into its own DEADLETTER (#269). A HELD with new text is news.
         let pending = s
-            .msgs
+            .msgs()
             .values()
-            .chain(s.unread.values().map(|u| &u.msg))
+            .chain(s.unread().values().map(|u| &u.msg))
             .any(|m| {
                 m.to == to
                     && m.kind == kind
@@ -339,20 +339,20 @@ mod tests {
         spawned(&mut s, "agent:h/s/a");
         s.idle_rung
             .insert("agent:h/s/a".into(), t0() + Duration::minutes(20));
-        s.msgs.insert(
+        s.mail.insert(
             "m1".into(),
-            crate::state::Msg {
+            crate::tell::Mail::sent(crate::state::Msg {
                 from: "host:h".into(),
                 to: "agent:h/s/lead".into(),
                 kind: "IDLE".into(),
                 reference: "agent:h/s/a".into(),
                 text: "a 20m: no report".into(),
                 since: t0() + Duration::minutes(20),
-            },
+            }),
         );
         // Twelve hours of gaps, and still only the queued copy (#269).
         assert!(acts(&s, 12 * 60, Config::default()).is_empty());
-        s.msgs.clear();
+        s.mail.clear();
         assert_eq!(acts(&s, 12 * 60, Config::default()).len(), 1);
     }
 

@@ -536,6 +536,7 @@ mod tests {
                 rung: Some(s(8)),
                 attempts: Some(2),
                 ack: false,
+                session: None,
             }))
             .re(&m1.id),
             s(10),

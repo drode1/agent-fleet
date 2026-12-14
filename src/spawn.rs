@@ -9350,10 +9350,10 @@ profile = "devin"
         a.since = now - chrono::Duration::minutes(1);
         a.finished = Some(now - chrono::Duration::minutes(1));
         a.worked = Some(now - chrono::Duration::minutes(1));
-        s.unread.insert(
+        s.mail.insert(
             "ask".into(),
-            crate::state::Unread {
-                msg: crate::state::Msg {
+            crate::tell::Mail::delivered(
+                crate::state::Msg {
                     from: "agent:h/s/lead".into(),
                     to: "agent:h/s/a".into(),
                     kind: "ASK".into(),
@@ -9361,9 +9361,9 @@ profile = "devin"
                     text: "status?".into(),
                     since: now - chrono::Duration::minutes(20),
                 },
-                delivered: now - chrono::Duration::minutes(1),
-                rings: 3,
-            },
+                now - chrono::Duration::minutes(1),
+                3,
+            ),
         );
         // A claude pane takes rings mid-turn (queued input): rings piled up while it worked
         // prove nothing until it has sat stopped `stall_min` itself.
@@ -9435,7 +9435,8 @@ profile = "devin"
         .await;
         assert_eq!(msgs(&host).len(), 1, "one push per unread episode");
         // Read: not stalled any more (a `done` agent with nothing unread is parked).
-        s.unread.clear();
+        s.mail
+            .retain(|_, m| !matches!(m.state(), crate::tell::MailState::Delivered { .. }));
         s.agents.get_mut("agent:h/s/a").unwrap().since = now - chrono::Duration::minutes(30);
         assert!(
             crate::doctor::deaf(
@@ -10216,6 +10217,7 @@ profile = "devin"
                 rung: None,
                 attempts: None,
                 ack: false,
+                session: None,
             }),
         )
         .re(&send.id)

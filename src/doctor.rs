@@ -1462,7 +1462,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     // oldest, and what the recipient is doing. A recipient that is not up has no host to ring
     // it; `tell` refuses such a recipient.
     let mut waiting: BTreeMap<&str, (usize, DateTime<Utc>)> = BTreeMap::new();
-    for m in s.msgs.values().filter(|m| now - m.since >= UNDELIVERED) {
+    for m in s.msgs().values().filter(|m| now - m.since >= UNDELIVERED) {
         let Some(r) = s.recipient(&m.to).filter(|r| s.agents.contains_key(*r)) else {
             continue;
         };
@@ -3964,13 +3964,19 @@ mod tests {
         let mut s = State::default();
         s.agents
             .insert(id.into(), agent(AgentState::Working, now, "/w/a", 0, 0));
-        s.msgs
-            .insert("m1".into(), msg(now - UNDELIVERED + Duration::minutes(1)));
+        s.mail.insert(
+            "m1".into(),
+            crate::tell::Mail::sent(msg(now - UNDELIVERED + Duration::minutes(1))),
+        );
         assert_eq!(kinds(&findings(&s, now)), [], "fresh tell is not late yet");
-        s.msgs
-            .insert("m2".into(), msg(now - UNDELIVERED - Duration::minutes(3)));
-        s.msgs
-            .insert("m3".into(), msg(now - UNDELIVERED - Duration::minutes(1)));
+        s.mail.insert(
+            "m2".into(),
+            crate::tell::Mail::sent(msg(now - UNDELIVERED - Duration::minutes(3))),
+        );
+        s.mail.insert(
+            "m3".into(),
+            crate::tell::Mail::sent(msg(now - UNDELIVERED - Duration::minutes(1))),
+        );
         let f = findings(&s, now);
         assert_eq!(
             kinds(&f),
@@ -4004,16 +4010,16 @@ mod tests {
             },
         );
         for (k, to) in [("m1", "coordinator"), ("m2", id)] {
-            s.msgs.insert(
+            s.mail.insert(
                 k.into(),
-                Msg {
+                crate::tell::Mail::sent(Msg {
                     from: "agent:h/s/x".into(),
                     to: to.into(),
                     kind: "OK".into(),
                     reference: "r".into(),
                     text: "t".into(),
                     since: now - UNDELIVERED - Duration::minutes(1),
-                },
+                }),
             );
         }
         assert_eq!(s.pending_for(id).0, 2);

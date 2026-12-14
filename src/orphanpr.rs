@@ -585,7 +585,9 @@ pub fn root_of(s: &crate::state::State) -> Option<String> {
 
 /// A message to `root` about `key` is still pending (delivery removes it from the state).
 pub fn already_told(s: &crate::state::State, root: &str, key: &str) -> bool {
-    s.msgs.values().any(|m| m.to == root && m.reference == key)
+    s.msgs()
+        .values()
+        .any(|m| m.to == root && m.reference == key)
 }
 
 #[cfg(test)]
@@ -827,16 +829,16 @@ mod tests {
     #[test]
     fn a_pending_tell_blocks_a_re_tell_even_past_a_week() {
         let mut s = with_root();
-        s.msgs.insert(
+        s.mail.insert(
             "m".into(),
-            crate::state::Msg {
+            crate::tell::Mail::sent(crate::state::Msg {
                 from: "x".into(),
                 to: "agent:h/s/root".into(),
                 kind: "orphan-pr".into(),
                 reference: "o/r#2".into(),
                 text: "t".into(),
                 since: now(),
-            },
+            }),
         );
         let old = [told("o/r#2", now() - Duration::days(9))];
         assert!(
@@ -1150,16 +1152,16 @@ esac
         );
         assert_eq!(root_of(&s).as_deref(), Some("agent:h/s/root"));
         assert!(!already_told(&s, "agent:h/s/root", "o/r#1"));
-        s.msgs.insert(
+        s.mail.insert(
             "m1".into(),
-            Msg {
+            crate::tell::Mail::sent(Msg {
                 from: "x".into(),
                 to: "agent:h/s/root".into(),
                 kind: "orphan-pr".into(),
                 reference: "o/r#1".into(),
                 text: "t".into(),
                 since: now(),
-            },
+            }),
         );
         assert!(already_told(&s, "agent:h/s/root", "o/r#1"));
         assert!(!already_told(&s, "agent:h/s/root", "o/r#2"));

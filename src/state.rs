@@ -1,5 +1,6 @@
 //! `state = fold(events)`. Pure: no I/O, no clock.
 
+use crate::tell::{Mail, MailEvent, MailState};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{DateTime, Utc};
@@ -41,7 +42,8 @@ pub struct State {
     #[serde(default)]
     pub withdrawn: BTreeMap<String, Withdrawn>,
     /// Undelivered doorbells by the id of their `msg.sent`.
-    pub msgs: BTreeMap<String, Msg>,
+    /// Required: an older hub's `/state` must fail to parse, not read as an empty inbox.
+    pub mail: BTreeMap<String, Mail>,
     /// Each agent's open `BLOCKED`/`QUESTION` to its lead, until answered (see `Waiting`).
     #[serde(default)]
     pub waiting: BTreeMap<String, Waiting>,
@@ -73,20 +75,10 @@ pub struct State {
     /// unchanged one. Gone once the agent works, changes state, goes down or is rung `IDLE`.
     #[serde(default)]
     pub held_streak: BTreeMap<String, (String, u32)>,
-    /// Delivered doorbells their recipient has not read (`msg.read`) yet: retransmitted until it does.
-    #[serde(default)]
-    pub unread: BTreeMap<String, Unread>,
-    /// Relayed tells folded into a coordinator digest, by their own `msg.sent` id, until the
-    /// digest is read or handed over as a dead letter.
-    #[serde(default)]
-    pub digested: BTreeMap<String, Digested>,
     /// When each agent that is not up went down (`agent.down`), kept 24 h: a tell to it goes to
     /// the coordinator `GONE_AFTER` later, never on a listing flap.
     #[serde(default)]
     pub gone: BTreeMap<String, DateTime<Utc>>,
-    /// Read doorbells by the id of their `msg.sent`, kept for 24 h after the read.
-    #[serde(default)]
-    pub read: BTreeMap<String, Read>,
     /// Tells handed back to their sender as `UNREAD` (`escalations`), kept while they are queued.
     #[serde(default)]
     pub escalated: BTreeSet<String>,
@@ -910,37 +902,14 @@ fn clear_asks(
     held_streak.remove(agent);
 }
 
-/// A delivered doorbell not read yet.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Unread {
-    #[serde(flatten)]
-    pub msg: Msg,
+/// A delivered doorbell not read yet, as `State::unread` lists it.
+#[derive(Debug, Clone, Copy)]
+pub struct Unread<'a> {
+    pub msg: &'a Msg,
     /// The last delivery's `ts`: the retransmit clock starts here.
     pub delivered: DateTime<Utc>,
     /// Deliveries so far, the first one included.
     pub rings: u32,
-}
-
-/// A relayed tell represented by a coordinator digest. It stays here, rather than in `msgs` or
-/// `unread`, so the recipient sees and acks the digest alone while the sender's own tell still
-/// turns `read` when the digest is read.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Digested {
-    #[serde(flatten)]
-    pub msg: Msg,
-    /// The digest's `msg.sent` id.
-    pub digest: String,
-}
-
-/// A doorbell its recipient read.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct Read {
-    pub from: String,
-    pub to: String,
-    /// The reader: the agent the message reached.
-    pub by: String,
-    pub since: DateTime<Utc>,
-    pub at: DateTime<Utc>,
 }
 
 /// Where a doorbell is, as its sender sees it.
@@ -950,6 +919,9 @@ pub enum MailStatus {
     Sent,
     Delivered,
     Read,
+    #[serde(rename = "dead-lettered")]
+    DeadLettered,
+    Dropped,
 }
 
 /// A read doorbell is kept this long after the read, for its sender to see.
@@ -1051,18 +1023,74 @@ pub(crate) fn agent_host(id: &str) -> Option<&str> {
 }
 
 impl State {
+    /// Tells not rung yet, by id.
+    // ponytail: built per call, the fleet holds tens of tells; index by state if it grows.
+    pub fn msgs(&self) -> BTreeMap<String, &Msg> {
+        self.mail
+            .iter()
+            .filter(|(_, m)| *m.state() == MailState::Sent)
+            .map(|(id, m)| (id.clone(), &m.msg))
+            .collect()
+    }
+
+    /// Tells rung and not read, by id.
+    pub fn unread(&self) -> BTreeMap<String, Unread<'_>> {
+        self.mail
+            .iter()
+            .filter_map(|(id, m)| match *m.state() {
+                MailState::Delivered { at, rings } => Some((
+                    id.clone(),
+                    Unread {
+                        msg: &m.msg,
+                        delivered: at,
+                        rings,
+                    },
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The last ring of the tell `id`, or of the digest standing for it.
+    pub fn delivered_at(&self, id: &str) -> Option<DateTime<Utc>> {
+        match self.mail.get(id)?.state() {
+            MailState::Delivered { at, .. } => Some(*at),
+            MailState::Digested { digest } => self.delivered_at(digest),
+            _ => None,
+        }
+    }
+
+    /// Every tell still on its way (`Mail::queued`), by id.
+    pub fn queued(&self) -> impl Iterator<Item = (&String, &Mail)> {
+        self.mail.iter().filter(|(_, m)| m.queued())
+    }
+
+    /// The one writer of a tell's state: `false` when there is no such tell or the table
+    /// refuses the move.
+    fn move_mail(&mut self, id: &str, event: MailEvent) -> bool {
+        self.mail.get_mut(id).is_some_and(|m| m.apply(event))
+    }
+
+    /// The tells the digest `digest` stands for.
+    fn batched(&self, digest: &str) -> Vec<String> {
+        self.mail
+            .iter()
+            .filter(|(_, m)| matches!(m.state(), MailState::Digested { digest: d } if d == digest))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     /// Tells `host` must hand to the coordinator now, as `(id, dead letter)`: unread (delivered or
     /// not) `MSG_EXPIRE` after the send, or to an agent down (`agent.down`) for `GONE_AFTER`. The
     /// recipient's host hands them over; an expired one also the coordinator's host, for a
     /// recipient whose host is gone (both write the same event). A tell to a role nobody holds waits.
     pub fn dead_letters(&self, host: &str, now: DateTime<Utc>) -> Vec<(String, MsgSent)> {
-        self.msgs
-            .iter()
-            .chain(self.unread.iter().map(|(id, u)| (id, &u.msg)))
-            .filter(|(_, m)| m.kind != DEADLETTER)
-            .filter_map(|(id, m)| {
+        self.queued()
+            .filter(|(_, m)| m.msg.kind != DEADLETTER)
+            .filter_map(|(id, mail)| {
+                let m = &mail.msg;
                 // An undelivered stale report goes in the digest (`report_digest`) instead.
-                if self.msgs.contains_key(id) && m.stale(now).is_some() {
+                if *mail.state() == MailState::Sent && m.stale(now).is_some() {
                     return None;
                 }
                 let to = self.recipient(&m.to)?;
@@ -1134,14 +1162,11 @@ impl State {
         type Group<'a> = (String, Vec<(&'a String, &'a Msg)>);
         let mut groups: BTreeMap<(&str, &str), Group> = BTreeMap::new();
         for (id, m, delivered) in self
-            .msgs
-            .iter()
-            .map(|(id, m)| (id, m, None))
-            .chain(
-                self.unread
-                    .iter()
-                    .map(|(id, u)| (id, &u.msg, Some(u.delivered))),
-            )
+            .queued()
+            .map(|(id, m)| match *m.state() {
+                MailState::Delivered { at, .. } => (id, &m.msg, Some(at)),
+                _ => (id, &m.msg, None),
+            })
             .filter(|(id, m, _)| {
                 !self.escalated.contains(*id)
                     && ![DEADLETTER, UNREAD].contains(&m.kind.as_str())
@@ -1250,8 +1275,8 @@ impl State {
     /// agent had a ring and the retransmit wait to read it and did not (#348). Status reports,
     /// informational tells, `DEADLETTER`/`UNREAD` and its own tells never count.
     pub fn unheeded(&self, id: &str, now: DateTime<Utc>, min: chrono::Duration) -> Option<&Msg> {
-        self.unread
-            .values()
+        self.unread()
+            .into_values()
             .filter(|u| {
                 u.rings >= 2
                     && now - u.msg.since >= min
@@ -1262,7 +1287,7 @@ impl State {
                     && !INFORMATIONAL_KINDS.contains(&u.msg.kind.as_str())
                     && !u.msg.expired(now)
             })
-            .map(|u| &u.msg)
+            .map(|u| u.msg)
             .min_by_key(|m| m.since)
     }
 
@@ -1312,9 +1337,8 @@ impl State {
             return plan;
         }
         let mut batch: Vec<(&String, &Msg)> = self
-            .msgs
-            .iter()
-            .chain(self.unread.iter().map(|(id, u)| (id, &u.msg)))
+            .queued()
+            .map(|(id, m)| (id, &m.msg))
             .filter(|(_, m)| {
                 self.recipient(&m.to) == Some(root)
                     && self.tell_digestible(m)
@@ -1366,8 +1390,10 @@ impl State {
     /// A long absence costs the coordinator one message per sweep, never one per report.
     pub fn report_digest(&self, host: &str, now: DateTime<Utc>) -> Option<(Vec<String>, MsgSent)> {
         let mut stale: Vec<(&String, &Msg)> = self
-            .msgs
+            .mail
             .iter()
+            .filter(|(_, m)| *m.state() == MailState::Sent)
+            .map(|(id, m)| (id, &m.msg))
             .filter(|(_, m)| m.stale(now).is_some())
             .filter(|(_, m)| {
                 // As `dead_letters`: the recipient's host, and for an expired one the coordinator's.
@@ -1417,9 +1443,8 @@ impl State {
     pub fn unread_for(&self, me: &str, now: DateTime<Utc>) -> Vec<(&String, &Msg)> {
         let mine = |m: &Msg| m.to == me || self.recipient(&m.to) == Some(me);
         let mut v: Vec<_> = self
-            .msgs
-            .iter()
-            .chain(self.unread.iter().map(|(id, u)| (id, &u.msg)))
+            .queued()
+            .map(|(id, m)| (id, &m.msg))
             .filter(|(_, m)| mine(m) && m.stale(now).is_none() && !m.expired(now))
             .collect();
         v.sort_by_key(|(id, m)| (m.since, *id));
@@ -1429,35 +1454,25 @@ impl State {
     /// Tells `me` sent that the state still holds, oldest first, with where each is.
     pub fn outbox(&self, me: &str) -> Vec<(&String, &str, DateTime<Utc>, MailStatus)> {
         let mut v: Vec<_> = self
-            .msgs
+            .mail
             .iter()
-            .filter(|(_, m)| m.from == me)
-            .map(|(id, m)| (id, m.to.as_str(), m.since, MailStatus::Sent))
-            .chain(
-                self.unread
-                    .iter()
-                    .filter(|(_, u)| u.msg.from == me)
-                    .map(|(id, u)| (id, u.msg.to.as_str(), u.msg.since, MailStatus::Delivered)),
-            )
-            .chain(
-                self.digested
-                    .iter()
-                    .filter(|(_, x)| x.msg.from == me)
-                    .map(|(id, x)| {
-                        let status = if self.unread.contains_key(&x.digest) {
-                            MailStatus::Delivered
-                        } else {
-                            MailStatus::Sent
-                        };
-                        (id, x.msg.to.as_str(), x.msg.since, status)
-                    }),
-            )
-            .chain(
-                self.read
-                    .iter()
-                    .filter(|(_, r)| r.from == me)
-                    .map(|(id, r)| (id, r.to.as_str(), r.since, MailStatus::Read)),
-            )
+            .filter(|(_, m)| m.msg.from == me)
+            .map(|(id, m)| {
+                let status = match m.state() {
+                    MailState::Sent => MailStatus::Sent,
+                    MailState::Delivered { .. } => MailStatus::Delivered,
+                    MailState::Digested { digest } => {
+                        match self.mail.get(digest).map(Mail::state) {
+                            Some(MailState::Delivered { .. }) => MailStatus::Delivered,
+                            _ => MailStatus::Sent,
+                        }
+                    }
+                    MailState::Read { .. } => MailStatus::Read,
+                    MailState::DeadLettered { .. } => MailStatus::DeadLettered,
+                    MailState::Dropped { .. } => MailStatus::Dropped,
+                };
+                (id, m.msg.to.as_str(), m.msg.since, status)
+            })
             .collect();
         v.sort_by_key(|(id, _, since, _)| (*since, *id));
         v
@@ -1466,8 +1481,8 @@ impl State {
     /// Tells still undelivered to `to` (`coordinator` follows its holder): how many, and the oldest.
     pub fn pending_for(&self, to: &str) -> (usize, Option<DateTime<Utc>>) {
         let who = self.recipient(to);
-        let mine = self
-            .msgs
+        let msgs = self.msgs();
+        let mine = msgs
             .values()
             .filter(|m| m.to == to || (who.is_some() && self.recipient(&m.to) == who));
         mine.fold((0, None), |(n, old), m| {
@@ -1724,9 +1739,8 @@ impl State {
                     .map(|t| t.from.as_str())
             })
             .or_else(|| {
-                self.msgs
-                    .values()
-                    .chain(self.unread.values().map(|u| &u.msg))
+                self.queued()
+                    .map(|(_, m)| &m.msg)
                     .filter(|m| {
                         m.kind == "READY" && names(&m.reference, &m.text) && candidate(&m.from)
                     })
@@ -2630,20 +2644,12 @@ impl State {
                 if d.kind == TELL_DIGEST && e.actor.kind == ActorKind::Host {
                     let mut open = false;
                     for id in &d.closes {
-                        let msg = self
-                            .msgs
-                            .remove(id)
-                            .or_else(|| self.unread.remove(id).map(|u| u.msg));
-                        if let Some(msg) = msg {
-                            open = true;
-                            self.digested.insert(
-                                id.clone(),
-                                Digested {
-                                    msg,
-                                    digest: e.id.clone(),
-                                },
-                            );
+                        // A digest never holds a digest: reading the outer one would leave
+                        // the inner one's tells behind.
+                        if self.mail.get(id).is_some_and(|m| m.msg.kind == TELL_DIGEST) {
+                            continue;
                         }
+                        open |= self.move_mail(id, MailEvent::Digest { digest: &e.id });
                     }
                     if !open {
                         return;
@@ -2655,8 +2661,17 @@ impl State {
                 if d.kind == DEADLETTER && e.actor.kind == ActorKind::Host {
                     let mut open = false;
                     for id in e.re.iter().chain(&d.closes) {
-                        open |= self.msgs.remove(id).is_some() | self.unread.remove(id).is_some();
-                        self.digested.retain(|_, x| x.digest != *id);
+                        let letter = MailEvent::DeadLetter {
+                            letter: &e.id,
+                            at: ts,
+                        };
+                        // A digest handed over takes the tells it stands for with it.
+                        if self.move_mail(id, letter) {
+                            open = true;
+                            for batched in self.batched(id) {
+                                self.move_mail(&batched, letter);
+                            }
+                        }
                     }
                     if !open {
                         return;
@@ -2665,103 +2680,85 @@ impl State {
                 // A host's `UNREAD` marks the tell it names as handed back, which stays queued. One
                 // for a tell no longer queued (a host's view lagging) is dropped.
                 if d.kind == UNREAD && e.actor.kind == ActorKind::Host {
-                    let queued: Vec<String> = e
-                        .re
-                        .iter()
-                        .chain(&d.closes)
-                        .filter(|id| {
-                            !self.escalated.contains(*id)
-                                && (self.msgs.contains_key(*id) || self.unread.contains_key(*id))
-                        })
-                        .cloned()
-                        .collect();
+                    let queued: Vec<String> =
+                        e.re.iter()
+                            .chain(&d.closes)
+                            .filter(|id| {
+                                !self.escalated.contains(*id)
+                                    && self.mail.get(*id).is_some_and(Mail::queued)
+                            })
+                            .cloned()
+                            .collect();
                     if queued.is_empty() {
                         return;
                     }
                     self.escalated.extend(queued);
                 }
-                self.msgs.insert(
-                    e.id.clone(),
-                    Msg {
+                self.mail.entry(e.id.clone()).or_insert_with(|| {
+                    Mail::sent(Msg {
                         from: e.actor.id.clone(),
                         to: d.to.clone(),
                         kind: d.kind.clone(),
                         reference: d.reference.clone(),
                         text: d.text.clone(),
                         since: ts,
-                    },
-                );
+                    })
+                });
             }
             Known::MsgDelivered(d) => {
                 if let Some(re) = &e.re {
+                    // Only the recipient's host rings it: a `msg.delivered` from another host, or for
+                    // an earlier holder of its role, is refused.
+                    // One naming a session needs that agent up, in that session.
+                    let current = d.session.as_ref().is_none_or(|s| {
+                        self.agents
+                            .get(&d.to)
+                            .is_some_and(|a| a.session.is_empty() || a.session == *s)
+                    });
+                    // A vacant role has no recipient: nobody's ring counts.
+                    let from_host = self.mail.get(re).is_none_or(|m| {
+                        self.recipient(&m.msg.to).is_some_and(|to| {
+                            current
+                                && to == d.to
+                                && agent_host(to).is_none_or(|h| {
+                                    e.actor.kind == ActorKind::Host
+                                        && e.actor.id == format!("host:{h}")
+                                })
+                        })
+                    });
                     // Only a ring that asked for an ack leaves the tell unread: one older than the ack
                     // (an upgrade folding its log) never comes back. `attempts: 0` closes a stale
                     // report unrung: nothing was shown, nothing to read.
                     let shown = d.ack && d.attempts != Some(0);
-                    if let Some(msg) = self.msgs.remove(re) {
-                        if shown {
-                            let delivered = ts;
-                            self.unread.insert(
-                                re.clone(),
-                                Unread {
-                                    msg,
-                                    delivered,
-                                    rings: 1,
-                                },
-                            );
+                    self.move_mail(
+                        re,
+                        MailEvent::Ring {
+                            at: ts,
+                            shown,
+                            from_host,
+                        },
+                    );
+                    if from_host {
+                        for a in self.answers.values_mut().filter(|a| &a.msg == re) {
+                            a.acked.get_or_insert(ts);
                         }
-                    } else if shown && let Some(u) = self.unread.get_mut(re) {
-                        u.delivered = ts;
-                        u.rings += 1;
-                    }
-                    for a in self.answers.values_mut().filter(|a| &a.msg == re) {
-                        a.acked.get_or_insert(ts);
                     }
                 }
             }
             // Only the recipient's own read counts: the agent `to` names, or holds as a role.
             Known::MsgRead(_) => {
-                if let Some(re) = &e.re {
-                    let msg = self
-                        .msgs
-                        .get(re)
-                        .or_else(|| self.unread.get(re).map(|u| &u.msg));
-                    if let Some(m) = msg
-                        && (m.to == e.actor.id
-                            || self.recipient(&m.to) == Some(e.actor.id.as_str()))
-                    {
-                        let digest = m.kind == TELL_DIGEST;
-                        let read = Read {
-                            from: m.from.clone(),
-                            to: m.to.clone(),
-                            by: e.actor.id.clone(),
-                            since: m.since,
-                            at: ts,
-                        };
-                        self.msgs.remove(re);
-                        self.unread.remove(re);
-                        self.read.insert(re.clone(), read);
-                        if digest {
-                            let ids: Vec<String> = self
-                                .digested
-                                .iter()
-                                .filter(|(_, x)| x.digest == *re)
-                                .map(|(id, _)| id.clone())
-                                .collect();
-                            for id in ids {
-                                if let Some(x) = self.digested.remove(&id) {
-                                    self.read.insert(
-                                        id,
-                                        Read {
-                                            from: x.msg.from,
-                                            to: x.msg.to,
-                                            by: e.actor.id.clone(),
-                                            since: x.msg.since,
-                                            at: ts,
-                                        },
-                                    );
-                                }
-                            }
+                if let Some(re) = &e.re
+                    && let Some(m) = self.mail.get(re).map(|m| &m.msg)
+                    && (m.to == e.actor.id || self.recipient(&m.to) == Some(e.actor.id.as_str()))
+                {
+                    let digest = m.kind == TELL_DIGEST;
+                    let read = MailEvent::Read {
+                        by: &e.actor.id,
+                        at: ts,
+                    };
+                    if self.move_mail(re, read) && digest {
+                        for id in self.batched(re) {
+                            self.move_mail(&id, read);
                         }
                     }
                 }
@@ -3235,10 +3232,11 @@ impl State {
         self.answers
             .retain(|_, a| e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT);
         self.withdrawn.retain(|_, w| e.ts - w.at <= ANSWER_KEPT);
-        self.read.retain(|_, r| e.ts - r.at <= READ_KEPT);
-        let (msgs, unread) = (&self.msgs, &self.unread);
+        self.mail
+            .retain(|_, m| m.ended().is_none_or(|at| e.ts - at <= READ_KEPT));
+        let mail = &self.mail;
         self.escalated
-            .retain(|id| msgs.contains_key(id) || unread.contains_key(id));
+            .retain(|id| mail.get(id).is_some_and(Mail::queued));
         self.gone.retain(|_, at| e.ts - *at <= MSG_EXPIRE);
         self.hogs.retain(|_, h| e.ts - h.ts <= HOG_KEPT);
         self.detached.retain(|_, d| e.ts - d.since <= DETACHED_KEPT);
@@ -3545,13 +3543,14 @@ mod tests {
     impl State {
         /// Where the doorbell `id` is: sent (waiting for a ring), delivered (not read), or read.
         fn mail_status(&self, id: &str) -> Option<MailStatus> {
-            if self.msgs.contains_key(id) {
-                Some(MailStatus::Sent)
-            } else if self.unread.contains_key(id) {
-                Some(MailStatus::Delivered)
-            } else {
-                self.read.contains_key(id).then_some(MailStatus::Read)
-            }
+            Some(match self.mail.get(id)?.state() {
+                MailState::Sent => MailStatus::Sent,
+                MailState::Delivered { .. } => MailStatus::Delivered,
+                MailState::Digested { .. } => return None,
+                MailState::Read { .. } => MailStatus::Read,
+                MailState::DeadLettered { .. } => MailStatus::DeadLettered,
+                MailState::Dropped { .. } => MailStatus::Dropped,
+            })
         }
     }
 
@@ -5927,13 +5926,17 @@ mod tests {
                 rung: None,
                 attempts: Some(1),
                 ack: true,
+                session: None,
             })
         };
         let mut s = State::default();
         s.apply(&at(0, "agent:h/s/a", None, sent));
         assert_eq!(s.mail_status("e0"), Some(MailStatus::Sent));
         s.apply(&at(1, "host:h", Some("e0"), delivered()));
-        assert!(s.msgs.is_empty(), "delivered: no longer waiting for a ring");
+        assert!(
+            s.msgs().is_empty(),
+            "delivered: no longer waiting for a ring"
+        );
         assert_eq!(s.mail_status("e0"), Some(MailStatus::Delivered));
         assert_eq!(
             s.unread_for(to, t0 + chrono::Duration::minutes(9)).len(),
@@ -5942,15 +5945,18 @@ mod tests {
         );
         assert!(s.unread_for("agent:h/s/a", t0).is_empty());
         assert_eq!(s.outbox("agent:h/s/a")[0].3, MailStatus::Delivered);
-        let u = &s.unread["e0"];
+        let u = &s.unread()["e0"];
         assert_eq!(
             (u.rings, u.delivered, u.msg.since),
             (1, t0 + chrono::Duration::minutes(1), t0)
         );
         // A retransmit: delivered again, the ring counted, the clock restarted.
         s.apply(&at(6, "host:h", Some("e0"), delivered()));
-        assert_eq!(s.unread["e0"].rings, 2);
-        assert_eq!(s.unread["e0"].delivered, t0 + chrono::Duration::minutes(6));
+        assert_eq!(s.unread()["e0"].rings, 2);
+        assert_eq!(
+            s.unread()["e0"].delivered,
+            t0 + chrono::Duration::minutes(6)
+        );
         // Someone else's ack is not an ack.
         s.apply(&at(
             7,
@@ -5960,9 +5966,12 @@ mod tests {
         ));
         assert_eq!(s.mail_status("e0"), Some(MailStatus::Delivered));
         s.apply(&at(8, to, Some("e0"), Known::MsgRead(MsgRead {})));
-        assert!(s.unread.is_empty());
+        assert!(s.unread().is_empty());
         assert_eq!(s.mail_status("e0"), Some(MailStatus::Read));
-        assert_eq!(s.read["e0"].at, t0 + chrono::Duration::minutes(8));
+        assert_eq!(
+            s.mail["e0"].ended(),
+            Some(t0 + chrono::Duration::minutes(8))
+        );
         assert!(
             s.unread_for(to, t0 + chrono::Duration::minutes(9))
                 .is_empty()
@@ -6045,7 +6054,7 @@ mod tests {
             Some("e0"),
             Known::MsgRead(MsgRead {}),
         ));
-        assert!(s.msgs.is_empty() && s.unread.is_empty());
+        assert!(s.msgs().is_empty() && s.unread().is_empty());
         assert_eq!(s.mail_status("e0"), Some(MailStatus::Read));
         // A stale report closed unrung (`attempts: 0`) was never shown: it is not unread.
         s.apply(&at(2, "agent:h/s/a", None, sent("agent:h/s/b")));
@@ -6059,10 +6068,11 @@ mod tests {
                 rung: None,
                 attempts: Some(0),
                 ack: false,
+                session: None,
             }),
         ));
-        assert!(s.unread.is_empty());
-        assert_eq!(s.mail_status("e2"), None);
+        assert!(s.unread().is_empty());
+        assert_eq!(s.mail_status("e2"), Some(MailStatus::Dropped));
         // A ring older than the ack (no `ack`): delivered for good, never unread, never rung again.
         s.apply(&at(4, "agent:h/s/a", None, sent("agent:h/s/b")));
         s.apply(&at(
@@ -6075,9 +6085,10 @@ mod tests {
                 rung: None,
                 attempts: Some(1),
                 ack: false,
+                session: None,
             }),
         ));
-        assert!(s.msgs.is_empty() && s.unread.is_empty());
+        assert!(s.msgs().is_empty() && s.unread().is_empty());
     }
 
     #[test]
@@ -6103,32 +6114,47 @@ mod tests {
         };
         up(&mut s, "agent:h/s/a");
         up(&mut s, "agent:k/s/far");
-        s.msgs.insert("fresh".into(), msg("agent:h/s/a", "ASK", 60));
-        s.msgs
-            .insert("old".into(), msg("agent:h/s/a", "ASK", 25 * 60));
-        s.unread.insert(
+        s.mail.insert(
+            "fresh".into(),
+            crate::tell::Mail::sent(msg("agent:h/s/a", "ASK", 60)),
+        );
+        s.mail.insert(
+            "old".into(),
+            crate::tell::Mail::sent(msg("agent:h/s/a", "ASK", 25 * 60)),
+        );
+        s.mail.insert(
             "unread-old".into(),
-            Unread {
-                msg: msg("agent:h/s/a", "FYI", 25 * 60),
-                delivered: now - chrono::Duration::hours(24),
-                rings: 6,
-            },
+            crate::tell::Mail::delivered(
+                msg("agent:h/s/a", "FYI", 25 * 60),
+                now - chrono::Duration::hours(24),
+                6,
+            ),
         );
         // Down 11 min: its tells go. Down 2 min (a listing flap) with a 30 min old tell: it waits.
         s.gone
             .insert("agent:h/s/gone".into(), now - chrono::Duration::minutes(11));
         s.gone
             .insert("agent:h/s/flap".into(), now - chrono::Duration::minutes(2));
-        s.msgs
-            .insert("gone".into(), msg("agent:h/s/gone", "ASK", 12));
-        s.msgs
-            .insert("flap".into(), msg("agent:h/s/flap", "ASK", 30));
-        s.msgs
-            .insert("never-seen".into(), msg("agent:h/s/nobody", "ASK", 30));
-        s.msgs
-            .insert("elsewhere".into(), msg("agent:k/s/far", "ASK", 25 * 60));
-        s.msgs
-            .insert("dl".into(), msg(COORDINATOR, DEADLETTER, 50 * 60));
+        s.mail.insert(
+            "gone".into(),
+            crate::tell::Mail::sent(msg("agent:h/s/gone", "ASK", 12)),
+        );
+        s.mail.insert(
+            "flap".into(),
+            crate::tell::Mail::sent(msg("agent:h/s/flap", "ASK", 30)),
+        );
+        s.mail.insert(
+            "never-seen".into(),
+            crate::tell::Mail::sent(msg("agent:h/s/nobody", "ASK", 30)),
+        );
+        s.mail.insert(
+            "elsewhere".into(),
+            crate::tell::Mail::sent(msg("agent:k/s/far", "ASK", 25 * 60)),
+        );
+        s.mail.insert(
+            "dl".into(),
+            crate::tell::Mail::sent(msg(COORDINATOR, DEADLETTER, 50 * 60)),
+        );
         let got = s.dead_letters("h", now);
         let ids: Vec<&str> = got.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["gone", "old", "unread-old"], "{got:?}");
@@ -6181,10 +6207,10 @@ mod tests {
             e
         };
         s.apply(&dead(ActorKind::Agent, "old"));
-        assert!(s.msgs.contains_key("old"));
+        assert!(s.msgs().contains_key("old"));
         s.apply(&dead(ActorKind::Host, "old"));
         s.apply(&dead(ActorKind::Host, "unread-old"));
-        assert!(!s.msgs.contains_key("old") && s.unread.is_empty());
+        assert!(!s.msgs().contains_key("old") && s.unread().is_empty());
         let ids: Vec<String> = s
             .dead_letters("h", now)
             .into_iter()
@@ -6192,9 +6218,9 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["gone".to_string()], "each goes once");
         // A second hand-over of a tell already closed (a lagging view) adds nothing.
-        let n = s.msgs.len();
+        let n = s.msgs().len();
         s.apply(&dead(ActorKind::Host, "old"));
-        assert_eq!(s.msgs.len(), n);
+        assert_eq!(s.msgs().len(), n);
     }
 
     #[test]
@@ -6257,16 +6283,10 @@ mod tests {
         ];
         let mut s = State::fold(&events);
         // Delivered 11 min ago, still unread.
-        for (id, msg) in std::mem::take(&mut s.msgs) {
+        for (id, msg) in std::mem::take(&mut s.mail) {
             let delivered = now - chrono::Duration::minutes(11);
-            s.unread.insert(
-                id,
-                Unread {
-                    msg,
-                    delivered,
-                    rings: 1,
-                },
-            );
+            s.mail
+                .insert(id, crate::tell::Mail::delivered(msg.msg, delivered, 1));
         }
         assert_eq!(s.escalations("h", now).len(), 1, "TASK");
     }
@@ -6284,10 +6304,10 @@ mod tests {
             .unwrap(),
         );
         let put = |s: &mut State, id: &str, from: &str, kind: &str, mins: i64, rings: u32| {
-            s.unread.insert(
+            s.mail.insert(
                 id.into(),
-                Unread {
-                    msg: Msg {
+                crate::tell::Mail::delivered(
+                    Msg {
                         from: from.into(),
                         to: "agent:h/s/a".into(),
                         kind: kind.into(),
@@ -6295,9 +6315,9 @@ mod tests {
                         text: "t".into(),
                         since: now - chrono::Duration::minutes(mins),
                     },
-                    delivered: now,
+                    now,
                     rings,
-                },
+                ),
             );
         };
         // Rung once (no retransmit wait yet), too fresh, a status report, an FYI, its own: none.
@@ -6347,21 +6367,17 @@ mod tests {
 
     /// An 11 min old tell, delivered `mins` ago and unread.
     fn esc_tell_delivered(s: &mut State, id: &str, now: DateTime<Utc>, mins: i64) {
-        s.unread.insert(
-            id.into(),
-            Unread {
-                msg: Msg {
-                    from: "agent:h/s/lead".into(),
-                    to: "agent:h/s/a".into(),
-                    kind: "ASK".into(),
-                    reference: format!("x#{id}"),
-                    text: "go".into(),
-                    since: now - chrono::Duration::minutes(11),
-                },
-                delivered: now - chrono::Duration::minutes(mins),
-                rings: 1,
-            },
-        );
+        let msg = Msg {
+            from: "agent:h/s/lead".into(),
+            to: "agent:h/s/a".into(),
+            kind: "ASK".into(),
+            reference: format!("x#{id}"),
+            text: "go".into(),
+            since: now - chrono::Duration::minutes(11),
+        };
+        let at = now - chrono::Duration::minutes(mins);
+        s.mail
+            .insert(id.into(), crate::tell::Mail::delivered(msg, at, 1));
     }
 
     #[test]
@@ -6412,16 +6428,16 @@ mod tests {
         // A tell never delivered to an idle agent is still to be rung, not bounced.
         let mut s = esc_state("idle", 30, now);
         esc_tell(&mut s, "t", now);
-        let (_, u) = s.unread.remove_entry("t").unwrap();
-        s.msgs.insert("t".into(), u.msg);
+        let msg = s.mail["t"].msg.clone();
+        s.mail.insert("t".into(), crate::tell::Mail::sent(msg));
         assert!(s.escalations("h", now).is_empty(), "never delivered");
         // Blocked: the dialog keeps the ring out, so it bounces 10 min after the later of the
         // send and the block.
         for (mins, n) in [(10, 1), (2, 0)] {
             let mut s = esc_state("blocked", mins, now);
             esc_tell(&mut s, "t", now);
-            let (_, u) = s.unread.remove_entry("t").unwrap();
-            s.msgs.insert("t".into(), u.msg);
+            let msg = s.mail["t"].msg.clone();
+            s.mail.insert("t".into(), crate::tell::Mail::sent(msg));
             let got = s.escalations("h", now);
             assert_eq!(got.len(), n, "blocked {mins} min");
             if n == 1 {
@@ -6430,17 +6446,18 @@ mod tests {
         }
         let mut s = esc_state("blocked", 0, now);
         esc_tell(&mut s, "t", now);
-        s.unread.clear();
-        s.msgs.insert(
+        s.mail
+            .retain(|_, m| !matches!(m.state(), crate::tell::MailState::Delivered { .. }));
+        s.mail.insert(
             "u".into(),
-            Msg {
+            crate::tell::Mail::sent(Msg {
                 from: "agent:h/s/lead".into(),
                 to: "agent:h/s/a".into(),
                 kind: "ASK".into(),
                 reference: "x#u".into(),
                 text: "go".into(),
                 since: now - chrono::Duration::minutes(30),
-            },
+            }),
         );
         assert!(s.escalations("h", now).is_empty(), "never delivered");
         let mut s = esc_state("idle", 0, now);
@@ -6471,18 +6488,18 @@ mod tests {
         let mut s = esc_state("idle", 30, now);
         esc_tell(&mut s, "a", now);
         esc_tell(&mut s, "b", now);
-        let mut other = s.unread["a"].clone();
+        let mut other = s.mail["a"].clone();
         other.msg.from = "agent:h/s/root".into();
         s.agents
             .insert("agent:h/s/root".into(), s.agents["agent:h/s/lead"].clone());
-        s.unread.insert("c".into(), other);
+        s.mail.insert("c".into(), other);
         let got = s.escalations("h", now);
         let mut to: Vec<&str> = got.iter().map(|(_, l)| l.to.as_str()).collect();
         to.sort();
         assert_eq!(to, ["agent:h/s/lead", "agent:h/s/root"]);
         // The lead's letter names a and b; `a` is read before the host's letter folds.
         let (id, l) = got.iter().find(|(_, l)| l.to == "agent:h/s/lead").unwrap();
-        s.unread.remove(id);
+        s.mail.remove(id);
         s.apply(
             &ev(ActorKind::Host, Known::MsgSent(l.clone()))
                 .re(id)
@@ -6498,13 +6515,13 @@ mod tests {
         );
         assert_eq!(s.escalated.len(), n);
         // A second letter for tells already handed back is dropped.
-        let before = s.unread.len();
+        let before = s.unread().len();
         s.apply(
             &ev(ActorKind::Host, Known::MsgSent(l.clone()))
                 .re(id)
                 .into_event(),
         );
-        assert_eq!(s.unread.len(), before);
+        assert_eq!(s.unread().len(), before);
     }
 
     #[test]
@@ -6560,45 +6577,51 @@ mod tests {
             Level::DomainLead,
             Some("agent:h/s/root"),
         ));
-        s.msgs
-            .insert("old".into(), msg("agent:h/s/lead", "ASK", 11));
-        s.msgs
-            .insert("young".into(), msg("agent:h/s/lead", "ASK", 9));
+        s.mail.insert(
+            "old".into(),
+            crate::tell::Mail::sent(msg("agent:h/s/lead", "ASK", 11)),
+        );
+        s.mail.insert(
+            "young".into(),
+            crate::tell::Mail::sent(msg("agent:h/s/lead", "ASK", 9)),
+        );
         // Nobody to tell: a sender that is not up, or one that is up but unmanaged (no spawn
         // record, no role): the fleet never rings it on its own.
-        s.msgs
-            .insert("orphan".into(), msg("agent:h/s/gone", "ASK", 30));
+        s.mail.insert(
+            "orphan".into(),
+            crate::tell::Mail::sent(msg("agent:h/s/gone", "ASK", 30)),
+        );
         up(&mut s, "agent:h/s/stray", "idle");
-        s.msgs
-            .insert("stray".into(), msg("agent:h/s/stray", "ASK", 30));
+        s.mail.insert(
+            "stray".into(),
+            crate::tell::Mail::sent(msg("agent:h/s/stray", "ASK", 30)),
+        );
         // Nothing for the sender to act on: a status report, or the fleet's own letters.
-        s.msgs
-            .insert("report".into(), msg("agent:h/s/lead", "DONE", 30));
-        s.msgs
-            .insert("dl".into(), msg("agent:h/s/lead", DEADLETTER, 30));
-        s.unread.insert(
+        s.mail.insert(
+            "report".into(),
+            crate::tell::Mail::sent(msg("agent:h/s/lead", "DONE", 30)),
+        );
+        s.mail.insert(
+            "dl".into(),
+            crate::tell::Mail::sent(msg("agent:h/s/lead", DEADLETTER, 30)),
+        );
+        s.mail.insert(
             "rung".into(),
-            Unread {
-                msg: Msg {
+            crate::tell::Mail::delivered(
+                Msg {
                     to: "agent:h/s/b".into(),
                     ..msg("agent:h/s/lead", "TASK", 20)
                 },
-                delivered: now - chrono::Duration::minutes(15),
-                rings: 2,
-            },
+                now - chrono::Duration::minutes(15),
+                2,
+            ),
         );
         up(&mut s, "agent:h/s/b", "idle");
         // All delivered 11 min ago and unread: the recipient had its 10 min.
-        for (id, msg) in std::mem::take(&mut s.msgs) {
+        for (id, msg) in std::mem::take(&mut s.mail) {
             let delivered = now - chrono::Duration::minutes(11);
-            s.unread.insert(
-                id,
-                Unread {
-                    msg,
-                    delivered,
-                    rings: 1,
-                },
-            );
+            s.mail
+                .insert(id, crate::tell::Mail::delivered(msg.msg, delivered, 1));
         }
         let got = s.escalations("h", now);
         let ids: Vec<&str> = got.iter().map(|(id, _)| id.as_str()).collect();
@@ -6658,7 +6681,7 @@ mod tests {
         s.apply(&letter(ActorKind::Host, "old"));
         s.apply(&letter(ActorKind::Host, "rung"));
         assert!(s.escalations("h", now).is_empty(), "each goes back once");
-        assert!(s.unread.contains_key("old") && s.unread.contains_key("rung"));
+        assert!(s.unread().contains_key("old") && s.unread().contains_key("rung"));
         // Read: the mark goes with the tell, and a letter for it (a lagging view) adds nothing.
         s.apply(
             &ev(ActorKind::Agent, Known::MsgRead(MsgRead {}))
@@ -6666,9 +6689,9 @@ mod tests {
                 .into_event(),
         );
         assert!(!s.escalated.contains("old"), "pruned with its tell");
-        let n = s.msgs.len();
+        let n = s.msgs().len();
         s.apply(&letter(ActorKind::Host, "old"));
-        assert_eq!(s.msgs.len(), n);
+        assert_eq!(s.msgs().len(), n);
     }
 
     #[test]
@@ -6683,12 +6706,26 @@ mod tests {
             text: text.into(),
             since: now - chrono::Duration::hours(hours),
         };
-        s.msgs.insert("01B".into(), msg("MERGED", 7, "merged abc"));
-        s.msgs.insert("01A".into(), msg("DONE", 30, "done"));
-        s.msgs.insert("01C".into(), msg("MERGED", 5, "fresh"));
-        s.msgs.insert("01D".into(), msg("ASK", 7, "a question"));
-        s.msgs
-            .insert("01E".into(), msg("SLOW", 30, "open too long"));
+        s.mail.insert(
+            "01B".into(),
+            crate::tell::Mail::sent(msg("MERGED", 7, "merged abc")),
+        );
+        s.mail.insert(
+            "01A".into(),
+            crate::tell::Mail::sent(msg("DONE", 30, "done")),
+        );
+        s.mail.insert(
+            "01C".into(),
+            crate::tell::Mail::sent(msg("MERGED", 5, "fresh")),
+        );
+        s.mail.insert(
+            "01D".into(),
+            crate::tell::Mail::sent(msg("ASK", 7, "a question")),
+        );
+        s.mail.insert(
+            "01E".into(),
+            crate::tell::Mail::sent(msg("SLOW", 30, "open too long")),
+        );
         let (ids, d) = s.report_digest("h", now).unwrap();
         assert_eq!(ids, vec!["01A", "01B"], "oldest first, reports only");
         assert_eq!((d.to.as_str(), d.kind.as_str()), (COORDINATOR, DEADLETTER));
@@ -6712,8 +6749,8 @@ mod tests {
         );
         let e = ev(ActorKind::Host, Known::MsgSent(d)).into_event();
         s.apply(&e);
-        assert!(!s.msgs.contains_key("01A") && !s.msgs.contains_key("01B"));
-        assert!(s.msgs.contains_key("01C") && s.msgs.contains_key("01D"));
+        assert!(!s.msgs().contains_key("01A") && !s.msgs().contains_key("01B"));
+        assert!(s.msgs().contains_key("01C") && s.msgs().contains_key("01D"));
         assert!(s.report_digest("h", now).is_none(), "handed over once");
     }
 
@@ -6772,7 +6809,7 @@ mod tests {
                 text,
                 now - chrono::Duration::seconds(secs),
             );
-            s.msgs.insert(id, m);
+            s.mail.insert(id, crate::tell::Mail::sent(m));
         }
         let window = chrono::Duration::seconds(120);
         let plan = s.tell_digest("h", now, window);
@@ -6815,7 +6852,7 @@ mod tests {
                 "ready for review",
                 now - chrono::Duration::seconds(secs),
             );
-            s.msgs.insert(id, m);
+            s.mail.insert(id, crate::tell::Mail::sent(m));
         }
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
         let (ids, _) = plan.digest.expect("READY flushes now");
@@ -6833,13 +6870,9 @@ mod tests {
             "already rung once",
             now - chrono::Duration::minutes(3),
         );
-        s.unread.insert(
+        s.mail.insert(
             id,
-            Unread {
-                msg: m,
-                delivered: now - chrono::Duration::minutes(2),
-                rings: 1,
-            },
+            crate::tell::Mail::delivered(m, now - chrono::Duration::minutes(2), 1),
         );
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
         let (ids, _) = plan.digest.expect("the unread relay batches");
@@ -6873,7 +6906,7 @@ mod tests {
             ("bug", lead, "BUG", "this is wrong"),
         ] {
             let (id, m) = relay(id, from, kind, text, now - chrono::Duration::minutes(3));
-            s.msgs.insert(id, m);
+            s.mail.insert(id, crate::tell::Mail::sent(m));
         }
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
         assert!(plan.held.is_empty(), "{plan:?}");
@@ -6895,7 +6928,7 @@ mod tests {
             now - chrono::Duration::minutes(3),
         );
         m.to = root;
-        s.msgs.insert(id, m);
+        s.mail.insert(id, crate::tell::Mail::sent(m));
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
         assert!(plan.held.is_empty(), "{plan:?}");
         assert!(plan.digest.is_none());
@@ -6924,7 +6957,7 @@ mod tests {
                 "state changed",
                 now - chrono::Duration::minutes(secs),
             );
-            s.msgs.insert(id, m);
+            s.mail.insert(id, crate::tell::Mail::sent(m));
         }
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
         assert!(!plan.held.contains("tick"), "{plan:?}");
@@ -6943,7 +6976,7 @@ mod tests {
             "one",
             now - chrono::Duration::seconds(10),
         );
-        s.msgs.insert(id, m);
+        s.mail.insert(id, crate::tell::Mail::sent(m));
         let window = chrono::Duration::seconds(120);
         let plan = s.tell_digest("h", now, window);
         assert_eq!(plan.held, BTreeSet::from(["one".to_string()]));
@@ -6959,7 +6992,7 @@ mod tests {
         let now = Utc::now();
         let mut s = digesting_state(now, "idle");
         for kind in ["BLOCKED", "URGENT"] {
-            s.msgs.clear();
+            s.mail.clear();
             let (id, m) = relay(
                 "one",
                 "agent:h/s/worker",
@@ -6967,7 +7000,7 @@ mod tests {
                 "stuck",
                 now - chrono::Duration::seconds(10),
             );
-            s.msgs.insert(id, m);
+            s.mail.insert(id, crate::tell::Mail::sent(m));
             let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
             assert!(plan.held.is_empty(), "{kind}: {plan:?}");
             assert!(plan.digest.is_none(), "{kind}");
@@ -6980,12 +7013,194 @@ mod tests {
             "stuck",
             now - chrono::Duration::seconds(10),
         );
-        s.msgs.insert(id, m);
+        s.mail.insert(id, crate::tell::Mail::sent(m));
         let plan = s.tell_digest("h", now, chrono::Duration::seconds(120));
         let (ids, _) = plan
             .digest
             .expect("a busy coordinator gets it as a digest now");
         assert_eq!(ids, vec!["one"]);
+    }
+
+    /// #504: only the recipient's host reports a ring; a batched tell can be read on its own.
+    #[test]
+    fn a_ring_from_another_host_counts_for_nothing_and_a_digested_tell_can_be_read() {
+        let mut s = State::default();
+        let apply = |s: &mut State, id: &str, kind, actor: &str, re: Option<&str>, body| {
+            let mut e = Envelope::new(
+                Actor {
+                    kind,
+                    id: actor.into(),
+                },
+                "p",
+                body,
+            );
+            e.id = id.into();
+            e.re = re.map(str::to_string);
+            s.apply(&e.into_event());
+        };
+        let sent = |kind: &str, closes: &[&str]| {
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/b".into(),
+                kind: kind.into(),
+                reference: "r".into(),
+                text: "t".into(),
+                closes: closes.iter().map(|s| s.to_string()).collect(),
+                group: None,
+            })
+        };
+        let ring = |ack| {
+            Known::MsgDelivered(MsgDelivered {
+                to: "agent:h/s/b".into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: Some(1),
+                ack,
+                session: None,
+            })
+        };
+        use ActorKind::{Agent, Host};
+        apply(&mut s, "t1", Agent, "agent:h/s/a", None, sent("ASK", &[]));
+        apply(&mut s, "d0", Host, "host:old", Some("t1"), ring(false));
+        assert_eq!(s.mail_status("t1"), Some(MailStatus::Sent), "not removed");
+        apply(&mut s, "d1", Host, "host:h", Some("t1"), ring(true));
+        apply(&mut s, "d2", Host, "host:old", Some("t1"), ring(true));
+        assert_eq!(s.unread()["t1"].rings, 1, "a second host's ring");
+        apply(&mut s, "t2", Agent, "agent:h/s/a", None, sent("OK", &[]));
+        apply(
+            &mut s,
+            "g",
+            Host,
+            "host:h",
+            None,
+            sent(TELL_DIGEST, &["t2"]),
+        );
+        apply(
+            &mut s,
+            "r",
+            Agent,
+            "agent:h/s/b",
+            Some("t2"),
+            Known::MsgRead(MsgRead {}),
+        );
+        assert_eq!(s.mail_status("t2"), Some(MailStatus::Read));
+    }
+
+    /// #504: a late `msg.delivered` counts neither while the role is vacant nor after the
+    /// recipient was born again.
+    #[test]
+    fn a_late_ring_of_a_gone_recipient_counts_for_nothing() {
+        let mut s = State::default();
+        let apply = |s: &mut State, id: &str, actor: &str, re: Option<&str>, body| {
+            let kind = if actor.starts_with("host:") {
+                ActorKind::Host
+            } else {
+                ActorKind::Agent
+            };
+            let id_ = actor.to_string();
+            let mut e = Envelope::new(Actor { kind, id: id_ }, "p", body);
+            e.id = id.into();
+            e.re = re.map(str::to_string);
+            s.apply(&e.into_event());
+        };
+        let up = || {
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/b".into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            })
+        };
+        let sent = |to: &str| {
+            Known::MsgSent(MsgSent {
+                to: to.into(),
+                kind: "ASK".into(),
+                reference: "r".into(),
+                text: "t".into(),
+                closes: Vec::new(),
+                group: None,
+            })
+        };
+        let ring = |session: Option<&str>| {
+            Known::MsgDelivered(MsgDelivered {
+                to: "agent:h/s/b".into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+                session: session.map(str::to_string),
+            })
+        };
+        apply(&mut s, "t1", "agent:h/s/a", None, sent(COORDINATOR));
+        apply(&mut s, "d1", "host:h", Some("t1"), ring(None));
+        assert_eq!(s.mail_status("t1"), Some(MailStatus::Sent), "vacant role");
+        apply(&mut s, "u1", "agent:h/s/b", None, up());
+        apply(&mut s, "u2", "agent:h/s/b", None, up());
+        apply(&mut s, "t2", "agent:h/s/a", None, sent("agent:h/s/b"));
+        apply(&mut s, "d2", "host:h", Some("t2"), ring(Some("u1")));
+        assert_eq!(s.mail_status("t2"), Some(MailStatus::Sent), "older session");
+        apply(&mut s, "d3", "host:h", Some("t2"), ring(Some("u2")));
+        assert_eq!(s.mail_status("t2"), Some(MailStatus::Delivered));
+    }
+
+    /// #504: a report naming a session of an agent that is down counts for nothing, and a digest
+    /// never holds a digest.
+    #[test]
+    fn a_down_agents_report_and_a_nested_digest_are_refused() {
+        let mut s = State::default();
+        let apply = |s: &mut State, id: &str, actor: &str, re: Option<&str>, body| {
+            let kind = if actor.starts_with("host:") {
+                ActorKind::Host
+            } else {
+                ActorKind::Agent
+            };
+            let id_ = actor.to_string();
+            let mut e = Envelope::new(Actor { kind, id: id_ }, "p", body);
+            e.id = id.into();
+            e.re = re.map(str::to_string);
+            s.apply(&e.into_event());
+        };
+        let sent = |kind: &str, closes: &[&str]| {
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/b".into(),
+                kind: kind.into(),
+                reference: "r".into(),
+                text: "t".into(),
+                closes: closes.iter().map(|s| s.to_string()).collect(),
+                group: None,
+            })
+        };
+        let up = Known::AgentUp(AgentUp {
+            agent: "agent:h/s/b".into(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Idle,
+            pane: None,
+        });
+        let down = Known::AgentDown(AgentDown {
+            agent: "agent:h/s/b".into(),
+            reason: None,
+            session: None,
+        });
+        let ring = Known::MsgDelivered(MsgDelivered {
+            to: "agent:h/s/b".into(),
+            observed: AgentState::Working,
+            rung: None,
+            attempts: Some(1),
+            ack: true,
+            session: Some("u1".into()),
+        });
+        apply(&mut s, "u1", "agent:h/s/b", None, up);
+        apply(&mut s, "t1", "agent:h/s/a", None, sent("ASK", &[]));
+        apply(&mut s, "x", "host:h", None, down);
+        apply(&mut s, "d1", "host:h", Some("t1"), ring);
+        assert_eq!(s.mail_status("t1"), Some(MailStatus::Sent), "down agent");
+        apply(&mut s, "g1", "host:h", None, sent(TELL_DIGEST, &["t1"]));
+        apply(&mut s, "g2", "host:h", None, sent(TELL_DIGEST, &["g1"]));
+        assert_eq!(s.mail_status("g2"), None, "a digest of a digest");
+        let read = Known::MsgRead(MsgRead {});
+        apply(&mut s, "r", "agent:h/s/b", Some("g1"), read);
+        assert_eq!(s.mail_status("t1"), Some(MailStatus::Read));
     }
 
     #[test]
@@ -6995,7 +7210,7 @@ mod tests {
         let mut s = digesting_state(now, "working");
         for (id, text) in [("t1", "first"), ("t2", "second")] {
             let (id, m) = relay(id, "agent:h/s/worker", "INFO", text, now);
-            s.msgs.insert(id, m);
+            s.mail.insert(id, crate::tell::Mail::sent(m));
         }
         let digest = MsgSent {
             to: COORDINATOR.into(),
@@ -7011,9 +7226,9 @@ mod tests {
         let mut sent = ev(ActorKind::Host, Known::MsgSent(digest)).into_event();
         sent.id = "d1".into();
         s.apply(&sent);
-        assert!(!s.msgs.contains_key("t1") && !s.msgs.contains_key("t2"));
-        assert!(s.msgs.contains_key("d1"));
-        assert_eq!(s.digested.len(), 2);
+        assert!(!s.msgs().contains_key("t1") && !s.msgs().contains_key("t2"));
+        assert!(s.msgs().contains_key("d1"));
+        assert_eq!(s.batched("d1").len(), 2);
         assert_eq!(s.unread_for(root, now).len(), 1, "only the digest shows");
 
         let read = Envelope::new(
@@ -7027,7 +7242,7 @@ mod tests {
         .re("d1")
         .into_event();
         s.apply(&read);
-        assert!(s.digested.is_empty());
+        assert!(s.batched("d1").is_empty());
         for id in ["d1", "t1", "t2"] {
             assert_eq!(s.mail_status(id), Some(MailStatus::Read), "{id}");
         }
@@ -7194,7 +7409,7 @@ mod tests {
         s.apply(&at(10, up("w3:p1")));
         assert_eq!(s.recipient(COORDINATOR), Some("agent:h/s/w3:p1"));
         // The queued message still names the role, not a pane.
-        assert_eq!(s.msgs.values().next().unwrap().to, COORDINATOR);
+        assert_eq!(s.msgs().values().next().unwrap().to, COORDINATOR);
         assert_eq!(s.recipient("agent:h/s/b"), Some("agent:h/s/b"));
     }
 
@@ -7761,7 +7976,7 @@ mod tests {
         );
         let mid = m.id.clone();
         s.apply(&m.into_event());
-        assert_eq!((s.blockers.len(), s.asks.len(), s.msgs.len()), (1, 1, 1));
+        assert_eq!((s.blockers.len(), s.asks.len(), s.msgs().len()), (1, 1, 1));
 
         s.apply(
             &ev(
@@ -7780,12 +7995,13 @@ mod tests {
                     rung: None,
                     attempts: None,
                     ack: false,
+                    session: None,
                 }),
             )
             .re(&mid)
             .into_event(),
         );
-        assert_eq!((s.blockers.len(), s.msgs.len()), (0, 0));
+        assert_eq!((s.blockers.len(), s.msgs().len()), (0, 0));
     }
 
     fn role(agent: &str, level: Level) -> Event {
@@ -8018,6 +8234,7 @@ mod tests {
                     rung: None,
                     attempts: None,
                     ack: false,
+                    session: None,
                 }),
             )
             .re(&mid)
@@ -9266,8 +9483,9 @@ mod tests {
         assert_eq!(s.implementer_of("o/r", 7), Some("agent:h/s/dv-7"));
         s.reports.clear();
         s.recent_tells.clear();
-        s.msgs.clear();
-        s.unread.clear();
+        s.mail.clear();
+        s.mail
+            .retain(|_, m| !matches!(m.state(), crate::tell::MailState::Delivered { .. }));
         assert_eq!(s.implementer_of("o/r", 7), Some("agent:h/s/dv-7"));
         s.apply(
             &agent_ev(Known::MergeDone(MergeDone {

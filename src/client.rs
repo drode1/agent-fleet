@@ -840,7 +840,7 @@ mod tests {
         assert_eq!(got.ts, tell.ts, "the original time");
         let s = crate::state::State::fold(&events);
         assert!(
-            s.msgs[&tell.id].expired(chrono::Utc::now()),
+            s.msgs()[&tell.id].expired(chrono::Utc::now()),
             "never rung: a dead letter"
         );
         hub.abort();

@@ -1209,8 +1209,8 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
         ),
         Span::raw(format!(
             " · {} undelivered · {} unread",
-            s.msgs.len(),
-            s.unread.len()
+            s.msgs().len(),
+            s.unread().len()
         )),
     ]);
     let mut top = vec![summary];

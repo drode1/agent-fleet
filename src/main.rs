@@ -31,6 +31,7 @@ mod stats;
 mod store;
 mod stuck;
 mod sweep;
+mod tell;
 mod tick;
 mod tmpdir;
 mod transcripts;
@@ -522,7 +523,7 @@ enum Cmd {
     /// so it stops being rung again. Run it at every turn start.
     Read,
     /// Your tells and where each is: `sent` (waiting for a ring), `unread <age>` (delivered, not
-    /// read yet), or `read`.
+    /// read yet), `read`, `dead-lettered` or `dropped`.
     Sent,
     /// Slow work now: per lead the five open tasks furthest past their expected time, the
     /// blocked chains and the open asks. The root gets the same text once a day as `DIGEST`.
@@ -4048,7 +4049,7 @@ fn rotate_acks(
         .into_iter()
         .filter(|a| {
             a.re.as_ref()
-                .and_then(|id| s.unread.get(id).map(|u| &u.msg).or_else(|| s.msgs.get(id)))
+                .and_then(|id| s.mail.get(id).filter(|m| m.queued()).map(|m| &m.msg))
                 .is_some_and(|m| m.kind == rotate::NUDGE_KIND)
         })
         .collect()
@@ -4209,6 +4210,7 @@ mod tests {
                     rung: None,
                     attempts: Some(1),
                     ack: true,
+                    session: None,
                 }),
             )
         };
@@ -4220,12 +4222,12 @@ mod tests {
         for a in acks {
             s.apply(&a.into_event());
         }
-        assert!(s.unread.is_empty() && s.read.contains_key("t1"));
+        assert!(s.unread().is_empty() && s.mail["t1"].ended().is_some());
         assert!(read_acks(&s, &agent(b), "p", now).is_empty(), "read once");
         // Never read: due for a retransmit once its backoff is up.
         s.apply(&tell("t2", 10));
         s.apply(&delivered("d2", "t2", 6));
-        let u = &s.unread["t2"];
+        let u = &s.unread()["t2"];
         assert!(now - u.delivered >= host::retransmit_after(u.rings));
         // Another agent's read acks nothing of b's.
         assert!(read_acks(&s, &agent("agent:h/s/c"), "p", now).is_empty());
@@ -4282,6 +4284,7 @@ mod tests {
                     rung: None,
                     attempts: Some(1),
                     ack: true,
+                    session: None,
                 }),
             )
         };
@@ -4327,14 +4330,14 @@ mod tests {
         ));
         s.apply(&up("u1", 29));
         assert!(
-            !s.unread.contains_key("rot"),
+            !s.unread().contains_key("rot"),
             "never rung into the next session"
         );
-        assert!(s.unread.contains_key("ask"), "other tells carry over");
+        assert!(s.unread().contains_key("ask"), "other tells carry over");
         for a in read_acks(&s, &agent(c), "p", now) {
             s.apply(&a.into_event());
         }
-        assert!(s.unread.is_empty() && s.read.contains_key("ask"));
+        assert!(s.unread().is_empty() && s.mail["ask"].ended().is_some());
     }
 
     #[tokio::test]
@@ -4463,16 +4466,16 @@ mod tests {
         for k in REPORT_KINDS {
             assert_eq!(send(&s, k, false).unwrap(), "shipped");
         }
-        s.msgs.insert(
+        s.mail.insert(
             "01A".into(),
-            state::Msg {
+            crate::tell::Mail::sent(state::Msg {
                 from: "agent:h/s/lead".into(),
                 to: me.into(),
                 kind: "ASK".into(),
                 reference: "o/r#1".into(),
                 text: "rebase first".into(),
                 since: Utc::now(),
-            },
+            }),
         );
         for k in REPORT_KINDS {
             let err = send(&s, k, false).unwrap_err();
