@@ -31,6 +31,19 @@
           ],
           "type": "string"
         },
+        "AgentCleared": {
+          "additionalProperties": false,
+          "description": "The conversation that was rung is over: the program changed session in place (`/clear`) or\nits pane is back at a shell. No host writes it yet (#548): read first, so a hub rolled back to\nthis version replays a log that holds it.",
+          "properties": {
+            "agent": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "agent"
+          ],
+          "type": "object"
+        },
         "AgentDown": {
           "additionalProperties": false,
           "properties": {
@@ -2461,6 +2474,22 @@
             },
             "type": {
               "const": "agent.down",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/AgentCleared"
+            },
+            "type": {
+              "const": "agent.cleared",
               "type": "string"
             }
           },

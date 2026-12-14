@@ -208,6 +208,8 @@ pub enum Known {
     AgentSeen(AgentSeen),
     #[serde(rename = "agent.down")]
     AgentDown(AgentDown),
+    #[serde(rename = "agent.cleared")]
+    AgentCleared(AgentCleared),
     #[serde(rename = "host.health")]
     HostHealth(Box<HostHealth>),
     #[serde(rename = "agent.usage")]
@@ -381,6 +383,15 @@ pub struct AgentRenamed {
     pub from: Option<String>,
     /// The rule that did it, e.g. `pane-name-memory`.
     pub rule: String,
+}
+
+/// The conversation that was rung is over: the program changed session in place (`/clear`) or
+/// its pane is back at a shell. No host writes it yet (#548): read first, so a hub rolled back to
+/// this version replays a log that holds it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AgentCleared {
+    pub agent: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1397,6 +1408,7 @@ impl Known {
             Self::AgentState(_) => "agent.state",
             Self::AgentSeen(_) => "agent.seen",
             Self::AgentDown(_) => "agent.down",
+            Self::AgentCleared(_) => "agent.cleared",
             Self::HostHealth(_) => "host.health",
             Self::AgentUsage(_) => "agent.usage",
             Self::AgentRole(_) => "agent.role",
@@ -1466,6 +1478,7 @@ impl Known {
             | Self::AgentState(_)
             | Self::AgentSeen(_)
             | Self::AgentDown(_)
+            | Self::AgentCleared(_)
             | Self::HostHealth(_)
             | Self::AgentUsage(_)
             | Self::WorktreeState(_)

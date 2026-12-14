@@ -2256,6 +2256,8 @@ impl State {
                     }
                 }
             }
+            // Nothing here counts rings per recipient yet (#548).
+            Known::AgentCleared(_) => {}
             // A down of an older session, or of an agent that is not up, changes nothing: it
             // must not release what was given to the id since (#455, #502).
             Known::AgentDown(d) => 'down: {
@@ -8669,6 +8671,22 @@ mod tests {
             s.inbox()[0].answer.as_ref().unwrap().acked.is_some(),
             "acked"
         );
+    }
+
+    /// #548: the hub reads `agent.cleared` before any host writes it, so a rollback to it replays
+    /// the log.
+    #[test]
+    fn agent_cleared_is_read() {
+        let mut s = State::default();
+        let cleared = Known::AgentCleared(AgentCleared {
+            agent: "agent:h/s/a".into(),
+        });
+        let actor = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        s.apply(&Envelope::new(actor, "p", cleared).into_event());
+        assert_eq!(s.unknown, 0);
     }
 
     #[test]
