@@ -399,7 +399,7 @@ fn moot(s: &State, a: &crate::state::Ask) -> Option<String> {
     }
     let context = a.context.as_deref().unwrap_or_default();
     if let Some((slug, n)) = crate::review::pr_of(&a.question, context)
-        && s.done_prs.contains(&State::verdict_key(&slug, n))
+        && s.pr_ended(&State::verdict_key(&slug, n))
     {
         return Some(format!("{slug}#{n} is merged or closed"));
     }

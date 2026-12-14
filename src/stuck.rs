@@ -1745,7 +1745,7 @@ fn merged(s: &State, events: &[Event], id: &str) -> bool {
             && matches!(&e.body, Body::Known(Known::MsgSent(m))
                 if m.kind == "READY"
                     && crate::review::pr_of(&m.reference, &m.text)
-                        .is_some_and(|(slug, n)| s.done_prs.contains(&State::verdict_key(&slug, n))))
+                        .is_some_and(|(slug, n)| s.pr_ended(&State::verdict_key(&slug, n))))
     })
 }
 

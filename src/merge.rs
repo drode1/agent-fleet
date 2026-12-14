@@ -1,8 +1,9 @@
-//! `agent-fleet merge <owner/repo>#<pr> <sha>`: the one way an approved PR merges. The reviewer's
-//! `VERDICT: READY <sha>` must be the PR's last comment and the head still that sha; no pin may
+//! `agent-fleet merge <owner/repo>#<pr> <sha>`: the one way an approved PR merges. The PR
+//! lifecycle's kept `review.verdict` must be READY at the head still named by `sha`; no pin may
 //! move backwards; the repository's own gate (fleet.toml `[merge] gate`) or its required CI
-//! checks must pass; then `gh pr merge --squash --match-head-commit`, never `--admin`, and
-//! `merge.done` in the log.
+//! checks must pass; then `gh pr merge --squash --match-head-commit`, never `--admin`. A PR
+//! seen merged (or no longer open) ends with `merge.done` in the log; one only issued to a
+//! merge queue is not terminal and spends no verdict.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -87,17 +88,22 @@ fn verdict<'a>(
         return Err("the hub is unreadable, so no `review.verdict` proves anything; retry".into());
     };
     let key = crate::state::State::verdict_key(repo, pr);
-    let Some(v) = state.verdicts.get(&key) else {
-        return Err(format!(
+    let missing = || {
+        format!(
             "no verdict on the hub: the PR's reviewer or a lead writes one with `agent-fleet verdict {key} READY <sha>`"
-        ));
+        )
     };
-    if let Some(why) = &v.refused {
-        return Err(format!("the verdict by {} is refused: {why}", v.by));
-    }
-    match v.verdict {
-        crate::event::Verdict::Changes => Err(format!("CHANGES at {} by {}", sha8(&v.sha), v.by)),
-        crate::event::Verdict::Ready => Ok((v.sha.as_str(), v.by.as_str())),
+    let Some(v) = state.verdict_of(repo, pr) else {
+        return Err(missing());
+    };
+    use crate::pr_lifecycle::VerdictState;
+    match v {
+        VerdictState::None => Err(missing()),
+        VerdictState::Refused { by, why, .. } => {
+            Err(format!("the verdict by {by} is refused: {why}"))
+        }
+        VerdictState::Changes { sha, by, .. } => Err(format!("CHANGES at {} by {}", sha8(sha), by)),
+        VerdictState::Ready { sha, by, .. } => Ok((sha.as_str(), by.as_str())),
     }
 }
 
@@ -382,70 +388,6 @@ pub async fn plan(gh_bin: &str, repo: &str, pr: u64) -> Result<Config> {
     config(gh_bin, repo, base).await
 }
 
-/// Who may post a verdict: the repository's owner, members and collaborators. Every fleet agent
-/// posts as one such account, so the author is not checked beyond that; a passer-by on a
-/// public repository is.
-const REVIEWERS: [&str; 3] = ["OWNER", "MEMBER", "COLLABORATOR"];
-
-/// The PR's issue comments, oldest first, as `(body, author association)`. Unreadable refuses:
-/// failing open would merge an unreviewed head.
-async fn comment_rows(a: &Ask<'_>) -> Result<Vec<(String, String)>> {
-    let path = format!("repos/{}/issues/{}/comments", a.repo, a.pr);
-    let out = gh(
-        a.gh,
-        &[
-            "api",
-            "--paginate",
-            &path,
-            "--jq",
-            ".[] | [.body, .author_association] | @json",
-        ],
-        &[],
-    )
-    .await
-    .context("the verdict is unreadable")?;
-    let mut comments = Vec::new();
-    for l in out.lines().filter(|l| !l.trim().is_empty()) {
-        let c: Option<(String, String)> =
-            serde_json::from_str(l).context("the verdict is unreadable")?;
-        if let Some(c) = c {
-            comments.push(c);
-        }
-    }
-    Ok(comments)
-}
-
-/// The sha a strict `REVIEW: <sha> <n> findings` last line names, and its findings count.
-/// Prefixes are 7 to 40 hex digits of `sha`, the same rule as the merge's approved sha.
-fn review_at(body: &str, sha: &str) -> Option<u64> {
-    let last = body
-        .lines()
-        .rev()
-        .map(|l| l.trim_matches(|ch: char| ch.is_whitespace() || ch == '*' || ch == '`'))
-        .find(|l| !l.is_empty())?;
-    let rest = last.strip_prefix("REVIEW: ")?;
-    let mut parts = rest.split_whitespace();
-    let at = parts.next()?.to_ascii_lowercase();
-    let n = parts.next()?.parse::<u64>().ok()?;
-    if !matches!(parts.next(), Some("finding" | "findings")) || parts.next().is_some() {
-        return None;
-    }
-    if !(7..=40).contains(&at.len()) || !at.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    sha.to_ascii_lowercase().starts_with(&at).then_some(n)
-}
-
-/// The newest owner/member/collaborator review comment at `sha`, if one is there.
-fn review_findings(comments: &[(String, String)], sha: &str) -> Option<u64> {
-    comments.iter().rev().find_map(|(body, who)| {
-        REVIEWERS
-            .contains(&who.as_str())
-            .then(|| review_at(body, sha))
-            .flatten()
-    })
-}
-
 /// The verdict check: the hub's kept `review.verdict` (a comment never proves one, #434). Ok
 /// is the sha the READY named — the head itself, or the ancestor a clean base-merge chain
 /// carried it from — and `say` has already printed who gave it.
@@ -479,199 +421,217 @@ fn sha8(s: &str) -> &str {
     &s[..8.min(s.len())]
 }
 
-/// Whether a `review::serve` spawn is for this PR at this sha: its own `why` or its task's
-/// title names both (`<repo>#<pr>` and the sha's 8-char prefix).
-fn reviewer_spawn_matches(
-    sp: &crate::state::Spawn,
+/// A due review's state once the hub evidence is read.
+#[derive(Debug, PartialEq)]
+enum ReviewDue {
+    /// The reviewer is still accountable for the review: its agent, the sha it reviews and
+    /// when the run began.
+    Waiting {
+        agent: String,
+        sha: String,
+        since: DateTime<Utc>,
+        /// False while the lifecycle is `Due`: the worker host owes the spawn, nothing runs yet.
+        spawned: bool,
+    },
+    /// The reviewer is gone without posting one, with why.
+    Gone { sha: String, why: String },
+    /// The reviewer wrote `review.posted` at this sha, with this findings count.
+    Reviewed { sha: String, findings: u64 },
+}
+
+/// `agent:<host>/<session>/<name>`'s host and session.
+fn worker_place(agent: &str) -> Option<(&str, &str)> {
+    let mut parts = agent.strip_prefix("agent:")?.split('/');
+    let host = parts.next()?;
+    let session = parts.next()?;
+    (!host.is_empty() && !session.is_empty()).then_some((host, session))
+}
+
+/// The reviewer a READY whose spawn is not folded yet will become, or why none can start. The
+/// READY itself is durable lifecycle evidence, so this no longer expires with `State.reports`.
+#[allow(clippy::too_many_arguments)]
+fn reviewer_candidate(
     state: &crate::state::State,
     repo: &str,
     pr: u64,
     sha: &str,
-) -> bool {
-    if !crate::review::made(sp) {
-        return false;
+    worker: &str,
+    since: DateTime<Utc>,
+    worker_repo: Option<&str>,
+    reviewer_profile: &str,
+    cfg: &ReviewConfig,
+    now: DateTime<Utc>,
+) -> ReviewDue {
+    let reviewer = cfg.profiles.get(reviewer_profile);
+    let name = crate::review::reviewer_name(
+        state,
+        reviewer.map(|p| p.prefix.as_str()).unwrap_or_default(),
+        worker,
+        repo,
+        pr,
+        sha,
+    );
+    let Some((worker_host, session)) = worker_place(worker) else {
+        return ReviewDue::Gone {
+            sha: sha.into(),
+            why: format!("the worker id {worker} does not name its host and session"),
+        };
+    };
+    let host = state.hosts.get(worker_host);
+    let stale = host.is_some_and(|h| now - h.ts > crate::doctor::HOST_LIVE);
+    // A missing record may be a host that has just started and not reported yet. Past one liveness
+    // window, though, there is no writer left that can owe this spawn.
+    let missing = host.is_none() && now - since > crate::doctor::HOST_LIVE;
+    if stale || missing {
+        return ReviewDue::Gone {
+            sha: sha.into(),
+            why: format!(
+                "the worker host {worker_host} is not live, so it cannot write this reviewer spawn"
+            ),
+        };
     }
-    let title = state
-        .tasks
-        .get(&crate::review::task_of(sp))
-        .map(|t| t.title.as_str())
-        .unwrap_or_default();
-    let text = format!("{}\n{}", sp.request.why, title).to_ascii_lowercase();
-    text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()))
-        && text.contains(&sha8(sha).to_ascii_lowercase())
+    // review::want: the reviewer works in the worker's own tree, on its host (#569). With no
+    // tree of the PR's repository to review in, no reviewer starts: said at once.
+    let sp = crate::spawn::find_spawn(state, worker);
+    let worker_repo = sp
+        .map(|sp| sp.request.repo.as_str())
+        .or(worker_repo)
+        .unwrap_or(repo);
+    if !worker_repo.eq_ignore_ascii_case(repo) {
+        return ReviewDue::Gone {
+            sha: sha.into(),
+            why: format!(
+                "no reviewer host: {worker}'s tree is of {worker_repo}, not of {repo}: it cannot be reviewed there"
+            ),
+        };
+    }
+    let tree = sp.is_some_and(|sp| {
+        !sp.request.in_place
+            && sp
+                .result
+                .as_ref()
+                .is_some_and(|r| r.ok && r.worktree.is_some())
+    });
+    if !tree {
+        return ReviewDue::Gone {
+            sha: sha.into(),
+            why: format!("no reviewer host: {worker} has no worktree of its own to review in"),
+        };
+    }
+    match crate::review::reviewer_host(
+        state,
+        (
+            reviewer.map(|p| p.kind.as_str()).unwrap_or_default(),
+            reviewer.and_then(|p| p.host.as_deref()),
+        ),
+        worker_host,
+        worker_repo,
+    ) {
+        Ok(host) => ReviewDue::Waiting {
+            agent: format!("agent:{host}/{session}/{name}"),
+            sha: sha.into(),
+            since,
+            spawned: false,
+        },
+        Err(why) => ReviewDue::Gone {
+            sha: sha.into(),
+            why: format!("no reviewer host: {why}"),
+        },
+    }
 }
 
-/// A due review's state once the hub evidence is read.
-#[derive(Debug, PartialEq)]
-enum ReviewDue {
-    /// The reviewer is still accountable for the review: its agent and when the run began.
-    Waiting { agent: String, since: DateTime<Utc> },
-    /// The reviewer is gone without posting one, with why.
-    Gone { why: String },
-}
-
-/// The independent review due for `<repo>#<pr>` at `sha`, if the hub shows one. A reviewer
-/// spawn is the durable evidence; before it lands, a fresh READY at the same sha from a worker
-/// whose profile names `review` is enough. A failed spawn, retired reviewer, reviewer down past
-/// `GONE_AFTER` or closed reviewer task is gone, not pending.
+/// The independent review due for `<repo>#<pr>` at its newest durable READY, if the worker's
+/// profile names a reviewer. The PR lifecycle is the evidence: a later ordinary tell cannot
+/// erase the READY, and the reviewer spawn/report events move that one value. `merge` never
+/// recomputes this from last reports, free-text spawns or PR comments.
 fn review_due(
     state: &crate::state::State,
     repo: &str,
     pr: u64,
-    sha: &str,
     cfg: &ReviewConfig,
     now: DateTime<Utc>,
 ) -> Option<ReviewDue> {
-    let sp = state
-        .spawns
-        .values()
-        .filter(|sp| reviewer_spawn_matches(sp, state, repo, pr, sha))
-        .max_by_key(|sp| sp.since);
-    if let Some(sp) = sp {
-        if let Some(result) = &sp.result
-            && !result.ok
-        {
-            let error = result
-                .error
-                .as_deref()
-                .map(|e| format!(": {e}"))
-                .unwrap_or_default();
-            return Some(ReviewDue::Gone {
-                why: format!("its spawn failed{error}"),
-            });
+    use crate::pr_lifecycle::{ReviewState, same_sha};
+    let open = state.open_pr(repo, pr)?;
+    let ready = open.ready.as_ref()?;
+    let profile = ready.profile.as_deref().or_else(|| {
+        crate::spawn::find_spawn(state, &ready.worker).map(|sp| sp.request.profile.as_str())
+    })?;
+    let reviewer_profile = cfg.profiles.get(profile)?.review.as_ref()?;
+    let waiting_before_spawn = || {
+        reviewer_candidate(
+            state,
+            repo,
+            pr,
+            &ready.sha,
+            &ready.worker,
+            ready.at,
+            ready.repo.as_deref(),
+            reviewer_profile,
+            cfg,
+            now,
+        )
+    };
+    match &open.review {
+        ReviewState::Reviewed {
+            sha: at, findings, ..
+        } if same_sha(at, &ready.sha) => Some(ReviewDue::Reviewed {
+            sha: at.clone(),
+            findings: *findings,
+        }),
+        ReviewState::Gone { sha: at, why, .. } if same_sha(at, &ready.sha) => {
+            Some(ReviewDue::Gone {
+                sha: at.clone(),
+                why: why.clone(),
+            })
         }
-        // Only a retire asked since this reviewer's spawn: an older one retired an earlier one.
-        let retired = state
-            .retires
-            .values()
-            .any(|r| r.removed() && r.request.agent == sp.request.agent && r.since >= sp.since);
-        if retired {
-            return Some(ReviewDue::Gone {
-                why: "its agent is retired".into(),
-            });
+        ReviewState::Requested {
+            sha: at,
+            reviewer,
+            since,
+            ..
         }
-        // A handoff moved the review task to a replacement that is up: it still reviews.
-        let task = state.tasks.get(&crate::review::task_of(sp));
-        if let Some(t) = task
-            && !t.state.is_terminal()
-            && let Some(owner) = t.owner.as_deref()
-            && owner != sp.request.agent
-            && state.agents.contains_key(owner)
-        {
-            return Some(ReviewDue::Waiting {
-                agent: owner.to_string(),
-                since: t.assigned_at.unwrap_or(t.since),
-            });
+        | ReviewState::Running {
+            sha: at,
+            reviewer,
+            since,
+            ..
+        } if same_sha(at, &ready.sha) => {
+            if let Some((reviewer_host, _)) = worker_place(reviewer) {
+                let host = state.hosts.get(reviewer_host);
+                let stale = host.is_some_and(|h| now - h.ts > crate::doctor::HOST_LIVE);
+                // A missing record may be a host that has just started and not reported yet.
+                // Past one liveness window, though, there is no live writer behind this reviewer.
+                let missing = host.is_none() && now - *since > crate::doctor::HOST_LIVE;
+                if stale || missing {
+                    return Some(ReviewDue::Gone {
+                        sha: at.clone(),
+                        why: format!("its host {reviewer_host} is not live"),
+                    });
+                }
+            }
+            let down_since = match &open.review {
+                ReviewState::Requested { down_since, .. }
+                | ReviewState::Running { down_since, .. } => down_since,
+                _ => &None,
+            };
+            if let Some(down) = down_since
+                && now - *down >= crate::state::GONE_AFTER
+            {
+                return Some(ReviewDue::Gone {
+                    sha: at.clone(),
+                    why: format!("its agent is down since {} UTC", down.format("%H:%M")),
+                });
+            }
+            Some(ReviewDue::Waiting {
+                agent: reviewer.clone(),
+                sha: at.clone(),
+                since: *since,
+                spawned: true,
+            })
         }
-        // Down and not back past `GONE_AFTER` (any `agent.down`: a closed pane nobody retired,
-        // a herdr outage): nobody is left to post the review, so it must not hold the merge
-        // forever. A down older than this spawn belongs to an earlier agent of the name.
-        if !state.agents.contains_key(&sp.request.agent)
-            && let Some(down) = state.agents.away_since(&sp.request.agent)
-            && down >= sp.since
-            && now - down >= crate::state::GONE_AFTER
-        {
-            return Some(ReviewDue::Gone {
-                why: format!("its agent is down since {} UTC", down.format("%H:%M")),
-            });
-        }
-        if state
-            .tasks
-            .get(&crate::review::task_of(sp))
-            .is_some_and(|t| t.state.is_terminal())
-        {
-            return Some(ReviewDue::Gone {
-                why: "its task is closed".into(),
-            });
-        }
-        return Some(ReviewDue::Waiting {
-            agent: sp.request.agent.clone(),
-            since: sp.answered.unwrap_or(sp.since),
-        });
+        _ => Some(waiting_before_spawn()),
     }
-
-    // The host writes the reviewer on its next tick. Until that spawn is in the replica, the
-    // READY itself is the only evidence, so only a fresh one counts.
-    let mut due: Option<ReviewDue> = None;
-    for (worker_id, report) in &state.reports {
-        if !report.kind.eq_ignore_ascii_case("READY") || now - report.since > crate::review::FRESH {
-            continue;
-        }
-        let Some((slug, n)) = crate::review::pr_of(&report.reference, &report.text) else {
-            continue;
-        };
-        let Some(ready_sha) = crate::review::sha_of(&report.text) else {
-            continue;
-        };
-        if n != pr || !slug.eq_ignore_ascii_case(repo) || !ready_sha.eq_ignore_ascii_case(sha) {
-            continue;
-        }
-        let Some(worker) = crate::spawn::find_spawn(state, worker_id) else {
-            continue;
-        };
-        let Some(profile) = cfg.profiles.get(&worker.request.profile) else {
-            continue;
-        };
-        let Some(reviewer_profile) = &profile.review else {
-            continue;
-        };
-        let reviewer = cfg.profiles.get(reviewer_profile);
-        let name = format!(
-            "{}rv{pr}-{}",
-            reviewer.map(|p| p.prefix.as_str()).unwrap_or_default(),
-            sha8(sha)
-        );
-        // The host the worker's host will choose (`review::reviewer_host`): the worker's own,
-        // where its tree is (#569). With none, or no tree to review in, no reviewer starts:
-        // said at once, not after the READY's hour (#487).
-        let w = &worker.request;
-        let tree = worker
-            .result
-            .as_ref()
-            .is_some_and(|r| r.ok && r.worktree.is_some())
-            && !w.in_place;
-        let host = if !w.repo.eq_ignore_ascii_case(repo) {
-            Err(format!(
-                "{worker_id}'s tree is of {}, not of {repo}: it cannot be reviewed there",
-                w.repo
-            ))
-        } else if tree {
-            crate::review::reviewer_host(
-                state,
-                (
-                    reviewer.map(|p| p.kind.as_str()).unwrap_or_default(),
-                    reviewer.and_then(|p| p.host.as_deref()),
-                ),
-                &w.host,
-                &w.repo,
-            )
-        } else {
-            Err(format!(
-                "{worker_id} has no worktree of its own to review in"
-            ))
-        };
-        let candidate = match host {
-            Ok(host) => ReviewDue::Waiting {
-                agent: format!("agent:{host}/{}/{name}", w.session),
-                since: report.since,
-            },
-            Err(why) => ReviewDue::Gone {
-                why: format!("no reviewer host: {why}"),
-            },
-        };
-        let replace = match (&due, &candidate) {
-            (None, _) => true,
-            (
-                Some(ReviewDue::Waiting { since: old, .. }),
-                ReviewDue::Waiting { since: new, .. },
-            ) => new > old,
-            _ => false,
-        };
-        if replace {
-            due = Some(candidate);
-        }
-    }
-    due
 }
 
 /// `7m`, `1h2m` or `45s`: how long a review has run, compact enough for a refusal line.
@@ -686,44 +646,73 @@ fn ran_for(now: DateTime<Utc>, since: DateTime<Utc>) -> String {
     }
 }
 
-/// The independent-review gate. `sha` is the sha the READY named, which is the merge head except
-/// when the verdict carried across clean base merges. Nothing changes when the hub shows neither
-/// a reviewer nor a fresh READY from a profile with `review`; an unreadable hub refuses. The
-/// PR's comments are read only once a review proves due: their `REVIEW:` line accounts for it.
+/// The independent-review gate. `approved_sha` is the verdict's sha, which carries across clean
+/// base merges; the review itself is due at the lifecycle's newest durable worker READY, so a
+/// newer READY cannot silently retire the second check. Nothing changes when the worker's
+/// profile names no reviewer; an unreadable hub refuses. PR comments are the human-readable
+/// trail only: the durable evidence is the lifecycle's `review.posted`.
 async fn review_gate(
     a: &Ask<'_>,
-    sha: &str,
+    approved_sha: &str,
+    state: Option<&crate::state::State>,
     cfg: &ReviewConfig,
     say: &(dyn Fn(String) + Sync),
 ) -> Result<()> {
-    let at = sha8(sha);
+    let approved_at = sha8(approved_sha);
     if let Some(reason) = a.skip_review {
-        say(format!("#{p}: review skipped at {at}: {reason}", p = a.pr));
+        say(format!(
+            "#{p}: review skipped at {approved_at}: {reason}",
+            p = a.pr
+        ));
         return Ok(());
     }
-    let Some(state) = a.hub else {
+    let Some(state) = state else {
         bail!(
             "#{}: cannot read the hub to check the due review; retry or --skip-review <reason>",
             a.pr
         );
     };
     let now = Utc::now();
-    let Some(due) = review_due(state, a.repo, a.pr, sha, cfg, now) else {
-        return Ok(());
-    };
-    if let Some(n) = review_findings(&comment_rows(a).await?, sha) {
-        say(format!("#{p}: review at {at}: {n} findings", p = a.pr));
-        return Ok(());
-    }
-    match due {
-        ReviewDue::Gone { why } => {
-            say(format!("#{p}: review missing at {at}: {why}", p = a.pr));
+    match review_due(state, a.repo, a.pr, cfg, now) {
+        None => Ok(()),
+        Some(ReviewDue::Reviewed { sha, findings }) => {
+            say(format!(
+                "#{p}: review at {}: {findings} findings",
+                sha8(&sha),
+                p = a.pr
+            ));
             Ok(())
         }
-        ReviewDue::Waiting { agent, since } => bail!(
-            "#{p}: review at {at} is due from {agent} (running {ran}); wait for its REVIEW comment or use --skip-review <reason>",
+        Some(ReviewDue::Gone { sha, why }) => {
+            say(format!(
+                "#{p}: review missing at {}: {why}",
+                sha8(&sha),
+                p = a.pr
+            ));
+            Ok(())
+        }
+        Some(ReviewDue::Waiting {
+            agent,
+            sha,
+            since,
+            spawned: true,
+        }) => bail!(
+            "#{p}: review at {} is due from {agent} (running {ran}); wait for its review or use --skip-review <reason>",
+            sha8(&sha),
             p = a.pr,
             ran = ran_for(now, since)
+        ),
+        Some(ReviewDue::Waiting {
+            agent,
+            sha,
+            since,
+            spawned: false,
+        }) => bail!(
+            "#{p}: review at {} is due from {agent}, but no reviewer spawn written since the READY {ago} ago; host {h} owes it (its log says why if it cannot); wait for its review or use --skip-review <reason>",
+            sha8(&sha),
+            p = a.pr,
+            ago = ran_for(now, since),
+            h = worker_place(&agent).map_or("?", |(h, _)| h)
         ),
     }
 }
@@ -1490,7 +1479,7 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
     let head = pr.head;
     let cfg = base_config(a.gh, a.repo, &pr.base).await?;
     let approved_sha = approved(a, a.hub, &pr.base, &head, say).await?;
-    review_gate(a, &approved_sha, &cfg.review, say).await?;
+    review_gate(a, &approved_sha, a.hub, &cfg.review, say).await?;
     pins(a, &pr.base, say).await?;
     let mut mergeable = pr.mergeable;
     for _ in 0..5 {
@@ -1507,8 +1496,8 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
         Some(g) => run_gate(a, g, &pr.base, &head, say).await?,
         None => required_checks(a, say).await?,
     }
-    // Again right before the merge: the gate takes minutes, and a push or a verdict written
-    // meanwhile (a CHANGES, a READY at another sha) must still stop it.
+    // Again right before the merge: the gate takes minutes, and a push, a verdict or a fresh
+    // READY written meanwhile must still stop it.
     let now = pr_view(a).await?;
     if now.head != head {
         bail!(
@@ -1521,6 +1510,7 @@ pub async fn run(a: &Ask<'_>, say: &(dyn Fn(String) + Sync)) -> Result<Merged> {
         None => a.hub.cloned(),
     };
     let approved_sha = approved(a, fresh.as_ref(), &pr.base, &head, say).await?;
+    review_gate(a, &approved_sha, fresh.as_ref(), &cfg.review, say).await?;
     let nn = n.to_string();
     gh(
         a.gh,
@@ -1586,6 +1576,29 @@ pub fn merged_line(repo: &str, pr: u64, m: &Merged) -> String {
             m.head
         ),
     }
+}
+
+/// The `merge.done` a terminal run owes, if it is terminal: a PR seen merged (whether this
+/// run merged it or a repeated request found it so) ends the lifecycle. A merge merely issued
+/// to a queue is not terminal, so it owes none yet.
+pub(crate) fn terminal_done(
+    repo: &str,
+    pr: u64,
+    m: Merged,
+    skip_review: Option<&str>,
+) -> Option<crate::event::MergeDone> {
+    if !m.already && m.commit.is_none() {
+        return None;
+    }
+    Some(done(repo, pr, m, skip_review))
+}
+
+/// What a local `agent-fleet merge` says when it only queued the merge: no host watches it, so
+/// its PR lifecycle stays open until a run finds the PR merged and writes `merge.done`.
+pub(crate) fn queued_note(repo: &str, pr: u64, sha: &str) -> String {
+    format!(
+        "{repo}#{pr}: merge.done is not written while the merge is queued; once GitHub shows it MERGED, run `agent-fleet merge {repo}#{pr} {sha}` again to end its PR lifecycle"
+    )
 }
 
 /// The `merge.done` of a merged PR.
@@ -1661,6 +1674,132 @@ pub fn due(
     (run, expired)
 }
 
+/// Answered ok merge requests of this host whose PR lifecycle is still open. One can be a
+/// merge only issued to a queue; the host keeps watching it until GitHub makes it terminal and
+/// then writes the missing `merge.done`.
+fn terminal_watch_due(state: &crate::state::State, host: &str) -> Vec<String> {
+    state
+        .merges
+        .iter()
+        .filter(|(_, m)| {
+            m.request.host == host
+                && m.result.as_ref().is_some_and(|r| r.ok)
+                && !matches!(
+                    state.prs.get(&crate::state::State::verdict_key(
+                        &m.request.repo,
+                        m.request.pr
+                    )),
+                    Some(crate::pr_lifecycle::PrLifecycle::Ended(_))
+                )
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// The terminal decision of one GitHub read for a merge watch: `Some` is the `merge.done` to
+/// write, `None` means the PR is still open and the watch continues.
+fn terminal_watch_done(
+    repo: &str,
+    pr: u64,
+    requested_sha: &str,
+    skip_review: Option<&str>,
+    p: &Pr,
+) -> Option<crate::event::MergeDone> {
+    if p.state == "MERGED" {
+        let matching = head_matches(&p.head, requested_sha).is_ok();
+        let merged = Merged {
+            head: p.head.clone(),
+            commit: p.commit.clone(),
+            already: true,
+        };
+        let skip = matching.then_some(skip_review).flatten();
+        return terminal_done(repo, pr, merged, skip);
+    }
+    (p.state != "OPEN").then(|| crate::event::MergeDone {
+        repo: repo.into(),
+        pr,
+        sha: requested_sha.into(),
+        commit: None,
+        skip_review: None,
+    })
+}
+
+/// Keep GitHub in view for a merge the host answered ok while its PR lifecycle is still open:
+/// usually one only issued to a merge queue. When GitHub makes the PR terminal, write the
+/// `merge.done` the lifecycle needs. The task lives until then or until the host restarts; a
+/// restart selects the still-open request again.
+async fn watch_terminal(host: std::sync::Arc<crate::host::Host>, m: crate::state::Merge) {
+    let r = &m.request;
+    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    let none = || bail!("no checkout");
+    let ask = Ask {
+        gh: &gh,
+        repo: &r.repo,
+        pr: r.pr,
+        sha: &r.sha,
+        allow_pin_rewind: None,
+        skip_review: None,
+        hub: None,
+        hub_now: None,
+        checkout: &none,
+        tick: Duration::from_secs(1),
+    };
+    follow_terminal(
+        (&r.repo, r.pr, &r.sha, r.skip_review.as_deref()),
+        Duration::from_secs(15),
+        || pr_view(&ask),
+        |done| {
+            host.publish(Envelope::new(
+                host.actor(),
+                &m.project,
+                crate::event::Known::MergeDone(done),
+            ))
+        },
+        &|l| eprintln!("agent-fleet host: merge: {l}"),
+    )
+    .await;
+}
+
+/// `watch_terminal`'s loop: reads the PR with backoff from `wait` up to 5 min until it is
+/// terminal and its `merge.done` is written. A failed write is tried again on the next read; a
+/// read error is said once until it changes.
+async fn follow_terminal<V, P>(
+    (repo, pr, sha, skip_review): (&str, u64, &str, Option<&str>),
+    mut wait: Duration,
+    mut view: impl FnMut() -> V,
+    mut publish: impl FnMut(crate::event::MergeDone) -> P,
+    say: &(dyn Fn(String) + Sync),
+) where
+    V: std::future::Future<Output = Result<Pr>>,
+    P: std::future::Future<Output = bool>,
+{
+    let mut last: Option<String> = None;
+    loop {
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(Duration::from_secs(300));
+        let p = match view().await {
+            Ok(p) => p,
+            Err(e) => {
+                let e = format!("{e:#}");
+                if last.as_deref() != Some(e.as_str()) {
+                    say(format!("{repo}#{pr}: watching for its end: {e}"));
+                }
+                last = Some(e);
+                continue;
+            }
+        };
+        last = None;
+        if let Some(done) = terminal_watch_done(repo, pr, sha, skip_review, &p) {
+            if publish(done).await {
+                return;
+            }
+            say(format!(
+                "{repo}#{pr}: merge.done not written; tried again on the next read"
+            ));
+        }
+    }
+}
+
 /// `merge.result` for request `id`, tried 3 times: a lost answer leaves its asker waiting 75 min.
 async fn answer(host: &crate::host::Host, id: &str, ok: bool, text: String) {
     for _ in 0..3 {
@@ -1686,8 +1825,17 @@ async fn answer(host: &crate::host::Host, id: &str, ok: bool, text: String) {
 pub fn serve(
     host: &std::sync::Arc<crate::host::Host>,
     seen: &mut std::collections::HashSet<String>,
+    terminal_seen: &mut std::collections::HashSet<String>,
 ) {
     let Ok(view) = host.view() else { return };
+    for id in terminal_watch_due(&view.state, &host.cfg.host) {
+        if terminal_seen.insert(id.clone())
+            && let Some(m) = view.state.merges.get(&id).cloned()
+        {
+            let host = host.clone();
+            tokio::spawn(async move { watch_terminal(host, m).await });
+        }
+    }
     let (todo, expired) = due(&view.state, &host.cfg.host, seen, chrono::Utc::now());
     for id in expired {
         let Some(m) = view.state.merges.get(&id).cloned() else {
@@ -1711,24 +1859,31 @@ pub fn serve(
                 checkout: &none,
                 tick: Duration::from_secs(1),
             };
-            let (ok, text) = match pr_view(&ask).await {
-                Ok(p) if p.state == "MERGED" && head_matches(&p.head, &r.sha).is_ok() => (
-                    true,
-                    merged_line(
-                        &r.repo,
-                        r.pr,
-                        &Merged {
-                            head: p.head,
-                            commit: p.commit,
-                            already: true,
-                        },
-                    ),
-                ),
+            let (ok, text, terminal) = match pr_view(&ask).await {
+                Ok(p) if p.state == "MERGED" && head_matches(&p.head, &r.sha).is_ok() => {
+                    let merged = Merged {
+                        head: p.head,
+                        commit: p.commit,
+                        already: true,
+                    };
+                    let text = merged_line(&r.repo, r.pr, &merged);
+                    let terminal = terminal_done(&r.repo, r.pr, merged, r.skip_review.as_deref());
+                    (true, text, terminal)
+                }
                 _ => (
                     false,
                     "expired: not picked up within 15 min, so not run here".to_string(),
+                    None,
                 ),
             };
+            if let Some(done) = terminal {
+                host.publish(Envelope::new(
+                    host.actor(),
+                    &m.project,
+                    crate::event::Known::MergeDone(done),
+                ))
+                .await;
+            }
             answer(&host, &id, ok, text).await;
         });
     }
@@ -1784,16 +1939,13 @@ pub fn serve(
             let ok = match out {
                 Ok(merged) => {
                     text.push(merged_line(&r.repo, r.pr, &merged));
-                    if !merged.already {
+                    if let Some(done) =
+                        terminal_done(&r.repo, r.pr, merged, r.skip_review.as_deref())
+                    {
                         host.publish(Envelope::new(
                             host.actor(),
                             &m.project,
-                            crate::event::Known::MergeDone(done(
-                                &r.repo,
-                                r.pr,
-                                merged,
-                                r.skip_review.as_deref(),
-                            )),
+                            crate::event::Known::MergeDone(done),
                         ))
                         .await;
                     }
@@ -1890,6 +2042,10 @@ esac
             f.put("head", H);
             f.comment(&format!("ok\nVERDICT: READY {H}"), "OWNER");
             f.put("checks", r#"[{"name":"build","bucket":"pass"}]"#);
+            f.put(
+                "fleet.toml",
+                "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+            );
             f
         }
         /// The PR's comments, oldest first: one line per `(body, author association)`.
@@ -1956,25 +2112,184 @@ esac
         }
     }
 
+    fn apply_agent(state: &mut crate::state::State, id: &str, body: crate::event::Known) {
+        let e = crate::event::Envelope::new(
+            crate::event::Actor {
+                kind: crate::event::ActorKind::Agent,
+                id: id.into(),
+            },
+            "r",
+            body,
+        );
+        state.apply(&e.into_event());
+    }
+
+    fn tell(_worker: &str, kind: &str, text: &str) -> crate::event::Known {
+        crate::event::Known::MsgSent(crate::event::MsgSent {
+            to: "agent:h/s/lead".into(),
+            kind: kind.into(),
+            reference: "o/r#7".into(),
+            text: text.into(),
+            closes: Vec::new(),
+            group: None,
+        })
+    }
+
+    fn apply_lead_verdict(state: &mut crate::state::State, v: crate::event::Verdict, sha: &str) {
+        let lead = "agent:h/s/lead";
+        apply_agent(
+            state,
+            lead,
+            crate::event::Known::AgentRole(crate::event::AgentRole {
+                agent: lead.into(),
+                level: Some(crate::event::Level::DomainLead),
+                lead: None,
+                domain: None,
+            }),
+        );
+        apply_agent(
+            state,
+            lead,
+            crate::event::Known::ReviewVerdict(crate::event::ReviewVerdict {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: sha.into(),
+                verdict: v,
+            }),
+        );
+    }
+
     /// A hub state whose kept verdict for o/r#7 is `v` at `sha`, written by a lead.
     fn verdict_state_at(v: crate::event::Verdict, sha: &str) -> crate::state::State {
         let mut state = crate::state::State::default();
-        state.verdicts.insert(
-            "o/r#7".into(),
-            crate::state::Verdict {
-                verdict: v,
-                sha: sha.to_ascii_lowercase(),
-                by: "agent:h/s/lead".into(),
-                refused: None,
-                since: chrono::Utc::now(),
-            },
-        );
+        apply_lead_verdict(&mut state, v, sha);
         state
     }
 
     /// A hub state whose kept verdict for o/r#7 is a lead's READY at `sha`.
     fn verdict_state(sha: &str) -> crate::state::State {
         verdict_state_at(crate::event::Verdict::Ready, sha)
+    }
+
+    /// A worker spawn of profile devin, up and folded through its READY at `sha`, before any
+    /// verdict is written.
+    fn worker_ready_unjudged(sha: &str) -> crate::state::State {
+        let mut state = crate::state::State::default();
+        let worker = "agent:h/s/dv-7";
+        state.spawns.insert(
+            "worker-spawn".into(),
+            crate::state::Spawn {
+                request: serde_json::from_value(json!({
+                    "name": "dv-7", "agent": worker, "host": "h", "session": "s",
+                    "repo": "o/r", "branch": "dv-7", "profile": "devin", "brief": "",
+                    "why": "issue"
+                }))
+                .unwrap(),
+                by: "agent:h/s/lead".into(),
+                project: "r".into(),
+                result: Some(crate::event::SpawnResult {
+                    agent: worker.into(),
+                    ok: true,
+                    pane: None,
+                    worktree: Some("/w/dv-7".into()),
+                    error: None,
+                }),
+                since: chrono::Utc::now(),
+                answered: Some(chrono::Utc::now()),
+            },
+        );
+        state.hosts.insert(
+            "h".into(),
+            serde_json::from_value(json!({
+                "disk_free": 1, "disk_total": 1, "agents": 1, "repos": ["o/r"],
+                "ts": chrono::Utc::now(),
+            }))
+            .unwrap(),
+        );
+        state.agents.insert(
+            worker.into(),
+            crate::state::Agent {
+                host: "h".into(),
+                kind: None,
+                pane: None,
+                state: crate::event::AgentState::Working,
+                since: chrono::Utc::now(),
+                worked: None,
+                finished: None,
+                session: "s".into(),
+                usage: None,
+                life: String::new(),
+            },
+        );
+        apply_agent(
+            &mut state,
+            worker,
+            tell(worker, "READY", &format!("gates green at {sha}")),
+        );
+        state
+    }
+
+    /// The worker's READY plus the lead's kept READY verdict at the same sha.
+    fn worker_ready(sha: &str) -> crate::state::State {
+        let mut state = worker_ready_unjudged(sha);
+        apply_lead_verdict(&mut state, crate::event::Verdict::Ready, sha);
+        state
+    }
+
+    /// A hub state folded from a worker's READY at `sha`, then a later ordinary tell: the
+    /// last-report projection no longer holds the READY, while the PR lifecycle must.
+    fn ready_then_talked_state(sha: &str) -> crate::state::State {
+        let mut state = worker_ready(sha);
+        let worker = "agent:h/s/dv-7";
+        apply_agent(
+            &mut state,
+            worker,
+            tell(worker, "NOTE", "one more fix in the same PR"),
+        );
+        state
+    }
+
+    #[tokio::test]
+    async fn a_later_tell_does_not_erase_the_ready_that_makes_review_due() {
+        let f = Fake::new();
+        f.put(
+            "fleet.toml",
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        );
+        let state = ready_then_talked_state(H);
+        let (r, _) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("review at 01234567 is due"), "{e}");
+        assert!(
+            !e.contains("running")
+                && e.contains("no reviewer spawn written")
+                && e.contains("host h owes it"),
+            "a reviewer never spawned is not running: {e}"
+        );
+        assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    #[test]
+    fn a_newer_ready_reopens_the_review_gate_when_the_verdict_is_at_the_old_sha() {
+        let new = "ffffffffffffffffffffffffffffffffffffffff";
+        let mut state = worker_ready(H);
+        let worker = "agent:h/s/dv-7";
+        apply_agent(
+            &mut state,
+            worker,
+            tell(worker, "READY", &format!("gates green at {new}")),
+        );
+        let cfg = review_config_of(
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "the newer READY's review must gate even though the verdict names the old sha"
+        );
     }
 
     #[test]
@@ -2020,6 +2335,51 @@ esac
             head_matches(H, "xyz"),
             Err("\"xyz\" is not a sha (7 to 40 hex digits)".into())
         );
+    }
+
+    #[test]
+    fn terminal_watch_follows_only_this_hosts_answered_ok_merges_while_the_pr_is_open() {
+        use crate::event::{MergeRequested, MergeResult};
+        use crate::state::{Merge, State};
+        let mut state = State::default();
+        for (id, pr, host, result) in [
+            ("watch", 7, "box", Some(true)),
+            ("refused", 8, "box", Some(false)),
+            ("theirs", 9, "mac", Some(true)),
+            ("running", 10, "box", None),
+            ("ended", 11, "box", Some(true)),
+        ] {
+            state.merges.insert(
+                id.into(),
+                Merge {
+                    request: MergeRequested {
+                        repo: "o/r".into(),
+                        pr,
+                        sha: H.into(),
+                        host: host.into(),
+                        allow_pin_rewind: None,
+                        skip_review: None,
+                    },
+                    by: "agent:mac/s/me".into(),
+                    project: "p".into(),
+                    result: result.map(|ok| MergeResult {
+                        ok,
+                        text: String::new(),
+                    }),
+                    since: Utc::now(),
+                },
+            );
+        }
+        state.prs.insert(
+            "o/r#11".into(),
+            crate::pr_lifecycle::PrLifecycle::Ended(crate::pr_lifecycle::PrEnded {
+                sha: H.into(),
+                commit: Some("m1".into()),
+                skip_review: None,
+                at: Utc::now(),
+            }),
+        );
+        assert_eq!(terminal_watch_due(&state, "box"), vec!["watch".to_string()]);
     }
 
     #[tokio::test]
@@ -2079,10 +2439,17 @@ esac
         // A refused verdict names its writer: the fold kept the implementer's verdict as
         // refused, with why.
         let f = Fake::new();
-        let mut state = verdict_state(H);
-        let v = state.verdicts.get_mut("o/r#7").unwrap();
-        v.by = "agent:h/s/dv-7".into();
-        v.refused = Some("agent:h/s/dv-7 is o/r#7's implementer".into());
+        let mut state = worker_ready_unjudged(H);
+        apply_agent(
+            &mut state,
+            "agent:h/s/dv-7",
+            crate::event::Known::ReviewVerdict(crate::event::ReviewVerdict {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: H.into(),
+                verdict: crate::event::Verdict::Ready,
+            }),
+        );
         let (r, _) = f.run_review(H, None, None, Some(&state)).await;
         let e = format!("{:#}", r.unwrap_err());
         assert!(
@@ -2127,9 +2494,67 @@ esac
         }
     }
 
-    /// A hub state with the lead's READY verdict at `sha` and `sp` on top.
+    fn reviewer_running(sha: &str) -> crate::state::Spawn {
+        let mut sp = reviewer_spawn(sha, None);
+        sp.result = Some(crate::event::SpawnResult {
+            agent: sp.request.agent.clone(),
+            ok: true,
+            pane: Some("w:rv".into()),
+            worktree: None,
+            error: None,
+        });
+        sp
+    }
+
+    /// The canonical review state this spawn represents, for merge-gate test setup.
+    fn review_state_of(sp: &crate::state::Spawn, sha: &str) -> crate::pr_lifecycle::ReviewState {
+        use crate::pr_lifecycle::ReviewState;
+        let task = crate::review::task_of(sp);
+        let reviewer = sp.request.agent.clone();
+        match &sp.result {
+            None => ReviewState::Requested {
+                sha: sha.into(),
+                worker: "agent:h/s/dv-7".into(),
+                spawn: "sp".into(),
+                task,
+                reviewer,
+                since: sp.since,
+                down_since: None,
+            },
+            Some(r) if r.ok => ReviewState::Running {
+                sha: sha.into(),
+                worker: "agent:h/s/dv-7".into(),
+                spawn: "sp".into(),
+                task,
+                reviewer,
+                since: sp.since,
+                down_since: None,
+            },
+            Some(r) => ReviewState::Gone {
+                sha: sha.into(),
+                why: format!(
+                    "its spawn failed{}",
+                    r.error
+                        .as_deref()
+                        .map(|e| format!(": {e}"))
+                        .unwrap_or_default()
+                ),
+                at: sp.since,
+            },
+        }
+    }
+
+    fn lifecycle_mut(state: &mut crate::state::State) -> &mut crate::pr_lifecycle::OpenPr {
+        match state.prs.get_mut("o/r#7").expect("a PR lifecycle") {
+            crate::pr_lifecycle::PrLifecycle::Open(open) => open.as_mut(),
+            crate::pr_lifecycle::PrLifecycle::Ended(_) => panic!("the PR lifecycle ended"),
+        }
+    }
+
+    /// A hub state with the lead's READY verdict, the worker's durable READY and `sp` on top.
     fn with_spawn_at(sp: crate::state::Spawn, sha: &str) -> crate::state::State {
-        let mut state = verdict_state(sha);
+        let mut state = worker_ready(sha);
+        lifecycle_mut(&mut state).review = review_state_of(&sp, sha);
         state.spawns.insert("sp".into(), sp);
         state
     }
@@ -2172,10 +2597,20 @@ esac
     #[tokio::test]
     async fn a_review_at_the_head_merges_and_prints_its_findings() {
         let f = Fake::new();
-        let state = with_spawn(reviewer_spawn(H, None));
+        let mut state = with_spawn(reviewer_running(H));
         let ready = format!("ok\nVERDICT: READY {H}");
         let review = format!("1. nit\n\nREVIEW: {} 3 findings", &H[..8]);
         f.comments(&[(&ready, "OWNER"), (&review, "MEMBER")]);
+        apply_agent(
+            &mut state,
+            "agent:h/s/s-rv7-01234567",
+            crate::event::Known::ReviewPosted(crate::event::ReviewPosted {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: H.into(),
+                findings: 3,
+            }),
+        );
         let (r, said) = f.run_review(H, None, None, Some(&state)).await;
         assert!(r.is_ok(), "{r:?}");
         assert!(
@@ -2233,18 +2668,23 @@ esac
                 error: None,
             }),
         );
-        let agent = sp.request.agent.clone();
         let task = crate::review::task_of(&sp);
         let mut state = with_spawn(sp);
         state.spawns.get_mut("sp").unwrap().since = chrono::Utc::now() - chrono::Duration::hours(1);
         let down = chrono::Utc::now() - crate::state::GONE_AFTER + chrono::Duration::minutes(1);
-        state.agents.insert_away(agent.clone(), down);
+        if let crate::pr_lifecycle::ReviewState::Running { down_since, .. } =
+            &mut lifecycle_mut(&mut state).review
+        {
+            *down_since = Some(down);
+        }
         let (r, _) = f.run_review(H, None, None, Some(&state)).await;
         let e = format!("{:#}", r.unwrap_err());
         assert!(e.contains("is due from agent:h/s/s-rv7-01234567"), "{e}");
-        state
-            .agents
-            .insert_away(agent, down - chrono::Duration::minutes(2));
+        if let crate::pr_lifecycle::ReviewState::Running { down_since, .. } =
+            &mut lifecycle_mut(&mut state).review
+        {
+            *down_since = Some(down - chrono::Duration::minutes(2));
+        }
         let (r, said) = f.run_review(H, None, None, Some(&state)).await;
         assert!(r.is_ok(), "{r:?}");
         assert!(
@@ -2266,7 +2706,7 @@ esac
             .unwrap(),
         );
         state.tasks.insert(
-            task,
+            task.clone(),
             serde_json::from_value(serde_json::json!({
                 "project": "r", "title": "review", "url": null, "state": "working",
                 "since": chrono::Utc::now(), "owner": next, "lead": null,
@@ -2274,6 +2714,37 @@ esac
             }))
             .unwrap(),
         );
+        let replacement: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "cx-rv7-01234567", "agent": next, "host": "h", "session": "s",
+            "repo": "o/r", "branch": "cx-rv7-01234567", "profile": "sonnet", "brief": "",
+            "replaces": "agent:h/s/s-rv7-01234567", "why": "handoff"
+        }))
+        .unwrap();
+        let spawn = crate::event::Envelope::new(
+            crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "r",
+            crate::event::Known::SpawnRequested(Box::new(replacement)),
+        )
+        .into_event();
+        state.apply(&spawn);
+        let assignment = crate::event::Envelope::new(
+            crate::event::Actor {
+                kind: crate::event::ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "r",
+            crate::event::Known::TaskAssigned(crate::event::TaskAssigned {
+                agent: next.into(),
+                lead: None,
+                expect: None,
+            }),
+        )
+        .task(&task)
+        .into_event();
+        state.apply(&assignment);
         let (r, _) = f.run_review(H, None, None, Some(&state)).await;
         let e = format!("{:#}", r.unwrap_err());
         assert!(e.contains(&format!("is due from {next}")), "{e}");
@@ -2337,31 +2808,17 @@ esac
     fn worker_ready_state(profile_toml: &str) -> (Fake, crate::state::State) {
         let f = Fake::new();
         f.put("fleet.toml", profile_toml);
-        let worker = "agent:h/s/dv-7";
-        let mut state = verdict_state(H);
-        state.reports.insert(
-            worker.into(),
-            crate::state::Report {
-                kind: "READY".into(),
-                reference: "o/r#7".into(),
-                text: format!("gates green at {H}"),
-                since: chrono::Utc::now() - chrono::Duration::minutes(2),
-            },
-        );
-        let mut sp = reviewer_spawn(H, None);
-        sp.by = "agent:h/s/lead".into();
-        sp.request.name = "dv-7".into();
-        sp.request.agent = worker.into();
-        sp.request.profile = "devin".into();
-        sp.request.why = "routed".into();
-        sp.result = Some(crate::event::SpawnResult {
-            agent: worker.into(),
-            ok: true,
-            pane: None,
-            worktree: Some("/w/dv-7".into()),
-            error: None,
-        });
-        state.spawns.insert("worker".into(), sp);
+        let mut state = worker_ready(H);
+        let age = chrono::Duration::minutes(2);
+        {
+            let open = lifecycle_mut(&mut state);
+            if let Some(ready) = &mut open.ready {
+                ready.at -= age;
+            }
+            if let crate::pr_lifecycle::ReviewState::Due { since, .. } = &mut open.review {
+                *since -= age;
+            }
+        }
         (f, state)
     }
 
@@ -2442,6 +2899,122 @@ esac
             "{said:?}"
         );
         assert!(f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    #[test]
+    fn a_due_review_falls_back_to_the_workers_repo_when_the_pr_repo_lacks_the_reviewer_profile() {
+        let mut state = worker_ready(H);
+        lifecycle_mut(&mut state).ready.as_mut().unwrap().repo = Some("o/worker".into());
+        let host = serde_json::json!({
+            "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/r"],
+            "claude_untrusted": ["o/r"], "ts": chrono::Utc::now(),
+        });
+        state
+            .hosts
+            .insert("h".into(), serde_json::from_value(host).unwrap());
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+review = \"sonnet\"
+",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                Some(ReviewDue::Waiting { .. })
+            ),
+            "review::want places the reviewer in the worker's repo here"
+        );
+    }
+
+    #[test]
+    fn a_running_review_whose_reviewer_host_is_stale_is_missing_not_waiting_forever() {
+        let sp = reviewer_spawn(
+            H,
+            Some(crate::event::SpawnResult {
+                agent: "agent:h/s/s-rv7-01234567".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: None,
+                error: None,
+            }),
+        );
+        let mut state = with_spawn(sp);
+        state.hosts.get_mut("h").unwrap().ts =
+            chrono::Utc::now() - crate::doctor::HOST_LIVE - chrono::Duration::seconds(1);
+        let cfg = review_config_of(
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                Some(ReviewDue::Gone { .. })
+            ),
+            "a reviewer host silent past its liveness window cannot still post the review"
+        );
+    }
+
+    #[test]
+    fn a_running_review_whose_reviewer_host_never_reported_is_missing_after_the_window() {
+        let sp = reviewer_spawn(
+            H,
+            Some(crate::event::SpawnResult {
+                agent: "agent:h/s/s-rv7-01234567".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: None,
+                error: None,
+            }),
+        );
+        let mut state = with_spawn(sp);
+        state.hosts.clear();
+        let older = chrono::Utc::now() - crate::doctor::HOST_LIVE - chrono::Duration::seconds(1);
+        match &mut lifecycle_mut(&mut state).review {
+            crate::pr_lifecycle::ReviewState::Running { since, .. } => *since = older,
+            _ => panic!("not running"),
+        }
+        let cfg = review_config_of(
+            "[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                Some(ReviewDue::Gone { .. })
+            ),
+            "a reviewer host with no liveness evidence at all cannot be waited on forever"
+        );
+    }
+
+    #[test]
+    fn a_due_review_whose_worker_host_is_stale_is_missing_not_waiting_forever() {
+        let mut state = worker_ready(H);
+        let host = serde_json::json!({
+            "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/r"],
+            "ts": chrono::Utc::now() - chrono::Duration::minutes(11),
+        });
+        state
+            .hosts
+            .insert("h".into(), serde_json::from_value(host).unwrap());
+        let cfg = review_config_of(
+            "[profiles.devin]
+kind = \"devin\"
+review = \"sonnet\"
+[profiles.sonnet]
+kind = \"claude\"
+prefix = \"s-\"
+",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                review_due(&state, "o/r", 7, &cfg, Utc::now()),
+                Some(ReviewDue::Gone { .. })
+            ),
+            "a dead worker host cannot ever write this reviewer"
+        );
     }
 
     #[tokio::test]
@@ -2672,10 +3245,21 @@ esac
         let (h, x) = approved_at_x(&f, &co, &|co| {
             sh(co, &["merge", "-q", "--no-edit", "main"]);
         });
-        let state = with_spawn_at(reviewer_spawn(&x, None), &x);
+        let state = with_spawn_at(reviewer_running(&x), &x);
         let ready = format!("ok\nVERDICT: READY {x}");
         let review = format!("looks good\nREVIEW: {x} 0 findings");
         f.comments(&[(&ready, "OWNER"), (&review, "OWNER")]);
+        let mut state = state;
+        apply_agent(
+            &mut state,
+            &format!("agent:h/s/s-rv7-{}", &x[..8]),
+            crate::event::Known::ReviewPosted(crate::event::ReviewPosted {
+                repo: "o/r".into(),
+                pr: 7,
+                sha: x.clone(),
+                findings: 0,
+            }),
+        );
         let (r, said) = f.run_review(&h, None, None, Some(&state)).await;
         assert!(r.is_ok(), "{r:?}");
         assert!(said.iter().any(|l| l.contains("carried")), "{said:?}");
@@ -2863,7 +3447,10 @@ esac
         };
         let gated = |exit: u8| {
             let f = Fake::new();
-            f.put("fleet.toml", "[merge]\ngate = \"gate.sh\"\n");
+            f.put(
+                "fleet.toml",
+                "[merge]\ngate = \"gate.sh\"\n[profiles.devin]\nkind = \"devin\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+            );
             let co = f.dir.path().join("checkout");
             std::fs::create_dir(&co).unwrap();
             let g = co.join("gate.sh");
@@ -2939,6 +3526,42 @@ esac
             .run_inner(H, None, None, Some(&verdict_state(H)), Some(&hub_now))
             .await;
         assert!(format!("{:#}", r.unwrap_err()).contains("CHANGES"));
+        assert!(!f.calls().contains("pr merge"));
+
+        // A fresh durable READY written while the gate runs reopens the independent review:
+        // the review evidence is re-read with the verdict, not only before the long gate.
+        let f = gated(0);
+        let mut initial = worker_ready(H);
+        if let Some(crate::pr_lifecycle::PrLifecycle::Open(open)) = initial.prs.get_mut("o/r#7") {
+            open.review = crate::pr_lifecycle::ReviewState::Reviewed {
+                sha: H.into(),
+                findings: 0,
+                by: "agent:h/s/rv".into(),
+                at: Utc::now(),
+            };
+        }
+        let mut reopened = initial.clone();
+        let new_ready = "ffffffffffffffffffffffffffffffffffffffff";
+        apply_agent(
+            &mut reopened,
+            "agent:h/s/dv-7",
+            tell(
+                "agent:h/s/dv-7",
+                "READY",
+                &format!("gates green at {new_ready}"),
+            ),
+        );
+        let hub_now = move || {
+            let s = reopened.clone();
+            Box::pin(async move { Some(s) })
+                as std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Option<crate::state::State>> + Send>,
+                >
+        };
+        let (r, _) = f
+            .run_inner(H, None, None, Some(&initial), Some(&hub_now))
+            .await;
+        assert!(format!("{:#}", r.unwrap_err()).contains("review at ffffffff is due"));
         assert!(!f.calls().contains("pr merge"));
 
         // The PR's own branch rewrote the gate: a checkout off the base branch still does not
@@ -3126,6 +3749,121 @@ esac
         let ((r, _), ()) = tokio::join!(f.run(H, None), other);
         assert!(r.is_ok(), "{r:?}");
         assert!(f.calls().contains("pr merge"));
+    }
+
+    /// A gh error is said once, not dropped, and a `merge.done` the hub did not take is written
+    /// again instead of leaving the lifecycle open until a restart.
+    #[tokio::test]
+    async fn the_terminal_watch_says_a_gh_error_once_and_retries_a_failed_write() {
+        let pr = |state: &str| Pr {
+            state: state.into(),
+            head: H.into(),
+            base: "main".into(),
+            mergeable: "MERGEABLE".into(),
+            commit: (state == "MERGED").then(|| "m1".into()),
+        };
+        let views = std::sync::Mutex::new(vec![
+            Ok(pr("MERGED")),
+            Ok(pr("MERGED")),
+            Ok(pr("OPEN")),
+            Err(anyhow!("gh: rate limited")),
+            Err(anyhow!("gh: rate limited")),
+        ]);
+        let (writes, said) = (
+            std::sync::Mutex::new(0),
+            std::sync::Mutex::new(Vec::<String>::new()),
+        );
+        follow_terminal(
+            ("o/r", 7, H, None),
+            Duration::from_millis(1),
+            || {
+                let v = views.lock().unwrap().pop().unwrap();
+                async move { v }
+            },
+            |done| {
+                assert_eq!(done.commit.as_deref(), Some("m1"));
+                let mut n = writes.lock().unwrap();
+                *n += 1;
+                let ok = *n > 1;
+                async move { ok }
+            },
+            &|l| said.lock().unwrap().push(l),
+        )
+        .await;
+        assert_eq!(*writes.lock().unwrap(), 2, "the failed write is retried");
+        let said = said.into_inner().unwrap();
+        assert_eq!(
+            said.iter().filter(|l| l.contains("rate limited")).count(),
+            1,
+            "{said:?}"
+        );
+        assert!(views.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_terminal_watch_writes_done_only_when_github_is_terminal() {
+        let view = |state: &str, head: &str| Pr {
+            state: state.into(),
+            head: head.into(),
+            base: "main".into(),
+            mergeable: "MERGEABLE".into(),
+            commit: (state == "MERGED").then(|| "m1".into()),
+        };
+        let done = terminal_watch_done("o/r", 7, H, Some("manually reviewed"), &view("MERGED", H))
+            .expect("merged at the requested head");
+        assert_eq!(done.sha, H);
+        assert_eq!(done.commit.as_deref(), Some("m1"));
+        assert_eq!(done.skip_review.as_deref(), Some("manually reviewed"));
+        let moved = terminal_watch_done(
+            "o/r",
+            7,
+            H,
+            Some("manually reviewed"),
+            &view("MERGED", "ffffffffffffffffffffffffffffffffffffffff"),
+        )
+        .expect("merged at another head is still terminal");
+        assert_eq!(moved.sha, "ffffffffffffffffffffffffffffffffffffffff");
+        assert_eq!(
+            moved.skip_review, None,
+            "the reason only belongs to its own head"
+        );
+        let closed = terminal_watch_done("o/r", 7, H, None, &view("CLOSED", H))
+            .expect("closed without merging is terminal");
+        assert_eq!(closed.sha, H);
+        assert_eq!(closed.commit, None);
+        assert!(
+            terminal_watch_done("o/r", 7, H, None, &view("OPEN", H)).is_none(),
+            "open: keep watching"
+        );
+    }
+
+    #[test]
+    fn merge_done_is_owed_for_a_merged_pr_never_for_one_only_issued() {
+        let merged = |commit, already| Merged {
+            head: H.into(),
+            commit,
+            already,
+        };
+        assert!(
+            terminal_done("o/r", 7, merged(Some("m1".into()), false), None).is_some(),
+            "a merge seen landed is terminal"
+        );
+        assert!(
+            terminal_done("o/r", 7, merged(None, true), None).is_some(),
+            "a repeated request that finds the PR merged is terminal even without a commit id"
+        );
+        assert!(
+            terminal_done("o/r", 7, merged(None, false), None).is_none(),
+            "a merge merely issued to a queue is not terminal: its verdict is not spent"
+        );
+    }
+
+    /// No host watches a merge the CLI only queued (#509): the note says how its lifecycle ends.
+    #[test]
+    fn a_locally_queued_merge_says_how_to_write_its_merge_done() {
+        let n = queued_note("o/r", 7, H);
+        assert!(n.contains("merge.done is not written"), "{n}");
+        assert!(n.contains(&format!("agent-fleet merge o/r#7 {H}")), "{n}");
     }
 
     #[tokio::test]

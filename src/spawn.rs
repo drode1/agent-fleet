@@ -4050,7 +4050,9 @@ pub async fn spawn_loop(host: Arc<Host>) {
     let mut sweep_seen: HashSet<String> = HashSet::new();
     let mut adopt_seen: HashSet<String> = HashSet::new();
     let mut merge_seen: HashSet<String> = HashSet::new();
+    let mut merge_terminal_seen: HashSet<String> = HashSet::new();
     let mut review_warned: HashSet<String> = HashSet::new();
+    let mut review_open_checks = std::collections::BTreeMap::new();
     let mut chores_seen = crate::chores::Seen::default();
     let mut queued_seen = crate::queued::Seen::default();
     // Names this process in every `spawn.started` it writes, so a restart can tell them apart.
@@ -4096,7 +4098,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         crate::retire::serve(&host, &mut retire_served).await;
         crate::retire::serve_sweeps(&host, &mut sweep_seen).await;
         crate::adopt::serve(&host, events, &mut adopt_seen).await;
-        crate::merge::serve(&host, &mut merge_seen);
+        crate::merge::serve(&host, &mut merge_seen, &mut merge_terminal_seen);
         crate::stuck::agy_logs(&host, state, &mut agy_logs).await;
         host.program_screens(state).await;
         handoffs(&host, state, events, &mut handed, &mut warned).await;
@@ -4104,7 +4106,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
         still_waiting(&host, state).await;
         idle(&host, state).await;
         slow(&host, state, events).await;
-        crate::review::serve(&host, state, &mut review_warned).await;
+        crate::review::serve(&host, state, &mut review_warned, &mut review_open_checks).await;
         crate::chores::serve(&host, state, &mut chores_seen).await;
         crate::queued::serve(&host, state, &mut queued_seen).await;
     }

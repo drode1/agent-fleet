@@ -2,8 +2,9 @@
 //! profile's `review = "<profile>"` makes its agent's `READY <owner/repo>#<pr> ... <sha>` spawn one
 //! reviewer of that profile for the PR at that sha, in the worker's own worktree on its host
 //! (#569): no new tree, no new build. The reviewer posts one PR comment ending
-//! `REVIEW: <sha> <n findings>` (never a `VERDICT`), marks its task done and tells the worker's
-//! lead `DONE`; the lead still decides and merges, and `auto_retire` retires it.
+//! `REVIEW: <sha> <n findings>` (never a `VERDICT`), writes the durable `review.posted`, marks
+//! its task done and tells the worker's lead `DONE`; the lead still decides and merges, and
+//! `auto_retire` retires it.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -15,11 +16,6 @@ use crate::event::{Known, Level, SpawnRequested, TaskAssigned, TaskCreated};
 use crate::host::Host;
 use crate::spawn::{FleetConfig, find_spawn, load_in, name_problem, render, task_project};
 use crate::state::State;
-
-/// A READY older than this starts no reviewer: a host that was down past it does not review
-/// stale heads, and the spawn record (kept 24 h) and the reviewer's task outlive it, so one
-/// READY never spawns twice.
-pub const FRESH: Duration = Duration::hours(1);
 
 /// The reviewer brief when the repository's fleet.toml names no `review_brief`.
 pub const GENERIC: &str = "\
@@ -42,6 +38,80 @@ const MADE: &str = " has review = ";
 /// review profile): its tree holds no work, which `retire` reads (#383).
 pub fn made(sp: &crate::state::Spawn) -> bool {
     sp.by.starts_with("host:") && sp.request.why.contains(MADE)
+}
+
+/// The worker, PR and full sha a reviewer spawn's `why` carries, as `serve` writes it:
+/// `<worker> READY <owner/repo>#<pr> at <sha>; profile …`.
+pub(crate) fn made_parts(why: &str) -> Option<(String, String, u64, String)> {
+    let (worker, rest) = why.split_once(" READY ")?;
+    let (target, rest) = rest.split_once(" at ")?;
+    let (slug, pr) = pr_of(target, "")?;
+    let sha = rest
+        .split_whitespace()
+        .next()?
+        .trim_end_matches(';')
+        .to_ascii_lowercase();
+    ((7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())).then_some((
+        worker.to_string(),
+        slug,
+        pr,
+        sha,
+    ))
+}
+
+/// How many reviewer spawns the log already holds for this PR at this sha. One PR's review is
+/// one attempt chain, however its implementer was handed off: they make the next attempt's name
+/// unique, so a re-asked review at the same sha cannot reuse the first attempt's agent or task id.
+fn prior_attempts(s: &State, _worker: &str, slug: &str, pr: u64, sha: &str) -> usize {
+    let short = &sha[..sha.len().min(8)];
+    let base = format!("rv{pr}-{short}");
+    let number = |name: &str| {
+        let short = name.rsplit('/').next().unwrap_or(name);
+        let at = short.find(&base)?;
+        match &short[at + base.len()..] {
+            "" => Some(1),
+            n => n
+                .strip_prefix("-r")
+                .and_then(|n| n.parse::<usize>().ok())
+                .filter(|n| *n > 1),
+        }
+    };
+    let mut prior = 0;
+    for sp in s.spawns.values().filter(|sp| made(sp)) {
+        let matches = made_parts(&sp.request.why).is_some_and(|(_w, sl, p, at)| {
+            p == pr && sl.eq_ignore_ascii_case(slug) && crate::pr_lifecycle::same_sha(&at, sha)
+        });
+        if matches {
+            prior = prior.max(number(&sp.request.name).unwrap_or(1));
+        }
+    }
+    // Tasks do not prune when spawns do. A first attempt whose record is gone still occupies
+    // its deterministic task id, so the task titles count as attempts too.
+    let title = format!("review {slug}#{pr} at {short}");
+    for (id, task) in &s.tasks {
+        if task.title == title {
+            prior = prior.max(number(id).unwrap_or(1));
+        }
+    }
+    prior
+}
+
+/// The reviewer agent's short name for this attempt: the first is `<prefix>rv<pr>-<sha8>`,
+/// a re-asked one at the same sha gets `-r2`, `-r3` and so on. `s` is the shared fold, so the
+/// host that asks and `merge`'s pre-spawn refusal derive the same name.
+pub(crate) fn reviewer_name(
+    s: &State,
+    prefix: &str,
+    worker: &str,
+    slug: &str,
+    pr: u64,
+    sha: &str,
+) -> String {
+    let base = format!("{}rv{pr}-{}", prefix, &sha[..sha.len().min(8)]);
+    match prior_attempts(s, worker, slug, pr, sha) + 1 {
+        1 => base,
+        n => format!("{base}-r{n}"),
+    }
 }
 
 /// Whether `sp` is a reviewer that works in its author's tree (#569), or a handoff of one
@@ -76,13 +146,23 @@ pub fn task_of(sp: &crate::state::Spawn) -> String {
     )
 }
 
+/// Whether this host process wrote the reviewer spawn and therefore owes its task writes. The
+/// request's `host`/`session` name where the reviewer runs, not who wrote the spawn; the worker
+/// named in its `why` carries the writer's session.
+fn written_here(sp: &crate::state::Spawn, host: &str, session: &str) -> bool {
+    sp.by == format!("host:{host}")
+        && made_parts(&sp.request.why)
+            .and_then(|(worker, ..)| agent_place(&worker).map(|place| place.1.to_string()))
+            .is_some_and(|worker_session| worker_session == session)
+}
+
 /// This host's reviewers whose task is open and has no owner, as `TaskAssigned` to write: an
 /// assignment that failed after its spawn and task were written (hub down, spool not empty) is
 /// asked again each tick until the hub takes it.
 pub fn unassigned(s: &State, host: &str, session: &str) -> Vec<(String, TaskAssigned)> {
     s.spawns
         .values()
-        .filter(|sp| made(sp) && sp.request.host == host && sp.request.session == session)
+        .filter(|sp| made(sp) && written_here(sp, host, session))
         .filter_map(|sp| {
             let task = task_of(sp);
             let t = s.tasks.get(&task)?;
@@ -121,7 +201,32 @@ impl From<String> for Skip {
 pub struct Want {
     pub task: String,
     pub title: String,
+    /// The pull request under review, checked still open before its reviewer is spawned: a
+    /// durable READY of a PR closed outside `agent-fleet merge` must not resurrect one.
+    pub repo: String,
+    pub pr: u64,
     pub request: SpawnRequested,
+}
+
+/// The worker facts a durable READY carries even after the worker's own spawn record prunes.
+struct WorkerFacts {
+    id: String,
+    host: String,
+    session: String,
+    repo: String,
+    profile: String,
+    lead: Option<String>,
+    /// The worktree and branch the worker's spawn was answered with (#569): none when its spawn
+    /// is unanswered, failed, in place or pruned, and then there is no tree to review in.
+    tree: Option<(String, String)>,
+}
+
+/// `agent:<host>/<session>/<name>`'s host and session.
+fn agent_place(agent: &str) -> Option<(&str, &str)> {
+    let mut parts = agent.strip_prefix("agent:")?.split('/');
+    let host = parts.next()?;
+    let session = parts.next()?;
+    (!host.is_empty() && !session.is_empty()).then_some((host, session))
 }
 
 /// A connected repository's fleet.toml and its `review_brief` template, read.
@@ -162,20 +267,106 @@ pub(crate) fn sha_of(text: &str) -> Option<String> {
 }
 
 /// The reviewers to spawn now for agents spawned on `host` in `session` (one host process per
-/// session, so only one of them asks): one per fresh `READY` from an
-/// agent whose profile names a `review` profile, unless that reviewer's task, agent or spawn
-/// already exists. `Err` says why a READY that should start one cannot. `repos`: every repository
-/// connected on this host, by slug.
+/// session, so only one of them asks): one per durable READY whose worker profile names a
+/// `review` profile and whose lifecycle still owes the spawn. The lifecycle, not
+/// `State.reports`, is the evidence: a later ordinary tell cannot erase it, and it does not
+/// age out while the PR waits. `Err` says why a READY that should start one cannot. `repos`:
+/// every repository connected on this host, by slug.
 pub fn due(
     s: &State,
     host: &str,
     session: &str,
-    now: DateTime<Utc>,
     repos: &BTreeMap<String, Repo>,
 ) -> Vec<Result<Want, Skip>> {
+    use crate::pr_lifecycle::{PrLifecycle, ReviewState, same_sha};
     let mut out = Vec::new();
-    for (id, r) in &s.reports {
-        if !r.kind.eq_ignore_ascii_case("READY") || now - r.since > FRESH {
+    for (key, lifecycle) in &s.prs {
+        let PrLifecycle::Open(open) = lifecycle else {
+            continue;
+        };
+        let ReviewState::Due {
+            sha: due_sha,
+            worker,
+            ..
+        } = &open.review
+        else {
+            continue;
+        };
+        let Some(ready) = open.ready.as_ref().filter(|r| same_sha(&r.sha, due_sha)) else {
+            continue;
+        };
+        let Some((slug, pr)) = pr_of(key, "") else {
+            continue;
+        };
+        let Some((worker_host, worker_session)) = agent_place(worker) else {
+            continue;
+        };
+        if worker_host != host || worker_session != session {
+            continue;
+        };
+        let sp = find_spawn(s, worker);
+        let ready_lead = ready.lead.clone().or_else(|| {
+            sp.and_then(|sp| sp.request.lead.clone())
+                .or_else(|| sp.map(|sp| sp.by.clone()))
+        });
+        // This host owes the spawn and merge waits for it: a skip here tells the lead (#509).
+        let owed = |why: String| {
+            Err(Skip {
+                why: format!("reviewer for {slug}#{pr} not started: {why}"),
+                tell: Some(lead_of(s, worker, ready_lead.clone())),
+            })
+        };
+        // The tree is the spawn's, so its repository wins over the READY's copy, as in merge's
+        // `reviewer_candidate`: both judge the same tree.
+        let Some(worker_repo) = sp
+            .map(|sp| sp.request.repo.clone())
+            .or_else(|| ready.repo.clone())
+        else {
+            out.push(owed(format!("{worker}'s repository is unknown")));
+            continue;
+        };
+        let Some(repo) = repos.get(&worker_repo) else {
+            out.push(owed(format!("{worker_repo} is not connected on {host}")));
+            continue;
+        };
+        let Some(profile) = ready
+            .profile
+            .clone()
+            .or_else(|| sp.map(|sp| sp.request.profile.clone()))
+        else {
+            continue;
+        };
+        let Some(rv) = repo
+            .cfg
+            .profiles
+            .get(&profile)
+            .and_then(|p| p.review.as_ref())
+        else {
+            continue;
+        };
+        let facts = WorkerFacts {
+            id: worker.clone(),
+            host: worker_host.into(),
+            session: worker_session.into(),
+            repo: worker_repo,
+            profile,
+            lead: ready_lead,
+            tree: sp.and_then(|sp| {
+                let r = sp
+                    .result
+                    .as_ref()
+                    .filter(|r| r.ok && !sp.request.in_place)?;
+                Some((r.worktree.clone()?, sp.request.branch.clone()))
+            }),
+        };
+        out.push(want(s, &facts, repos, rv, (&slug, pr, &ready.sha)));
+    }
+    // A malformed READY cannot key a lifecycle, so reports are still scanned — only to say
+    // what is wrong. They never prove a valid review is due; the lifecycle alone does that.
+    for (id, report) in &s.reports {
+        if !report.kind.eq_ignore_ascii_case("READY")
+            || pr_of(&report.reference, &report.text).is_some() && sha_of(&report.text).is_some()
+        {
             continue;
         }
         let Some(sp) =
@@ -183,26 +374,22 @@ pub fn due(
         else {
             continue;
         };
-        let w = &sp.request;
-        let Some(repo) = repos.get(&w.repo) else {
+        let Some(repo) = repos.get(&sp.request.repo) else {
             continue;
         };
-        let Some(rv) = repo
+        if repo
             .cfg
             .profiles
-            .get(&w.profile)
+            .get(&sp.request.profile)
             .and_then(|p| p.review.as_ref())
-        else {
+            .is_none()
+        {
             continue;
-        };
-        let (Some((slug, pr)), Some(sha)) = (pr_of(&r.reference, &r.text), sha_of(&r.text)) else {
-            out.push(Err(Skip::from(format!(
-                "{id} READY names no <owner>/<repo>#<pr> and sha: {} {}",
-                r.reference, r.text
-            ))));
-            continue;
-        };
-        out.push(want(s, id, sp, repos, rv, (&slug, pr, &sha)));
+        }
+        out.push(Err(Skip::from(format!(
+            "{id} READY names no <owner>/<repo>#<pr> and sha: {} {}",
+            report.reference, report.text
+        ))));
     }
     out.retain(|w| match w {
         Ok(w) => {
@@ -248,31 +435,34 @@ pub(crate) fn reviewer_host(
     Ok(worker_host.to_string())
 }
 
+/// Who hears about `worker`'s review: its current lead, else the READY's, else the coordinator.
+fn lead_of(s: &State, worker: &str, ready_lead: Option<String>) -> String {
+    s.roles
+        .get(worker)
+        .and_then(|r| r.lead.clone())
+        .or(ready_lead)
+        .unwrap_or_else(|| crate::event::COORDINATOR.into())
+}
+
 fn want(
     s: &State,
-    worker: &str,
-    sp: &crate::state::Spawn,
+    w: &WorkerFacts,
     repos: &BTreeMap<String, Repo>,
     rv: &str,
     (slug, pr, sha): (&str, u64, &str),
 ) -> Result<Want, Skip> {
-    let w = &sp.request;
+    let worker = w.id.as_str();
     let repo = &repos[&w.repo];
     // The reviewer's spawn is in the worker's repository, whose fleet.toml names `rv`.
     let (spawn_repo, cfg) = (w.repo.clone(), &repo.cfg);
     let remote = "origin".to_string();
     let prof = &cfg.profiles[rv];
     let sha8 = &sha[..sha.len().min(8)];
-    let name = format!("{}rv{pr}-{sha8}", prof.prefix);
+    let name = reviewer_name(s, &prof.prefix, worker, slug, pr, sha);
     if let Some(why) = name_problem(&name) {
         return Err(format!("reviewer for {slug}#{pr}: {why}").into());
     }
-    let lead = s
-        .roles
-        .get(worker)
-        .and_then(|r| r.lead.clone())
-        .or_else(|| w.lead.clone())
-        .unwrap_or_else(|| sp.by.clone());
+    let lead = lead_of(s, worker, w.lead.clone());
     let skip = |why: String| Skip {
         why: format!("reviewer for {slug}#{pr} at {sha8} not started: {why}"),
         tell: Some(lead.clone()),
@@ -284,11 +474,9 @@ fn want(
             w.repo
         )));
     }
-    let tree = sp
-        .result
-        .as_ref()
-        .filter(|r| r.ok && !w.in_place)
-        .and_then(|r| r.worktree.clone())
+    let (tree, branch) = w
+        .tree
+        .clone()
         .ok_or_else(|| skip(format!("{worker} has no worktree of its own to review in")))?;
     let host =
         reviewer_host(s, (&prof.kind, prof.host.as_deref()), &w.host, &spawn_repo).map_err(skip)?;
@@ -310,11 +498,21 @@ fn want(
     }
     let brief = render(repo.brief.as_deref().unwrap_or(GENERIC), &vals)
         .map_err(|e| Skip::from(format!("reviewer brief for {slug}#{pr}: {e:#}")))?;
+    // The evidence command is protocol, not house style: even a repository's custom
+    // review_brief must write it before closing the task.
+    let brief = format!(
+        "{brief}
+
+After posting the review comment and before closing the task, record its evidence: `agent-fleet review-posted {slug}#{pr} {sha} <findings>` — the same findings count the comment's REVIEW line carries. If it refuses, fix that before `task done`.
+"
+    );
     Ok(Want {
         title: format!("review {slug}#{pr} at {sha8}"),
         task,
+        repo: slug.to_string(),
+        pr,
         request: SpawnRequested {
-            branch: w.branch.clone(),
+            branch,
             name,
             agent,
             host,
@@ -330,7 +528,7 @@ fn want(
             replaces: None,
             expect: None,
             why: format!(
-                "{worker} READY {slug}#{pr} at {sha8}; profile {}{MADE}{rv:?}",
+                "{worker} READY {slug}#{pr} at {sha}; profile {}{MADE}{rv:?}",
                 w.profile
             ),
         },
@@ -396,6 +594,95 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
     Ok((Repo { cfg, brief }, note))
 }
 
+/// A reviewer task whose spawn and lifecycle exist but whose task write did not land. The
+/// spawn itself must not be retried — it may already be starting — so only the deterministic
+/// task and its assignment are written again.
+fn missing_tasks(
+    s: &State,
+    host: &str,
+    session: &str,
+) -> Vec<(String, String, TaskAssigned, String)> {
+    use crate::pr_lifecycle::{PrLifecycle, ReviewState};
+    let mut out = Vec::new();
+    for (key, lifecycle) in &s.prs {
+        let PrLifecycle::Open(open) = lifecycle else {
+            continue;
+        };
+        let (sha, task, reviewer) = match &open.review {
+            ReviewState::Requested {
+                sha,
+                task,
+                reviewer,
+                ..
+            }
+            | ReviewState::Running {
+                sha,
+                task,
+                reviewer,
+                ..
+            } => (sha, task, reviewer),
+            _ => continue,
+        };
+        if s.tasks.contains_key(task) {
+            continue;
+        }
+        let Some(spawn) = s
+            .spawns
+            .values()
+            .find(|sp| made(sp) && task_of(sp) == *task && written_here(sp, host, session))
+        else {
+            continue;
+        };
+        let Some((slug, pr)) = pr_of(key, "") else {
+            continue;
+        };
+        let title = format!("review {slug}#{pr} at {}", &sha[..sha.len().min(8)]);
+        let assigned = TaskAssigned {
+            expect: None,
+            agent: reviewer.clone(),
+            lead: spawn.request.lead.clone(),
+        };
+        out.push((
+            task.clone(),
+            title,
+            assigned,
+            task_project(&spawn.request.repo).to_string(),
+        ));
+    }
+    out
+}
+
+/// Whether GitHub still has `<owner/repo>#<pr>` open. `AGENT_FLEET_GH` names the binary, as in
+/// the rest of the fleet; an unreadable PR is no proof either way and is retried next tick.
+async fn pr_open(repo: &str, pr: u64) -> Result<bool> {
+    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
+    pr_open_with(&gh, repo, pr).await
+}
+
+async fn pr_open_with(gh: &str, repo: &str, pr: u64) -> Result<bool> {
+    let n = pr.to_string();
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::process::Command::new(gh)
+            .args(["pr", "view", &n, "-R", repo, "--json", "state"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .with_context(|| format!("gh pr view {n} -R {repo}: timed out"))?
+    .with_context(|| format!("run gh pr view {n} -R {repo}"))?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "gh pr view {n} -R {repo}: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(&out.stdout).context("gh pr view: bad JSON")?;
+    Ok(v["state"].as_str() == Some("OPEN"))
+}
+
 /// The host's tick: reads each connected repository's fleet.toml, then writes each due
 /// reviewer's spawn, then its task and the task's assignment. A spawn the hub did not take is
 /// asked again next tick; one it took is in the replica, so `due` skips it. `warned` keeps each
@@ -409,7 +696,12 @@ fn warn_once(warned: &mut HashSet<String>, msg: String) -> bool {
     new
 }
 
-pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
+pub async fn serve(
+    host: &Host,
+    state: &State,
+    warned: &mut HashSet<String>,
+    open_checks: &mut BTreeMap<(String, u64), (bool, DateTime<Utc>)>,
+) {
     let checkouts = match host.cfg.checkouts_now() {
         Ok(c) => c,
         Err(e) => {
@@ -432,7 +724,7 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
         }
     }
     let now = Utc::now();
-    for w in due(state, &host.cfg.host, &host.cfg.session, now, &repos) {
+    for w in due(state, &host.cfg.host, &host.cfg.session, &repos) {
         let w = match w {
             Ok(w) => w,
             Err(e) => {
@@ -459,6 +751,48 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
                 continue;
             }
         };
+        let key = (w.repo.clone(), w.pr);
+        let cached = open_checks.get(&key).and_then(|(open, at)| {
+            let keep = if *open {
+                Duration::minutes(1)
+            } else {
+                Duration::hours(1)
+            };
+            (now - *at < keep).then_some(*open)
+        });
+        let open = match cached {
+            Some(open) => Some(open),
+            None => match pr_open(&w.repo, w.pr).await {
+                Ok(open) => {
+                    open_checks.insert(key, (open, now));
+                    Some(open)
+                }
+                Err(e) => {
+                    warn_once(
+                        warned,
+                        format!(
+                            "{}#{} could not be checked open ({e:#}): no reviewer this tick",
+                            w.repo, w.pr
+                        ),
+                    );
+                    None
+                }
+            },
+        };
+        match open {
+            Some(true) => {}
+            Some(false) => {
+                warn_once(
+                    warned,
+                    format!(
+                        "{}#{} is no longer open: no reviewer is spawned for its durable READY",
+                        w.repo, w.pr
+                    ),
+                );
+                continue;
+            }
+            None => continue,
+        }
         let project = task_project(&w.request.repo).to_string();
         let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
         let (agent, lead, why) = (
@@ -499,6 +833,21 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
             );
         }
     }
+    for (task, title, assigned, project) in missing_tasks(state, &host.cfg.host, &host.cfg.session)
+    {
+        let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
+        let ok = host
+            .publish(ev(Known::TaskCreated(TaskCreated { title, url: None })).task(&task))
+            .await
+            && host
+                .publish(ev(Known::TaskAssigned(assigned)).task(&task))
+                .await;
+        if ok {
+            eprintln!("agent-fleet host: review: {task} written on retry");
+        } else {
+            eprintln!("agent-fleet host: review: {task} still not written; asked again next tick");
+        }
+    }
     for (task, a) in unassigned(state, &host.cfg.host, &host.cfg.session) {
         let project = task
             .trim_start_matches("task:")
@@ -519,6 +868,29 @@ mod tests {
     use crate::event::{Actor, ActorKind, AgentState, AgentUp, Envelope, MsgSent};
 
     const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[tokio::test]
+    async fn a_durable_readys_pr_is_spawned_for_only_while_github_says_it_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        for (state, open) in [("OPEN", true), ("MERGED", false), ("CLOSED", false)] {
+            let gh = dir.path().join(format!("gh-{state}"));
+            std::fs::write(
+                &gh,
+                format!("#!/bin/sh\nprintf '{{\"state\":\"{state}\"}}\\n'\n"),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            assert_eq!(
+                pr_open_with(gh.to_str().unwrap(), "o/r", 7).await.unwrap(),
+                open,
+                "{state}"
+            );
+        }
+    }
     const TOML: &str = "session = \"s\"\nbrief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n[[rules]]\nprofile = \"devin\"\n";
 
     fn repos(toml: &str, brief: Option<&str>) -> BTreeMap<String, Repo> {
@@ -599,7 +971,7 @@ mod tests {
     }
 
     fn oks(s: &State, r: &BTreeMap<String, Repo>) -> Vec<Want> {
-        due(s, "h", "s", Utc::now(), r)
+        due(s, "h", "s", r)
             .into_iter()
             .map(|w| w.unwrap())
             .collect()
@@ -621,6 +993,11 @@ mod tests {
         assert_eq!(w.task, "task:r/s-rv12-01234567");
         assert_eq!(w.title, "review o/r#12 at 01234567");
         assert!(w.request.brief.contains(SHA), "{}", w.request.brief);
+        assert!(
+            w.request.why.contains(SHA),
+            "the lifecycle evidence must name the full sha, not only the collision-prone name prefix: {}",
+            w.request.why
+        );
     }
 
     /// #569: no new worktree for review. The reviewer opens in the tree its author's spawn
@@ -652,9 +1029,7 @@ mod tests {
             sp.result = None;
         }
         ready(&mut s);
-        let e = due(&s, "h", "s", Utc::now(), &repos(TOML, None))
-            .remove(0)
-            .unwrap_err();
+        let e = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap_err();
         assert!(e.why.contains("no worktree of its own"), "{e:?}");
         assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
         let mut s = worker("devin");
@@ -662,21 +1037,13 @@ mod tests {
             sp.request.in_place = true;
         }
         ready(&mut s);
-        assert!(
-            due(&s, "h", "s", Utc::now(), &repos(TOML, None))
-                .remove(0)
-                .is_err()
-        );
+        assert!(due(&s, "h", "s", &repos(TOML, None)).remove(0).is_err());
         let mut s = worker("devin");
         for sp in s.spawns.values_mut() {
             sp.result.as_mut().unwrap().ok = false;
         }
         ready(&mut s);
-        assert!(
-            due(&s, "h", "s", Utc::now(), &repos(TOML, None))
-                .remove(0)
-                .is_err()
-        );
+        assert!(due(&s, "h", "s", &repos(TOML, None)).remove(0).is_err());
     }
 
     /// `host` reports serving `repos`, Claude Code asking to trust `untrusted` of them.
@@ -699,7 +1066,7 @@ mod tests {
         tell(&mut s, "READY", "o/r#12", SHA);
         health(&mut s, "h", &["o/r"], &["o/r"]);
         health(&mut s, "h2", &["o/r"], &[]);
-        let got = |s: &State, toml: &str| due(s, "h", "s", Utc::now(), &repos(toml, None));
+        let got = |s: &State, toml: &str| due(s, "h", "s", &repos(toml, None));
         let e = got(&s, TOML).remove(0).unwrap_err();
         assert!(e.why.contains("trust o/r on h"), "{e:?}");
         assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
@@ -723,19 +1090,13 @@ mod tests {
     fn a_ready_naming_another_repository_s_pr_starts_no_reviewer_and_tells_the_lead() {
         let mut s = worker("devin");
         tell(&mut s, "READY", "other/repo#7", SHA);
-        let e = due(&s, "h", "s", Utc::now(), &repos(TOML, None))
-            .remove(0)
-            .unwrap_err();
+        let e = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap_err();
         assert!(e.why.contains("the PR is in other/repo"), "{e:?}");
         assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
         // The same repository spelled otherwise is the author's.
         let mut s = worker("devin");
         tell(&mut s, "READY", "O/R#7", SHA);
-        assert!(
-            due(&s, "h", "s", Utc::now(), &repos(TOML, None))
-                .remove(0)
-                .is_ok()
-        );
+        assert!(due(&s, "h", "s", &repos(TOML, None)).remove(0).is_ok());
     }
 
     #[test]
@@ -784,6 +1145,97 @@ mod tests {
     }
 
     #[test]
+    fn a_review_retry_counts_the_prs_prior_attempt_even_after_a_handoff() {
+        let mut s = State::default();
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "s-rv12-01234567", "agent": "agent:h/s/s-rv12-01234567",
+            "host": "h", "session": "s", "repo": "o/r", "branch": "s-rv12-01234567",
+            "profile": "sonnet", "brief": "",
+            "why": format!(
+                "agent:h/s/dv-7 READY o/r#12 at {SHA}; profile devin has review = \"sonnet\""
+            )
+        }))
+        .unwrap();
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            Known::SpawnRequested(Box::new(req)),
+        );
+        assert_eq!(
+            reviewer_name(&s, "s-", "agent:h/s/dv-7-2", "o/r", 12, SHA),
+            "s-rv12-01234567-r2",
+            "the PR and sha have one review attempt chain; a handoff must not reuse the first name"
+        );
+    }
+
+    #[test]
+    fn a_ready_after_the_first_review_is_gone_asks_a_second_attempt_with_a_new_name() {
+        let mut s = worker("devin");
+        let r = repos(TOML, None);
+        tell(&mut s, "READY", "o/r#12", &format!("gates green at {SHA}"));
+        let first = oks(&s, &r).remove(0);
+        let first_task = first.task.clone();
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            Known::SpawnRequested(Box::new(first.request)),
+        );
+        // The first attempt closes without evidence. A worker READY again is a new ask, not a
+        // duplicate of the finished one — so its agent and task cannot reuse the first names.
+        let reviewer = format!("agent:h/s/s-rv12-{}", &SHA[..8]);
+        let close = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: reviewer,
+            },
+            "r",
+            Known::TaskState(crate::event::TaskStateChanged {
+                state: crate::event::TaskState::Completed,
+            }),
+        )
+        .task(&first_task)
+        .into_event();
+        s.apply(&close);
+        tell(
+            &mut s,
+            "READY",
+            "o/r#12",
+            &format!("please review again at {SHA}"),
+        );
+        let got = oks(&s, &r);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].request.name, "s-rv12-01234567-r2");
+        assert_eq!(got[0].task, "task:r/s-rv12-01234567-r2");
+    }
+
+    #[test]
+    fn the_spawning_host_retries_a_missing_task_even_when_the_reviewer_runs_elsewhere() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let mut w = oks(&s, &repos(TOML, None)).remove(0);
+        // `due` puts a reviewer on the author's host (#569); a spawn written before that rule,
+        // or by an older host, may still name another.
+        w.request.host = "h2".into();
+        apply(
+            &mut s,
+            ActorKind::Host,
+            "host:h",
+            Known::SpawnRequested(Box::new(w.request)),
+        );
+        assert_eq!(
+            missing_tasks(&s, "h", "s").len(),
+            1,
+            "the host that wrote the spawn owes its task writes"
+        );
+        assert!(
+            missing_tasks(&s, "h2", "s").is_empty(),
+            "the reviewer's host did not write the spawn"
+        );
+    }
+
+    #[test]
     fn a_reviewer_task_left_without_an_owner_is_assigned_again_until_it_has_one() {
         let mut s = worker("devin");
         let r = repos(TOML, None);
@@ -798,7 +1250,12 @@ mod tests {
         );
         assert!(
             unassigned(&s, "h", "s").is_empty(),
-            "no task yet: due asks for it"
+            "no task yet: nothing can assign one that does not exist"
+        );
+        assert_eq!(
+            missing_tasks(&s, "h", "s").len(),
+            1,
+            "the lifecycle remembers the spawn whose task write did not land"
         );
         let host_ev = |body| {
             let e = Envelope::new(
@@ -815,6 +1272,10 @@ mod tests {
             title: w.title.clone(),
             url: None,
         })));
+        assert!(
+            missing_tasks(&s, "h", "s").is_empty(),
+            "the task is there now"
+        );
         let got = unassigned(&s, "h", "s");
         assert_eq!(got.len(), 1);
         assert_eq!(
@@ -910,7 +1371,7 @@ mod tests {
     }
 
     #[test]
-    fn no_review_key_no_other_kind_no_other_host_and_a_stale_ready_ask_none() {
+    fn no_review_key_no_other_kind_or_other_host_asks_none_and_a_ready_does_not_age_out() {
         let mut s = worker("sonnet");
         tell(&mut s, "READY", "o/r#12", SHA);
         assert!(
@@ -921,20 +1382,71 @@ mod tests {
         tell(&mut s, "OPEN", "o/r#12", SHA);
         assert!(oks(&s, &repos(TOML, None)).is_empty(), "not a READY");
         tell(&mut s, "READY", "o/r#12", SHA);
-        assert!(due(&s, "other", "s", Utc::now(), &repos(TOML, None)).is_empty());
+        assert!(due(&s, "other", "s", &repos(TOML, None)).is_empty());
         assert!(
-            due(&s, "h", "s2", Utc::now(), &repos(TOML, None)).is_empty(),
+            due(&s, "h", "s2", &repos(TOML, None)).is_empty(),
             "another session's host process"
         );
-        let later = Utc::now() + FRESH + Duration::minutes(1);
-        assert!(due(&s, "h", "s", later, &repos(TOML, None)).is_empty());
+        assert_eq!(
+            due(&s, "h", "s", &repos(TOML, None)).len(),
+            1,
+            "the durable READY does not age out (`due` reads no clock) while no reviewer spawn exists"
+        );
+    }
+
+    /// A due READY whose repository this host does not have connected starts no reviewer, and
+    /// merge would wait for it: the lead hears why instead of a silent skip.
+    #[test]
+    fn a_due_ready_of_a_repository_not_connected_here_tells_the_lead() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let got = due(&s, "h", "s", &BTreeMap::new());
+        let [Err(e)] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        assert!(e.why.contains("o/r is not connected on h"), "{e:?}");
+        assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
+    }
+
+    #[test]
+    fn a_durable_ready_outlives_the_workers_pruned_spawn_record() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        s.spawns.clear();
+        // The READY is still owed a reviewer, but with the spawn gone there is no recorded tree
+        // to review in (#569): the lead hears why instead of the READY vanishing.
+        let got = due(&s, "h", "s", &repos(TOML, None));
+        let [Err(e)] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        assert!(e.why.contains("no worktree of its own"), "{e:?}");
+        assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
+    }
+
+    /// The READY keeps the repository it was told in, but the tree is the spawn's: `due` judges
+    /// the spawn's, as merge's `reviewer_candidate` does, so the two never disagree.
+    #[test]
+    fn the_worker_spawns_repository_wins_over_the_readys_copy() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        for sp in s.spawns.values_mut() {
+            sp.request.repo = "o/super".into();
+        }
+        let mut r = repos(TOML, None);
+        let repo = r.remove("o/r").unwrap();
+        r.insert("o/super".into(), repo);
+        let got = due(&s, "h", "s", &r);
+        let [Err(e)] = got.as_slice() else {
+            panic!("{got:?}");
+        };
+        assert!(e.why.contains("tree is of o/super"), "{e:?}");
     }
 
     #[test]
     fn a_ready_without_pr_or_sha_is_an_error_not_a_spawn() {
         let mut s = worker("devin");
         tell(&mut s, "READY", "dv-7", "all green");
-        let got = due(&s, "h", "s", Utc::now(), &repos(TOML, None));
+        let got = due(&s, "h", "s", &repos(TOML, None));
         assert!(matches!(got.as_slice(), [Err(_)]), "{got:?}");
     }
 
@@ -948,7 +1460,14 @@ mod tests {
             &format!("o/r#12, head `{SHA}`."),
         );
         let got = oks(&s, &repos(TOML, Some("check @@SLUG@@#@@PR@@ @@SHA8@@")));
-        assert_eq!(got[0].request.brief, "check o/r#12 01234567");
+        assert!(got[0].request.brief.starts_with("check o/r#12 01234567"));
+        assert!(
+            got[0]
+                .request
+                .brief
+                .contains("agent-fleet review-posted o/r#12"),
+            "the protocol evidence command is appended even to a custom brief"
+        );
     }
 
     #[test]
@@ -964,6 +1483,7 @@ mod tests {
         );
         assert!(!b.contains("git fetch"), "{b}");
         assert!(b.contains("Never write a `VERDICT`, never push, never merge"));
+        assert!(b.contains("agent-fleet review-posted o/r#12"));
         let mismatch = &b[..b.find("2. ").unwrap()];
         assert!(mismatch.contains("task left open"), "{b}");
         assert!(
@@ -1018,9 +1538,7 @@ mod tests {
             "task:r/7",
             &format!("sub/mod#3 (o/r#12) {SHA}"),
         );
-        let e = due(&s, "h", "s", Utc::now(), &repos(TOML, None))
-            .remove(0)
-            .unwrap_err();
+        let e = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap_err();
         assert!(
             e.why.contains("sub/mod#3"),
             "the ref's PR, not the text's: {e:?}"

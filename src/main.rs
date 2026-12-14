@@ -14,6 +14,7 @@ mod idle;
 mod kill;
 mod merge;
 mod orphanpr;
+mod pr_lifecycle;
 mod presence;
 mod prs;
 mod queued;
@@ -460,14 +461,27 @@ enum Cmd {
         /// The reviewed head's full sha (40 hex digits).
         sha: String,
     },
-    /// Merge an approved PR: only when the hub keeps a `review.verdict` READY at the head sha
-    /// (a READY at an ancestor sha carries across clean merges of the base) written by the PR's
-    /// reviewer, a lead or a root — never by the PR's own implementer — its head is still `sha`,
-    /// no submodule pin moves backwards, and the repository's gate
-    /// (`[merge] gate` in the base branch's fleet.toml) or else its required checks pass (a
-    /// required check cancelled before any step of its job ran is re-run once per merge); then
-    /// `gh pr merge --squash --match-head-commit`, never `--admin`. `[merge] host` names the host
-    /// it runs on, asked through the hub.
+    /// Record the independent reviewer's posted review: the durable `review.posted` evidence
+    /// `merge` reads. The reviewer still posts its findings on the PR as the human-readable
+    /// trail; this event is what the fold keeps. Only the reviewer the lifecycle names for the
+    /// PR at this sha counts.
+    ReviewPosted {
+        /// `<owner/repo>#<pr>`.
+        target: String,
+        /// The reviewed head's full sha (40 hex digits).
+        sha: String,
+        /// The findings count the review comment's last line carries.
+        findings: u64,
+    },
+    /// Merge an approved PR: only when the PR lifecycle keeps a `review.verdict` READY at the
+    /// head sha (a READY at an ancestor sha carries across clean merges of the base) written by
+    /// the PR's reviewer, a lead or a root — never by the PR's own implementer — its head is
+    /// still `sha`, a due independent reviewer has written `review.posted` (unless
+    /// `--skip-review <reason>` overrides), no submodule pin moves backwards, and the
+    /// repository's gate (`[merge] gate` in the base branch's fleet.toml) or else its required
+    /// checks pass (a required check cancelled before any step of its job ran is re-run once per
+    /// merge); then `gh pr merge --squash --match-head-commit`, never `--admin`. `[merge] host`
+    /// names the host it runs on, asked through the hub.
     Merge {
         /// `<owner/repo>#<pr>`.
         target: String,
@@ -1049,10 +1063,10 @@ impl Ctx {
         bail!("who is writing? pass --as agent:<host>/<session>/<name> or set AGENT_FLEET_AGENT")
     }
 
-    /// Who `verdict` writes as. The hub does not authenticate the writer per agent, so in a
-    /// herdr pane the verdict pins the pane's own agent — a `--as` or `AGENT_FLEET_AGENT`
+    /// Who a PR evidence command writes as. The hub does not authenticate the writer per agent,
+    /// so in a herdr pane it pins the pane's own agent — a `--as` or `AGENT_FLEET_AGENT`
     /// that disagrees is refused rather than let an agent write in another's name.
-    async fn verdict_me(&self) -> Result<Actor> {
+    async fn pane_pinned_me(&self) -> Result<Actor> {
         let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"))
             && std::env::var("HERDR_PANE_ID").is_ok()
             && std::env::var("HERDR_SESSION").is_ok()
@@ -3597,7 +3611,7 @@ async fn main() -> Result<()> {
             if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
                 bail!("{sha:?} is not the head's full sha (40 hex digits)");
             }
-            let me = ctx.verdict_me().await?;
+            let me = ctx.pane_pinned_me().await?;
             ctx.write(Envelope::new(
                 me.clone(),
                 &ctx.cli.project,
@@ -3616,34 +3630,30 @@ async fn main() -> Result<()> {
             let s = ctx.state().await.with_context(|| {
                 format!("wrote the verdict but cannot confirm the fold keeps it: {key}")
             })?;
-            let is_mine = |k: &state::Verdict| {
-                k.by == me.id
-                    && k.refused.is_none()
-                    && k.verdict == v
-                    && k.sha.eq_ignore_ascii_case(sha)
+            use crate::pr_lifecycle::VerdictState;
+            let is_mine = |at: &str, by: &str, kept: event::Verdict| {
+                by == me.id && kept == v && at.eq_ignore_ascii_case(sha)
             };
-            match s.verdicts.get(&key) {
-                Some(k) if is_mine(k) => {}
-                Some(k) if k.by == me.id => bail!(
-                    "the verdict is refused: {}",
-                    k.refused
-                        .as_deref()
-                        .unwrap_or("an older verdict of yours stands")
+            match s.verdict_of(&repo, pr) {
+                Some(VerdictState::Ready { sha: at, by, .. })
+                    if is_mine(at, by, event::Verdict::Ready) => {}
+                Some(VerdictState::Changes { sha: at, by, .. })
+                    if is_mine(at, by, event::Verdict::Changes) => {}
+                Some(VerdictState::Refused { by, why, .. }) if by == &me.id => {
+                    bail!("the verdict is refused: {why}")
+                }
+                Some(VerdictState::Ready { sha: at, by, .. }) => bail!(
+                    "the kept verdict for {key} is READY at {} by {by}; this one counts for nothing",
+                    &at[..8.min(at.len())]
                 ),
-                Some(k) => bail!(
-                    "the kept verdict for {key} is {} at {} by {}{}; this one counts for nothing",
-                    match k.verdict {
-                        event::Verdict::Ready => "READY",
-                        event::Verdict::Changes => "CHANGES",
-                    },
-                    &k.sha[..8.min(k.sha.len())],
-                    k.by,
-                    k.refused
-                        .as_ref()
-                        .map(|w| format!(" (refused: {w})"))
-                        .unwrap_or_default()
+                Some(VerdictState::Changes { sha: at, by, .. }) => bail!(
+                    "the kept verdict for {key} is CHANGES at {} by {by}; this one counts for nothing",
+                    &at[..8.min(at.len())]
                 ),
-                None => bail!(
+                Some(VerdictState::Refused { by, why, .. }) => bail!(
+                    "the kept verdict for {key} is a refused one by {by} ({why}); this one counts for nothing"
+                ),
+                Some(VerdictState::None) | None => bail!(
                     "the verdict is not in the hub's fold yet; the event is logged — retry to confirm it lands"
                 ),
             }
@@ -3652,6 +3662,38 @@ async fn main() -> Result<()> {
             // this public repository must not get.
             let short = me.id.rsplit('/').next().unwrap_or(&me.id);
             merge::post_verdict(&gh, &repo, pr, v, sha, short).await?;
+        }
+        Cmd::ReviewPosted {
+            target,
+            sha,
+            findings,
+        } => {
+            let (repo, Some(pr)) = spawn::parse_target(target)? else {
+                bail!("not <owner/repo>#<pr>: {target}");
+            };
+            if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+                bail!("{sha:?} is not the head's full sha (40 hex digits)");
+            }
+            let me = ctx.pane_pinned_me().await?;
+            ctx.write(Envelope::new(
+                me.clone(),
+                &ctx.cli.project,
+                Known::ReviewPosted(event::ReviewPosted {
+                    repo: repo.clone(),
+                    pr,
+                    sha: sha.clone(),
+                    findings: *findings,
+                }),
+            ))
+            .await?;
+            let s = ctx.state().await.with_context(|| {
+                format!("wrote the review but cannot confirm the fold keeps it: {repo}#{pr}")
+            })?;
+            match review_post_outcome(s.open_pr(&repo, pr), &me.id, sha, *findings) {
+                Ok(None) => {}
+                Ok(Some(note)) => eprintln!("{repo}#{pr}: {note}"),
+                Err(why) => bail!("{repo}#{pr}: {why}"),
+            }
         }
         Cmd::Merge {
             target,
@@ -3719,17 +3761,20 @@ async fn main() -> Result<()> {
                 tick: std::time::Duration::from_secs(1),
             };
             match merge::run(&ask, &|l| eprintln!("{l}")).await {
-                Ok(m) if m.already => println!("{}", merge::merged_line(&repo, pr, &m)),
                 Ok(m) => {
                     println!("{}", merge::merged_line(&repo, pr, &m));
-                    let body = Known::MergeDone(merge::done(&repo, pr, m, skip_review.as_deref()));
-                    if let Err(e) = async {
-                        ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
-                            .await
-                    }
-                    .await
-                    {
-                        eprintln!("merged, but merge.done was not logged: {e:#}");
+                    if let Some(done) = merge::terminal_done(&repo, pr, m, skip_review.as_deref()) {
+                        let body = Known::MergeDone(done);
+                        if let Err(e) = async {
+                            ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
+                                .await
+                        }
+                        .await
+                        {
+                            eprintln!("merged, but merge.done was not logged: {e:#}");
+                        }
+                    } else {
+                        eprintln!("{}", merge::queued_note(&repo, pr, sha));
                     }
                 }
                 Err(e) => {
@@ -4157,9 +4202,86 @@ fn write_script(path: &std::path::Path, body: &str) {
     assert!(ok, "write {}", path.display());
 }
 
+/// What `review-posted` reports once its post is written: `Ok(None)` the lifecycle counts it,
+/// `Ok(Some(note))` it keeps it pending (the reviewer's spawn result has not landed yet; the fold
+/// promotes it then, so the reviewer has nothing to fix), `Err` it does not count.
+fn review_post_outcome(
+    open: Option<&crate::pr_lifecycle::OpenPr>,
+    me: &str,
+    sha: &str,
+    findings: u64,
+) -> std::result::Result<Option<String>, String> {
+    use crate::pr_lifecycle::{ReviewState, same_sha};
+    let review = open.map(|o| &o.review);
+    match review {
+        Some(ReviewState::Reviewed {
+            sha: at,
+            findings: n,
+            by,
+            ..
+        }) if by == me && *n == findings && at.eq_ignore_ascii_case(sha) => return Ok(None),
+        Some(ReviewState::Requested {
+            sha: at, reviewer, ..
+        }) if reviewer == me
+            && same_sha(at, sha)
+            && open.is_some_and(|o| {
+                o.review_posts
+                    .iter()
+                    .any(|p| p.by == me && p.findings == findings && same_sha(&p.sha, sha))
+            }) =>
+        {
+            return Ok(Some(format!(
+                "the review at {} is kept pending until its spawn result lands; it counts then, nothing to fix",
+                &sha[..8]
+            )));
+        }
+        _ => {}
+    }
+    Err(format!(
+        "the review does not count at {}: this agent is not the reviewer the lifecycle names, or the sha moved",
+        &sha[..8]
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #509: a post kept pending because the reviewer's spawn result has not landed is not a
+    /// refusal the reviewer must fix; another agent's post is.
+    #[test]
+    fn a_review_post_kept_pending_for_its_spawn_result_is_said_not_refused() {
+        use crate::pr_lifecycle::{OpenPr, ReviewPost, ReviewState};
+        let (me, sha) = ("agent:h/s/s-rv7-01234567", "01234567".repeat(5));
+        let now = chrono::Utc::now();
+        let open = OpenPr {
+            review: ReviewState::Requested {
+                sha: sha.clone(),
+                worker: "agent:h/s/dv-7".into(),
+                spawn: "sp".into(),
+                task: "task:r/s-rv7-01234567".into(),
+                reviewer: me.into(),
+                since: now,
+                down_since: None,
+            },
+            review_posts: vec![ReviewPost {
+                sha: sha.clone(),
+                findings: 2,
+                by: me.into(),
+                at: now,
+            }],
+            ..Default::default()
+        };
+        let note = review_post_outcome(Some(&open), me, &sha, 2)
+            .expect("pending is not a refusal")
+            .expect("pending is said");
+        assert!(
+            note.contains("pending until its spawn result lands"),
+            "{note}"
+        );
+        let e = review_post_outcome(Some(&open), "agent:h/s/other", &sha, 2).unwrap_err();
+        assert!(e.contains("not the reviewer"), "{e}");
+    }
 
     /// The principal's test for #126: a busy Claude agent gets a tell; at its next turn `agent-fleet read`
     /// acks it, so it is read and never rung again; one left unacked is due for a retransmit.

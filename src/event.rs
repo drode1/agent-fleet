@@ -298,6 +298,8 @@ pub enum Known {
     MergeDone(MergeDone),
     #[serde(rename = "review.verdict")]
     ReviewVerdict(ReviewVerdict),
+    #[serde(rename = "review.posted")]
+    ReviewPosted(ReviewPosted),
     #[serde(rename = "agent.unmanaged")]
     AgentUnmanaged(AgentUnmanaged),
     #[serde(rename = "proc.orphaned")]
@@ -1428,6 +1430,20 @@ pub struct ReviewVerdict {
     pub verdict: Verdict,
 }
 
+/// The independent reviewer's report on a PR at a sha. The PR comment is the human-readable
+/// trail; this event is the durable evidence the merge gate reads.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewPosted {
+    /// `owner/repo`.
+    pub repo: String,
+    pub pr: u64,
+    /// The reviewed head sha (7 to 40 hex digits).
+    pub sha: String,
+    /// The findings count the review comment's last line carries.
+    pub findings: u64,
+}
+
 /// `agent-fleet self-update` asks every host to pull its clone's `main`, then rebuild and
 /// restart when the pulled commits change the binary; a host's own timer asks only itself, with
 /// `host`.
@@ -1539,6 +1555,7 @@ impl Known {
             Self::MergeResult(_) => "merge.result",
             Self::MergeDone(_) => "merge.done",
             Self::ReviewVerdict(_) => "review.verdict",
+            Self::ReviewPosted(_) => "review.posted",
             Self::AgentUnmanaged(_) => "agent.unmanaged",
             Self::ProcessOrphaned(_) => "proc.orphaned",
             Self::ProcessService(_) => "proc.service",
@@ -1598,6 +1615,7 @@ impl Known {
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
             | Self::ReviewVerdict(_)
+            | Self::ReviewPosted(_)
             | Self::RotateFailed(_) => &[Agent],
             // A host raises and withdraws the escalation of a stall only a person can clear (#567).
             Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
@@ -1767,6 +1785,25 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         return Err(Reject::BadRequest(
             "project and actor.id must be set".into(),
         ));
+    }
+    let evidence_sha = match &e.body {
+        Known::ReviewVerdict(v) => Some((e.body.type_name(), v.sha.as_str())),
+        Known::ReviewPosted(r) => Some((e.body.type_name(), r.sha.as_str())),
+        _ => None,
+    };
+    if let Some((kind, sha)) = evidence_sha
+        && !(7..=40).contains(&sha.len())
+    {
+        return Err(Reject::BadRequest(format!(
+            "{kind} sha {sha:?} is not 7 to 40 hex digits"
+        )));
+    }
+    if let Some((kind, sha)) = evidence_sha
+        && !sha.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err(Reject::BadRequest(format!(
+            "{kind} sha {sha:?} is not 7 to 40 hex digits"
+        )));
     }
     let recipients: Vec<&String> = match &e.body {
         Known::MsgSent(m) if m.to == COORDINATOR => vec![],
@@ -2097,6 +2134,48 @@ mod tests {
             matches!(parse_strict(&v), Err(Reject::BadRequest(_))),
             "oversized"
         );
+    }
+
+    #[test]
+    fn review_evidence_shas_are_seven_to_forty_hex_digits_on_the_wire() {
+        let posted = |sha: &str| {
+            serde_json::to_value(Envelope::new(
+                agent(),
+                "p",
+                Known::ReviewPosted(ReviewPosted {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    findings: 0,
+                }),
+            ))
+            .unwrap()
+        };
+        for sha in ["", "abc123", "zzzzzzz"] {
+            assert!(
+                matches!(parse_strict(&posted(sha)), Err(Reject::BadRequest(_))),
+                "review.posted sha {sha:?} was accepted"
+            );
+        }
+        assert!(parse_strict(&posted("abcdef1")).is_ok());
+        let verdict = |sha: &str| {
+            serde_json::to_value(Envelope::new(
+                agent(),
+                "p",
+                Known::ReviewVerdict(ReviewVerdict {
+                    repo: "o/r".into(),
+                    pr: 7,
+                    sha: sha.into(),
+                    verdict: Verdict::Ready,
+                }),
+            ))
+            .unwrap()
+        };
+        assert!(matches!(
+            parse_strict(&verdict("")),
+            Err(Reject::BadRequest(_))
+        ));
+        assert!(parse_strict(&verdict("abcdef1")).is_ok());
     }
 
     #[test]

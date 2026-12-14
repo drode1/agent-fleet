@@ -1751,6 +1751,38 @@
           ],
           "type": "object"
         },
+        "ReviewPosted": {
+          "additionalProperties": false,
+          "description": "The independent reviewer's report on a PR at a sha. The PR comment is the human-readable\ntrail; this event is the durable evidence the merge gate reads.",
+          "properties": {
+            "findings": {
+              "description": "The findings count the review comment's last line carries.",
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pr": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "repo": {
+              "description": "`owner/repo`.",
+              "type": "string"
+            },
+            "sha": {
+              "description": "The reviewed head sha (7 to 40 hex digits).",
+              "type": "string"
+            }
+          },
+          "required": [
+            "repo",
+            "pr",
+            "sha",
+            "findings"
+          ],
+          "type": "object"
+        },
         "ReviewVerdict": {
           "additionalProperties": false,
           "description": "A verdict on a PR at a sha, written by `agent-fleet verdict` (which also posts the\n`VERDICT:` comment, the human-readable trail). `merge` reads this event's fold, not the\ncomment's text: every fleet agent posts under one GitHub account, so a comment's author\ncannot say whose verdict it is.",
@@ -3318,6 +3350,22 @@
         {
           "properties": {
             "data": {
+              "$ref": "#/$defs/ReviewPosted"
+            },
+            "type": {
+              "const": "review.posted",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
               "$ref": "#/$defs/AgentUnmanaged"
             },
             "type": {
@@ -3991,6 +4039,29 @@
           ],
           "type": "object"
         },
+        "EarlySpawnResult": {
+          "description": "A `spawn.result` that folded before the request it answers. Whether its writer may answer is\ndecidable only once the request is known, so every early answer carries writer and time.",
+          "properties": {
+            "at": {
+              "description": "The answering event's `ts`.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "description": "The answering event's actor id.",
+              "type": "string"
+            },
+            "result": {
+              "$ref": "#/$defs/SpawnResult"
+            }
+          },
+          "required": [
+            "result",
+            "by",
+            "at"
+          ],
+          "type": "object"
+        },
         "Expect": {
           "additionalProperties": false,
           "description": "How long a task is expected to stay open, fixed when it is spawned.",
@@ -4566,6 +4637,148 @@
           ],
           "type": "object"
         },
+        "MergeState": {
+          "description": "The newest merge request's evidence as the fold knows it. Running a gate is host-local, so\nthe log's explicit request states are requested and answered; `merge.done` ends the PR's\nwhole lifecycle instead of being a result flag here.",
+          "oneOf": [
+            {
+              "enum": [
+                "none"
+              ],
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "requested": {
+                  "properties": {
+                    "by": {
+                      "type": "string"
+                    },
+                    "host": {
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "sha": {
+                      "type": "string"
+                    },
+                    "since": {
+                      "format": "date-time",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "sha",
+                    "host",
+                    "by",
+                    "since"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "requested"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "answered": {
+                  "properties": {
+                    "at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "id": {
+                      "type": "string"
+                    },
+                    "ok": {
+                      "type": "boolean"
+                    },
+                    "sha": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "sha",
+                    "ok",
+                    "text",
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "answered"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "OpenPr": {
+          "description": "The facts of a PR whose merge lifecycle has not ended. These are separate evidence tracks:\na verdict may arrive before its READY folds, and a merge request before either. They are in\none value so `Ended` cannot coexist with any of them.",
+          "properties": {
+            "implementer": {
+              "description": "The plain worker now accountable for the PR: the first whose READY named it, moved\nacross a handoff to the replacement that inherited the work.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "implementer_predecessors": {
+              "description": "Earlier implementers nearest first. A handoff continues the work; it does not make the\nworker it replaced an independent reviewer of that same work.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "merge": {
+              "$ref": "#/$defs/MergeState",
+              "default": "none"
+            },
+            "ready": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Ready"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "That implementer's newest READY evidence. Unlike `State.reports`, a later ordinary tell\ndoes not overwrite it."
+            },
+            "ready_evidence": {
+              "description": "The newest READY each worker wrote for this PR, whether or not the implementer binding\nhad caught up with its handoff yet. Kept so a replacement's READY that folds before the\nsuccessful handoff can be replayed through the same transition table when it lands.",
+              "items": {
+                "$ref": "#/$defs/ReadyEvidence"
+              },
+              "type": "array"
+            },
+            "review": {
+              "$ref": "#/$defs/ReviewState",
+              "default": "not-required"
+            },
+            "review_posts": {
+              "description": "Current-attempt review posts whose spawn evidence may fold before or after them. A fresh\nREADY drops the prior attempt's posts; promotion compares writer, sha and attempt time.",
+              "items": {
+                "$ref": "#/$defs/ReviewPost"
+              },
+              "type": "array"
+            },
+            "verdict": {
+              "$ref": "#/$defs/VerdictState",
+              "default": "none"
+            }
+          },
+          "type": "object"
+        },
         "Orphan": {
           "description": "A process the host's scan proved an orphan: reparented to init or a dead group leader,\nits device gone, its lock's recorded owner dead, its worktree retired, gone or unheld,\nor a stray in a live agent's worktree (reported only — the fleet never proves that one\nkillable).",
           "properties": {
@@ -4656,6 +4869,64 @@
                 "phase",
                 "outcome",
                 "text"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "PrEnded": {
+          "description": "The terminal end of the PR's merge lifecycle.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "commit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sha": {
+              "type": "string"
+            },
+            "skip_review": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "sha",
+            "at"
+          ],
+          "type": "object"
+        },
+        "PrLifecycle": {
+          "description": "One pull request's lifecycle. `Ended` is terminal for the attempt that ended: spooled\nevidence written before that end changes nothing, while a READY written after it can open\nthe reopened PR's new attempt.",
+          "oneOf": [
+            {
+              "additionalProperties": false,
+              "properties": {
+                "open": {
+                  "$ref": "#/$defs/OpenPr"
+                }
+              },
+              "required": [
+                "open"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "properties": {
+                "ended": {
+                  "$ref": "#/$defs/PrEnded"
+                }
+              },
+              "required": [
+                "ended"
               ],
               "type": "object"
             }
@@ -4925,6 +5196,91 @@
           "required": [
             "name",
             "used_pct"
+          ],
+          "type": "object"
+        },
+        "Ready": {
+          "description": "A worker's READY at one full head sha. `worker` is the implementer currently accountable\nfor it; a successful handoff moves that accountability without erasing the evidence.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "lead": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "profile": {
+              "description": "The worker profile, repository and lead the fold knew when the READY landed, kept\nbecause the spawn record they came from prunes while the PR is still open.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "repo": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sha": {
+              "type": "string"
+            },
+            "worker": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "sha",
+            "worker",
+            "at"
+          ],
+          "type": "object"
+        },
+        "ReadyEvidence": {
+          "description": "A worker's durable READY fact as it folded. `implementer_candidate` is the fold's judgment\nof the writer's role then; the transition table re-checks the binding it can make now.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "implementer_candidate": {
+              "type": "boolean"
+            },
+            "lead": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "profile": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "repo": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sha": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "worker": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "worker",
+            "implementer_candidate",
+            "at"
           ],
           "type": "object"
         },
@@ -5251,6 +5607,239 @@
             "at"
           ],
           "type": "object"
+        },
+        "ReviewPost": {
+          "description": "A `review.posted` fact that has folded. It is evidence, not yet the review state: only the\nsuccessful spawn of its writer's review attempt can promote it to `Reviewed`.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            },
+            "findings": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "sha": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "sha",
+            "findings",
+            "by",
+            "at"
+          ],
+          "type": "object"
+        },
+        "ReviewState": {
+          "description": "The independent-review evidence at the READY's sha.",
+          "oneOf": [
+            {
+              "const": "not-required",
+              "description": "No READY evidence names a sha yet.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The READY is durable evidence; the host owes the reviewer spawn.",
+              "properties": {
+                "due": {
+                  "properties": {
+                    "sha": {
+                      "type": "string"
+                    },
+                    "since": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "worker": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sha",
+                    "worker",
+                    "since"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "due"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The host wrote the reviewer spawn.",
+              "properties": {
+                "requested": {
+                  "properties": {
+                    "down_since": {
+                      "description": "The reviewer's own current down, when the up/down race has it down before the\nspawn result lands. The merge gate applies the grace clock because the reducer has none.",
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "reviewer": {
+                      "type": "string"
+                    },
+                    "sha": {
+                      "type": "string"
+                    },
+                    "since": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "spawn": {
+                      "type": "string"
+                    },
+                    "task": {
+                      "type": "string"
+                    },
+                    "worker": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sha",
+                    "worker",
+                    "spawn",
+                    "task",
+                    "reviewer",
+                    "since"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "requested"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The reviewer spawn answered ok.",
+              "properties": {
+                "running": {
+                  "properties": {
+                    "down_since": {
+                      "description": "The reviewer's own current down, when it is down. The merge gate applies the grace\nclock because the reducer has none.",
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "reviewer": {
+                      "type": "string"
+                    },
+                    "sha": {
+                      "type": "string"
+                    },
+                    "since": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "spawn": {
+                      "type": "string"
+                    },
+                    "task": {
+                      "type": "string"
+                    },
+                    "worker": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sha",
+                    "worker",
+                    "spawn",
+                    "task",
+                    "reviewer",
+                    "since"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "running"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "The reviewer wrote `review.posted` for this sha.",
+              "properties": {
+                "reviewed": {
+                  "properties": {
+                    "at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "by": {
+                      "type": "string"
+                    },
+                    "findings": {
+                      "format": "uint64",
+                      "minimum": 0,
+                      "type": "integer"
+                    },
+                    "sha": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sha",
+                    "findings",
+                    "by",
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "reviewed"
+              ],
+              "type": "object"
+            },
+            {
+              "additionalProperties": false,
+              "description": "Nobody can still post the review.",
+              "properties": {
+                "gone": {
+                  "properties": {
+                    "at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "sha": {
+                      "type": "string"
+                    },
+                    "why": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sha",
+                    "why",
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "gone"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "Role": {
           "description": "An agent's declared level and the lead it reports to; `by` and `since` record the\n`agent.role` event that set it.",
@@ -6034,47 +6623,107 @@
           ],
           "type": "object"
         },
-        "Verdict": {
-          "description": "A `review.verdict` the fold kept for `<repo>#<pr>`: the accepted one, or a refused one\nkept so `merge` can name its writer.",
-          "properties": {
-            "by": {
-              "description": "The event's writer.",
+        "VerdictState": {
+          "description": "The verdict evidence. A refused verdict can only be a READY verdict: CHANGES is a veto and\nis never refused on writer grounds, so the type cannot represent the impossible pair.",
+          "oneOf": [
+            {
+              "enum": [
+                "none"
+              ],
               "type": "string"
             },
-            "refused": {
-              "description": "Why it does not count; absent: it stands (`merge` refuses with it).",
-              "type": [
-                "string",
-                "null"
-              ]
+            {
+              "additionalProperties": false,
+              "properties": {
+                "ready": {
+                  "properties": {
+                    "at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "by": {
+                      "type": "string"
+                    },
+                    "sha": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sha",
+                    "by",
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "ready"
+              ],
+              "type": "object"
             },
-            "sha": {
-              "description": "The sha the verdict names, lowercased.",
-              "type": "string"
+            {
+              "additionalProperties": false,
+              "properties": {
+                "changes": {
+                  "properties": {
+                    "at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "by": {
+                      "type": "string"
+                    },
+                    "sha": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sha",
+                    "by",
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "changes"
+              ],
+              "type": "object"
             },
-            "since": {
-              "format": "date-time",
-              "type": "string"
-            },
-            "verdict": {
-              "$ref": "#/$defs/Verdict2"
+            {
+              "additionalProperties": false,
+              "properties": {
+                "refused": {
+                  "properties": {
+                    "at": {
+                      "format": "date-time",
+                      "type": "string"
+                    },
+                    "by": {
+                      "type": "string"
+                    },
+                    "sha": {
+                      "type": "string"
+                    },
+                    "why": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "sha",
+                    "by",
+                    "why",
+                    "at"
+                  ],
+                  "type": "object"
+                }
+              },
+              "required": [
+                "refused"
+              ],
+              "type": "object"
             }
-          },
-          "required": [
-            "verdict",
-            "sha",
-            "by",
-            "since"
-          ],
-          "type": "object"
-        },
-        "Verdict2": {
-          "description": "What a `review.verdict` says of the sha it names.",
-          "enum": [
-            "ready",
-            "changes"
-          ],
-          "type": "string"
+          ]
         },
         "Waiting": {
           "description": "An agent's last `BLOCKED` or `QUESTION`, open until the lead tells it anything or it works.",
@@ -6357,14 +7006,16 @@
           "description": "Disk sweeps `agent-fleet sweep` asked for, by their `sweep.requested` id, kept for 24 h.",
           "type": "object"
         },
-        "done_prs": {
-          "default": [],
-          "description": "Every `verdict_key` a `merge.done` ended — the PR was merged or found no longer open —\nkept indefinitely like `spawned`: the digest marks an open ask naming one likely moot.",
-          "items": {
-            "type": "string"
+        "early_spawn_results": {
+          "additionalProperties": {
+            "items": {
+              "$ref": "#/$defs/EarlySpawnResult"
+            },
+            "type": "array"
           },
-          "type": "array",
-          "uniqueItems": true
+          "default": {},
+          "description": "Answers whose request has not folded yet, by that request's id: replica order is not\ncausal, so an early answer waits here and the request's fold applies the first valid one.",
+          "type": "object"
         },
         "escalated": {
           "default": [],
@@ -6524,12 +7175,12 @@
           "description": "Processes each host proved orphaned, keyed `<host>:<pid>`.",
           "type": "object"
         },
-        "pr_implementers": {
+        "prs": {
           "additionalProperties": {
-            "type": "string"
+            "$ref": "#/$defs/PrLifecycle"
           },
           "default": {},
-          "description": "The agent whose READY tell named each `<owner/repo>#<pr>`, kept until the PR's\n`merge.done`: durable proof of the implementer for the verdict fold — reports are\noverwritten by the next tell, `recent_tells` ages out and finished spawns prune.",
+          "description": "The canonical lifecycle of each `<owner/repo>#<pr>`, from READY evidence through\nindependent review, verdict and merge. Terminal `Ended` refuses late events of the\nmerged or closed attempt.",
           "type": "object"
         },
         "queued": {
@@ -6732,14 +7383,6 @@
           },
           "default": {},
           "description": "Self-update requests by their `update.requested` id, kept for 24 h.",
-          "type": "object"
-        },
-        "verdicts": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Verdict"
-          },
-          "default": {},
-          "description": "The `review.verdict` kept for each `<owner/repo>#<pr>`: the accepted one, else the\nnewest refused one, so `merge` can name its writer.",
           "type": "object"
         },
         "waiting": {
