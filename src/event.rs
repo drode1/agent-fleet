@@ -778,6 +778,10 @@ pub struct AskRaised {
     /// A link to the context needed to answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    /// Set on a host's escalation (#567): the stall only a person can clear, `<cause>@<host>`.
+    /// One open ask per cause; the host withdraws it when the cause clears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
 }
 
 /// An operator's answer to the `ask.raised` named by `re`, given on the board. The answer reaches
@@ -799,8 +803,8 @@ pub struct AskAnswered {
 
 /// The `ask.raised` named by `re` is dropped unanswered: a withdrawal decides nothing, so
 /// unlike `ask.answered` it is agent-written — by the asker, an agent on the asker's lead
-/// chain, or the root coordinator. The hub refuses anyone else, and an ask already answered
-/// or withdrawn.
+/// chain, or the root coordinator — or, for a host's escalation, host-written. The hub refuses
+/// anyone else, and an ask already answered or withdrawn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AskWithdrawn {
@@ -1504,14 +1508,13 @@ impl Known {
             | Self::UpdateResult(_)
             | Self::SweepResult(_) => &[Host],
             Self::SweepRequested(_) => &[Agent, Host, Human],
-            Self::AskRaised(_)
-            | Self::AskWithdrawn(_)
-            | Self::Handoff(_)
+            Self::Handoff(_)
             | Self::MsgRead(_)
             | Self::ProcessKept(_)
             | Self::ReviewVerdict(_)
             | Self::RotateFailed(_) => &[Agent],
-            Self::AgentSignal(_) => &[Agent, Host],
+            // A host raises and withdraws the escalation of a stall only a person can clear (#567).
+            Self::AgentSignal(_) | Self::AskRaised(_) | Self::AskWithdrawn(_) => &[Agent, Host],
             Self::AskAnswered(_) => &[Human],
             Self::MsgSent(_) | Self::AgentRenamed(_) => &[Agent, Host, Human],
             _ => &[Agent, Host],
@@ -1705,7 +1708,14 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
             "{to:?} is not an agent id (agent:<host>/<session>/<name>)"
         )));
     }
-    if e.body.needs_task() && e.task.is_none() {
+    // A host's escalation is about a cause, not one task (#567), and only a host writes one.
+    let escalation = matches!(&e.body, Known::AskRaised(a) if a.cause.is_some());
+    if escalation && e.actor.kind != ActorKind::Host {
+        return Err(Reject::BadRequest(
+            "ask.raised `cause` is a host's escalation: only a host sets it".into(),
+        ));
+    }
+    if e.body.needs_task() && e.task.is_none() && !escalation {
         return Err(Reject::BadRequest(format!(
             "{} needs `task`",
             e.body.type_name()

@@ -2480,6 +2480,7 @@ mod tests {
                     options: vec!["yes".into(), "no".into()],
                     recommendation: Some("yes".into()),
                     context: None,
+                    cause: None,
                 }),
                 t,
             ),

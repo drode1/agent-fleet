@@ -95,10 +95,10 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `task.dep.added` / `task.dep.removed` | on (task is blocked by `on`) | task | agent, host |
 | blocker | `blocker.raised` | what, owner?, unblocks_when?, pid?, started? (`pid`: a process on the raiser's host it waits on, `started` when that process started) | task | agent, host |
 | | `blocker.resolved` | note? (the raiser's host writes one once the blocker's `pid` is gone or started at another time) | re = the raise | agent, host |
-| question | `ask.raised` | question, options[], recommendation?, context? | task | agent |
+| question | `ask.raised` | question, options[], recommendation?, context?, cause? (`<cause>@<host>`: the root's host's escalation of a stall only a person can clear, see Slow work) | task (none on a host's escalation) | agent, host |
 | comms | `msg.sent` | to (an agent id, or `coordinator`), kind, ref, text, closes? (a host digest, `DEADLETTER` or `UNREAD`), group? (a broadcast) | re? (a `DEADLETTER` or `UNREAD`: the tell) | agent, host |
 | | `ask.answered` | answer, approve?, approves?, msg — **human only**, via `POST /board/answer` | re = the ask | human |
-| | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent |
+| | `ask.withdrawn` | reason — drops the ask unanswered, it decides nothing: only the asker, an agent on its lead chain, or the root coordinator, and for a host's escalation any host or the root coordinator (403 otherwise; 409 when already answered or withdrawn), `agent-fleet ask withdraw` | re = the ask | agent, host |
 | | `msg.delivered` | to, observed, rung?, attempts?, session? | re = the send | host |
 | | `msg.read` | — | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
@@ -897,7 +897,7 @@ passed up its chain) and "root" is the newest up root coordinator. `SLOW` is not
 kind: the unread-report digest does not swallow it.
 
 The rest of the section is fleet-wide. Each check runs only on the host of the up root
-coordinator, so a check is sent once, and it takes the most sensitive `chain_min`, `ask_min` and
+coordinator, so a check is sent once, and it takes the most sensitive `chain_min`, `ask_min`, `escalate_min` and
 `digest_at` that any connected repository sets.
 
 - **`CHAIN`** (`ref`: the blocker id). An open `blocker.raised` on an open task that other open
@@ -909,6 +909,21 @@ coordinator, so a check is sent once, and it takes the most sensitive `chain_min
   The root gets one tell with the question, who asked, and the open tasks it holds: its own task,
   and those with a blocker whose `owner` is the ask. An ask whose asker is gone and whose task is
   not open is skipped.
+- **Escalation** (#567). A stall only a person can clear: a spawn that failed on, or an up agent
+  stopped at, a dialog the fleet never answers (Claude Code's folder trust, codex's hook review,
+  codex's model-switch picker); an agent whose program is logged out (`agent.stuck` `account`);
+  an agent out of quota (`quota`) with no `on_quota` fallback starting or running (raised only
+  while its reset is unknown or further than `escalate_min` away). The root's host keeps one card per
+  `<cause>@<host>` (`claude-trust`, `codex-hooks`, `codex-picker`, `login:<program>`,
+  `quota:<program>`). Once a card has held for `escalate_min` (default 15) the host writes one
+  `ask.raised` with `cause` set and no task: the question names the cause and its cost now (the
+  agents blocked, their summed hours, the PRs waiting), `recommendation` the one action that
+  clears it. It shows in the board's Inbox, and the root gets `DECISION` at once, not after
+  `ask_min`. A second PR the same cause blocks raises nothing; an ask answered or withdrawn
+  since the card began is not raised again while the hub keeps that record (24 h). Only a host
+  sets `cause` (400 otherwise). When nothing waits on the cause any more (the agent works or is
+  gone, a later spawn in the same repository on that host starts, the host reports the folder
+  trusted, a fallback runs, a failed spawn ages out) the host writes `ask.withdrawn`.
 - **`DIGEST`** (`ref`: `digest:<local date>`). Once a day at or after `digest_at` (default
   `08:00`, the host's local time), the root gets the text `agent-fleet digest` prints:
   - per lead, the five open tasks with the highest age / expected;

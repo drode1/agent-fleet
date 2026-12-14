@@ -459,6 +459,13 @@
         "AskRaised": {
           "additionalProperties": false,
           "properties": {
+            "cause": {
+              "description": "Set on a host's escalation (#567): the stall only a person can clear, `<cause>@<host>`.\nOne open ask per cause; the host withdraws it when the cause clears.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "context": {
               "description": "A link to the context needed to answer.",
               "type": [
@@ -489,7 +496,7 @@
         },
         "AskWithdrawn": {
           "additionalProperties": false,
-          "description": "The `ask.raised` named by `re` is dropped unanswered: a withdrawal decides nothing, so\nunlike `ask.answered` it is agent-written — by the asker, an agent on the asker's lead\nchain, or the root coordinator. The hub refuses anyone else, and an ask already answered\nor withdrawn.",
+          "description": "The `ask.raised` named by `re` is dropped unanswered: a withdrawal decides nothing, so\nunlike `ask.answered` it is agent-written — by the asker, an agent on the asker's lead\nchain, or the root coordinator — or, for a host's escalation, host-written. The hub refuses\nanyone else, and an ask already answered or withdrawn.",
           "properties": {
             "reason": {
               "description": "Why the ask no longer needs an answer.",
@@ -3567,6 +3574,13 @@
           "properties": {
             "by": {
               "type": "string"
+            },
+            "cause": {
+              "description": "A host's escalation (#567): `<cause>@<host>`.",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "context": {
               "type": [

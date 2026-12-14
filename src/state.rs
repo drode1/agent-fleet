@@ -568,6 +568,9 @@ pub struct Ask {
     pub options: Vec<String>,
     pub recommendation: Option<String>,
     pub context: Option<String>,
+    /// A host's escalation (#567): `<cause>@<host>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
     pub since: DateTime<Utc>,
 }
 
@@ -1916,14 +1919,19 @@ impl State {
     }
 
     /// Whether `writer` may write the `ask.withdrawn` for `ask`: it is the asker, sits on the
-    /// asker's lead chain, or holds the root-coordinator role. The hub refuses anyone else.
+    /// asker's lead chain, or holds the root-coordinator role; a host's escalation, any host or
+    /// the root coordinator.
+    /// The hub refuses anyone else.
     pub fn may_withdraw(&self, writer: &str, ask: &Ask) -> bool {
-        writer == ask.by
-            || self.chain(&ask.by).contains(&writer)
-            || self
-                .roles
-                .get(writer)
-                .is_some_and(|r| r.level == Level::RootCoordinator)
+        let root = self
+            .roles
+            .get(writer)
+            .is_some_and(|r| r.level == Level::RootCoordinator);
+        // A host's escalation is the root's host's to withdraw, and the root may have moved.
+        if ask.by.starts_with("host:") {
+            return root || writer.starts_with("host:");
+        }
+        writer == ask.by || self.chain(&ask.by).contains(&writer) || root
     }
 
     /// Whether `actor`, an agent of another host than the pid's, may keep it for `owner`.
@@ -2519,6 +2527,7 @@ impl State {
                         options: d.options.clone(),
                         recommendation: d.recommendation.clone(),
                         context: d.context.clone(),
+                        cause: d.cause.clone(),
                         since: ts,
                     },
                 );
@@ -3467,10 +3476,14 @@ impl State {
     }
 
     /// The questions the board's Inbox shows: asks from a domain lead, implementation lead or root
-    /// coordinator, open first, then the answered ones. Implementers, and agents with no declared
-    /// role, go through their lead.
+    /// coordinator, or a host's escalation (#567), open first, then the answered ones.
+    /// Implementers, and agents with no declared role, go through their lead.
     pub fn inbox(&self) -> Vec<InboxItem> {
+        // A host's escalation rings the root: it shows at the root's level.
         let level = |by: &str| {
+            if by.starts_with("host:") {
+                return Some(Level::RootCoordinator);
+            }
             self.roles
                 .get(by)
                 .map(|r| r.level)
@@ -8388,6 +8401,7 @@ mod tests {
             options: vec!["a".into(), "b".into()],
             recommendation: Some("a".into()),
             context: None,
+            cause: None,
         }));
         s.apply(&ask.into_event());
         let m = ev(
@@ -8525,6 +8539,7 @@ mod tests {
                 options: vec!["a".into(), "b".into(), "c".into()],
                 recommendation: None,
                 context: None,
+                cause: None,
             }),
         )
         .task("task:p/1");

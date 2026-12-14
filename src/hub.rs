@@ -181,7 +181,7 @@ impl Hub {
                 None => return Err(Reject::BadRequest(format!("no open ask {ask}"))),
                 Some(a) if !self.state.may_withdraw(&e.actor.id, a) => {
                     return Err(Reject::Forbidden(format!(
-                        "{} is not the asker, on its lead chain or the root coordinator",
+                        "{} is not the asker, on its lead chain or the root coordinator (a host's escalation: a host or the root coordinator)",
                         e.actor.id
                     )));
                 }
@@ -1772,6 +1772,7 @@ mod tests {
                 options: vec!["a".into(), "b".into(), "c".into()],
                 recommendation: None,
                 context: None,
+                cause: None,
             }),
         )
         .task("task:p/1");
@@ -1917,6 +1918,7 @@ mod tests {
                 options: vec![],
                 recommendation: None,
                 context: None,
+                cause: None,
             }),
         )
         .task("task:p/1");
@@ -1949,6 +1951,7 @@ mod tests {
                         options: vec![],
                         recommendation: None,
                         context: None,
+                        cause: None,
                     }),
                 )
                 .task("task:p/1"),
