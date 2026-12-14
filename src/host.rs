@@ -8082,23 +8082,40 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn this_repository_wires_hook_mail_for_a_devin_working_in_it() {
-        // Devin CLI reads its hooks from the project's .claude/settings.json: without
-        // `hook mail` there, a devin here gets no tell until its turn ends (#561).
+    fn this_repository_wires_the_agent_hooks_for_an_agent_working_in_it() {
+        // Devin CLI and Claude Code read hooks from the project's .claude/settings.json:
+        // without these, a devin here gets no tell until its turn ends (#561), a claude none
+        // mid-turn, and neither has the kill and herdr guard (#583). docs/GUIDE.md's strings.
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/.claude/settings.json");
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        let v: Value = serde_json::from_str(&text).unwrap_or_default();
-        let wired = v["hooks"]["PostToolUse"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|m| m.get("matcher").is_none())
-            .flat_map(|m| m["hooks"].as_array().into_iter().flatten())
-            .any(|h| h["command"] == "agent-fleet hook mail || true");
-        assert!(
-            wired,
-            "{path}: no PostToolUse `agent-fleet hook mail || true`"
-        );
+        let text = std::fs::read_to_string(path).expect(path);
+        let v: Value = serde_json::from_str(&text).expect(path);
+        for (event, matcher, command) in [
+            ("PostToolUse", None, "agent-fleet hook mail || true"),
+            ("PostToolUse", None, "agent-fleet hook unread || true"),
+            (
+                "PreToolUse",
+                Some("Bash|exec"),
+                "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook bash",
+            ),
+        ] {
+            let wired = v["hooks"][event]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|m| m["matcher"].as_str() == matcher)
+                .flat_map(|m| m["hooks"].as_array().into_iter().flatten())
+                .any(|h| h["type"] == "command" && h["command"] == command);
+            assert!(wired, "{path}: no {event} {matcher:?} `{command}`");
+            // A hook this binary cannot parse exits 2, and a PreToolUse exit 2 blocks the tool.
+            let call = command
+                .split([';', '|'])
+                .find(|c| c.contains("agent-fleet hook"));
+            let argv = call.expect(command).split_whitespace();
+            assert!(
+                <crate::Cli as clap::Parser>::try_parse_from(argv).is_ok(),
+                "`{command}` does not parse"
+            );
+        }
     }
 
     #[tokio::test]

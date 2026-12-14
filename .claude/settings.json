@@ -1,2 +1,5 @@
-{ "hooks": { "PostToolUse": [ { "hooks": [ { "type": "command",
-  "command": "agent-fleet hook mail || true" } ] } ] } }
+{ "hooks": {
+  "PreToolUse": [ { "matcher": "Bash|exec", "hooks": [ { "type": "command",
+    "command": "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook bash" } ] } ],
+  "PostToolUse": [ { "hooks": [ { "type": "command", "command": "agent-fleet hook mail || true" } ] },
+                   { "hooks": [ { "type": "command", "command": "agent-fleet hook unread || true" } ] } ] } }
