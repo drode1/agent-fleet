@@ -110,12 +110,12 @@ fn same(a: &Agent, session: Option<&str>) -> bool {
     session.is_none_or(|s| s == a.session)
 }
 
-/// Whether `session` was opened before `last`, by the time each ULID carries (either case).
-/// Two of one millisecond have no order: the one folded later wins. An id that is no ULID is
+/// Whether `session` was opened before `last`. Ids are ULIDs (either case) from the one host
+/// that opens an agent's sessions, issued in order (`event::new_id`). An id that is no ULID is
 /// never older.
 fn older(session: &str, last: &str) -> bool {
-    let time = |id: &str| ulid::Ulid::from_string(id).map(|u| u.timestamp_ms());
-    matches!((time(session), time(last)), (Ok(s), Ok(l)) if s < l)
+    let id = ulid::Ulid::from_string;
+    matches!((id(session), id(last)), (Ok(s), Ok(l)) if s < l)
 }
 
 /// The transition table: `None` refuses the move, `Some(None)` forgets the agent.
@@ -439,8 +439,19 @@ mod tests {
         assert_eq!(s.life(a, now), Life::Gone);
         s.spawns.insert("sp".into(), spawn(t(50), None));
         assert_eq!(s.life(a, now), Life::Requested { at: t(50) });
+        s.spawns.insert("sp".into(), spawn(now, None));
         assert_eq!(crate::sweep::dead_for(&s, a, now), None);
         assert_eq!(crate::doctor::escalate(&s, a), None);
+    }
+
+    #[test]
+    fn the_earlier_of_two_births_in_one_millisecond_is_older() {
+        let id = || crate::event::new_id();
+        let ids: Vec<String> = (0..50).map(|_| id()).collect();
+        assert!(ids.is_sorted(), "ids are issued in order");
+        let now = after(None, up("01BBBBBBBBBB0000000000000B"));
+        let late = up("01BBBBBBBBBB0000000000000A");
+        assert!(next(now.as_ref(), &late).is_none());
     }
 
     #[test]

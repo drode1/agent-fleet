@@ -1311,7 +1311,7 @@ impl Host {
             .unwrap()
             .running(pane)
             .filter(|l| l.agent == agent)
-            .map(|l| (l.working, l.session.clone()));
+            .map(|l| l.working);
         let kind = info["agent"].as_str().map(str::to_string);
         // A pane this host let go (its `agent.down` may still be in flight) is a birth.
         let seen = hub.filter(|_| held.is_some()).and_then(|hub| {
@@ -1340,9 +1340,9 @@ impl Host {
         let local = Local {
             agent,
             state,
-            working: held.as_ref().map_or(0, |h| h.0),
+            working: held.unwrap_or(0),
             epoch,
-            session: seen.clone().or_else(|| Some(event.id.clone())),
+            session: seen.clone().unwrap_or_else(|| event.id.clone()),
             name: named
                 .map(str::to_string)
                 .or(kept.map(|(n, _)| n))
@@ -1369,9 +1369,19 @@ impl Host {
                 "agent-fleet host: agent.up of {agent_id} in {pane} refused: it is older than that agent's last session (did the clock step back?)"
             );
         }
-        if born && (!written || refused) {
-            let mut panes = self.panes.lock().unwrap();
-            panes.apply(pane, PaneMove::Unsessioned { epoch });
+        // The hub still has this very pane up in an older session: that one is what its state
+        // and down must name. A session another pane opened is never taken.
+        let here = refused
+            .then(|| self.view().ok())
+            .flatten()
+            .and_then(|v| v.state.agents.get(&agent_id).cloned())
+            .filter(|a| a.pane.as_deref() == Some(pane));
+        if let Some(a) = here {
+            let adopted = PaneMove::Adopted {
+                epoch,
+                session: a.session,
+            };
+            self.panes.lock().unwrap().apply(pane, adopted);
         }
         self.wake.notify_one();
         epoch
@@ -1557,13 +1567,10 @@ impl Host {
         if info["agent"].is_null() {
             return;
         }
-        let (old, session) = {
-            let panes = self.panes.lock().unwrap();
-            panes.running(pane).map_or_else(
-                || (self.agent_id(pane), None),
-                |l| (l.agent.clone(), l.session.clone()),
-            )
-        };
+        let ran = self.panes.lock().unwrap().running(pane).cloned();
+        let old = ran
+            .as_ref()
+            .map_or_else(|| self.agent_id(pane), |l| l.agent.clone());
         let epoch = self.agent_up(pane, info).await;
         let (new, held) = {
             let panes = self.panes.lock().unwrap();
@@ -1572,8 +1579,19 @@ impl Host {
                 panes.agents().any(|(_, l)| l.agent == old),
             )
         };
+        if let Some(new) = &new
+            && *new != old
+            && let Some(ran) = &ran
+        {
+            self.hand_over(ran);
+        }
+        // With no record of its own, only a session the hub has up in this very pane.
+        let session = ran.map(|l| l.session).or_else(|| {
+            let view = self.view().ok()?;
+            let a = view.state.agents.get(&old)?;
+            (a.pane.as_deref() == Some(pane)).then(|| a.session.clone())
+        });
         if let Some(new) = new.filter(|n| *n != old && !held) {
-            let session = session.or_else(|| self.session_of(&old));
             let reason = Down::AdoptedAs(crate::spawn::short(&new).to_string());
             self.publish(self.presence(Known::AgentDown(AgentDown {
                 agent: old,
@@ -1599,14 +1617,34 @@ impl Host {
             let elsewhere = panes.runs_elsewhere(&l.agent, pane);
             (l, elsewhere)
         };
-        if !elsewhere {
+        if elsewhere {
+            self.hand_over(&local);
+        } else {
             self.publish_down(&local, Down::Left).await;
+        }
+    }
+
+    /// `closed` no longer runs its agent but other panes of that name do. If the hub holds the
+    /// agent in `closed`'s session, they speak for it from now: else nobody could end it.
+    fn hand_over(&self, closed: &Local) {
+        if self.session_of(&closed.agent).as_ref() != Some(&closed.session) {
+            return;
+        }
+        let mut panes = self.panes.lock().unwrap();
+        let others: Vec<(String, u64)> = panes
+            .agents()
+            .filter(|(_, l)| l.agent == closed.agent)
+            .map(|(p, l)| (p.clone(), l.epoch))
+            .collect();
+        for (pane, epoch) in others {
+            let session = closed.session.clone();
+            panes.apply(&pane, PaneMove::Adopted { epoch, session });
         }
     }
 
     async fn publish_down(&self, l: &Local, reason: Down) {
         self.publish(self.presence(Known::AgentDown(AgentDown {
-            session: l.session.clone().or_else(|| self.session_of(&l.agent)),
+            session: Some(l.session.clone()),
             agent: l.agent.clone(),
             reason: Some(reason.to_string()),
         })))
@@ -1618,13 +1656,20 @@ impl Host {
     /// down and cleaned up. A pane its agent had left cleans nothing: the tree and scratch dir
     /// may be a later incarnation's, or work waiting for a resume.
     pub(crate) async fn agent_down(self: &Arc<Self>, pane: &str, reason: Down) {
-        let l = {
+        let (ran, elsewhere) = {
             let mut panes = self.panes.lock().unwrap();
             let ran = panes.running(pane).cloned();
             panes.apply(pane, PaneMove::Closed);
-            ran.filter(|l| !panes.agents().any(|(_, o)| o.agent == l.agent))
+            let elsewhere = ran
+                .as_ref()
+                .is_some_and(|l| panes.agents().any(|(_, o)| o.agent == l.agent));
+            (ran, elsewhere)
         };
-        let Some(l) = l else { return };
+        let Some(l) = ran else { return };
+        if elsewhere {
+            self.hand_over(&l);
+            return;
+        }
         let agent = l.agent.clone();
         // Read before `agent.down` is applied: it drops the agent, and its spawn record with it
         // once that is 24 h old. A pane its agent merely left, or a herdr listing gap, leaves a
@@ -1682,6 +1727,13 @@ impl Host {
     ) {
         let host = self.clone();
         tokio::spawn(async move {
+            // A newer incarnation may have registered since the close.
+            let taken = host.view().is_ok_and(|v| {
+                v.state.agents.contains_key(&agent) || crate::cache::respawning(&v.state, &agent)
+            });
+            if taken {
+                return;
+            }
             if let Err(e) = crate::spawn::retire_in(&host, &repo, &wt, &agent).await {
                 host.retire_refused(&agent, &repo, issue, &wt, &e).await;
             }
@@ -3039,6 +3091,10 @@ impl Host {
         // longer has, and before this pass takes anyone down: who was up decides who is
         // reported at a shell.
         let hub = self.client.state().await.ok();
+        let known = match &hub {
+            Some(s) => s.clone(),
+            None => self.view()?.state.clone(),
+        };
         let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
         let entries: Vec<&Value> = list["agents"].as_array().into_iter().flatten().collect();
         // A pane at its shell holds no agent (#402): it is not up, only maybe reported below.
@@ -3047,10 +3103,6 @@ impl Host {
             .filter(|a| !a["agent"].is_null())
             .filter_map(|a| a["pane_id"].as_str())
             .collect();
-        let known = match &hub {
-            Some(s) => s.clone(),
-            None => self.view()?.state.clone(),
-        };
         // Panes with no agent any more are let go before the listed ones come up, so an agent
         // herdr restored in a new pane is not up "elsewhere"; their downs follow, unless the
         // agent came up again. A pane herdr no longer lists is forgotten.
@@ -3087,8 +3139,14 @@ impl Host {
         let prefix = self.agent_id("");
         // The session the snapshot saw up; this host's for one the snapshot does not have. Never
         // looked up again: a replacement that came up meanwhile is another session.
-        let mut down: BTreeMap<String, Option<String>> =
-            gone.into_iter().map(|l| (l.agent, l.session)).collect();
+        let mut down: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for l in gone {
+            // Another pane of that name may be all that is left to speak for it.
+            if live.contains(&l.agent) {
+                self.hand_over(&l);
+            }
+            down.insert(l.agent, Some(l.session));
+        }
         down.extend(known.agents.iter().map(|(id, a)| {
             let session = (!a.session.is_empty()).then(|| a.session.clone());
             (id.clone(), session)
@@ -3181,7 +3239,7 @@ impl Host {
         };
         let logged = self
             .publish(self.presence(Known::AgentState(AgentStateChanged {
-                session: session.or_else(|| self.session_of(&agent)),
+                session: Some(session),
                 agent,
                 state,
             })))
@@ -3526,6 +3584,14 @@ impl Host {
         clones: &mut CloneScan,
         sweeps: &mut Sweeps,
     ) -> Result<()> {
+        // Who is in each pane before herdr says where it works: a sample is only that agent's.
+        let listed: HashMap<String, Local> = self
+            .panes
+            .lock()
+            .unwrap()
+            .agents()
+            .map(|(p, l)| (p.clone(), l.clone()))
+            .collect();
         let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
         // Two snapshots a second apart, so CPU is known from the first scan on. Both reads run
         // off the runtime (a /proc walk or lsof blocks); the second needs cwds — `table` fills
@@ -3556,8 +3622,6 @@ impl Host {
                 .as_str()
                 .or(a["cwd"].as_str())
                 .map(str::to_string);
-            // The agent the sample is of, read before asking about its processes.
-            let held = self.panes.lock().unwrap().running(pane).cloned();
             let target = json!({ "pane_id": pane });
             let info = match herdr_call(&self.cfg.herdr_socket, "pane.process_info", target).await {
                 Ok(info) => info,
@@ -3574,14 +3638,11 @@ impl Host {
             // Every pane herdr reports is managed, whether or not the fleet knows its agent yet.
             agent_pids.extend(&tree);
             // Another agent, or a new incarnation, took the pane meanwhile: not its sample.
-            let Some(local) = held.filter(|l| self.current(pane, l.epoch)) else {
+            let Some(local) = listed.get(pane).filter(|l| self.current(pane, l.epoch)) else {
                 continue;
             };
-            let session = local
-                .session
-                .clone()
-                .or_else(|| self.session_of(&local.agent));
-            let agent = local.agent;
+            let session = Some(local.session.clone());
+            let agent = local.agent.clone();
             for dir in tree
                 .iter()
                 .filter_map(|p| procs.0.get(p))
@@ -5968,6 +6029,8 @@ pub(crate) mod tests {
         worktrees: Mutex<Vec<Value>>,
         /// Each `pane.close` target.
         closed: Mutex<Vec<String>>,
+        /// Runs once, before the next `agent.list` is answered: a change during the request.
+        on_list: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl FakeHerdr {
@@ -6049,6 +6112,10 @@ pub(crate) mod tests {
                                 .unwrap();
                         }
                         "agent.list" => {
+                            let hook = fake.on_list.lock().unwrap().take();
+                            if let Some(hook) = hook {
+                                hook();
+                            }
                             let agents = fake.list.lock().unwrap().clone();
                             let list = json!({ "type": "agent_list", "agents": agents });
                             wr.write_all(reply(list).as_bytes()).await.unwrap();
@@ -7507,6 +7574,100 @@ pub(crate) mod tests {
         let kept = tmp.exists();
         let _ = std::fs::remove_dir_all(&tmp);
         assert!(kept, "the newer incarnation's scratch dir");
+    }
+
+    /// An `agent.up` of `a` this host did not write, newer than any it will.
+    fn replacement(host: &Host, pane: &str) -> Event {
+        let mut e = host
+            .presence(Known::AgentUp(AgentUp {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some(pane.into()),
+            }))
+            .into_event();
+        e.id = "7ZZZZZZZZZZZZZZZZZZZZZZZZZ".into();
+        e
+    }
+
+    fn up_session(host: &Host) -> Option<String> {
+        let v = host.view().unwrap();
+        v.state.agents.get("agent:h/s/a").map(|a| a.session.clone())
+    }
+
+    #[tokio::test]
+    async fn a_refused_birth_never_speaks_for_another_panes_session() {
+        let d = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(d.path(), "idle").await;
+        let newer = replacement(&host, "w:8");
+        host.replica.lock().unwrap().append(&newer).unwrap();
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        let epoch = host.agent_up("w:9", &info).await;
+        host.observe("w:9", epoch, AgentState::Working).await;
+        let state = host.view().unwrap().state.agents["agent:h/s/a"].state;
+        assert_eq!(state, AgentState::Idle, "the old pane's status");
+        host.agent_down("w:1", Down::PaneClosed).await;
+        host.agent_down("w:9", Down::PaneClosed).await;
+        assert_eq!(up_session(&host).as_deref(), Some(newer.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn a_replacement_during_an_inventory_is_not_taken_down() {
+        // No hub to ask: the replica is the snapshot, and it must be the one from before the list.
+        let d = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(d.path(), "idle").await;
+        host.panes.lock().unwrap().apply("w:1", PaneMove::Closed);
+        let newer = replacement(&host, "w:8");
+        let (h, e) = (host.clone(), newer.clone());
+        *fake.on_list.lock().unwrap() = Some(Box::new(move || {
+            h.replica.lock().unwrap().append(&e).unwrap();
+        }));
+        host.inventory().await.unwrap();
+        assert_eq!(up_session(&host), Some(newer.id));
+    }
+
+    #[tokio::test]
+    async fn a_replacement_during_a_scan_gets_none_of_the_old_sample() {
+        let d = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(d.path(), "idle").await;
+        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
+            "agent_status": "idle", "cwd": "/w/old" })];
+        fake.shell_pids
+            .lock()
+            .unwrap()
+            .insert("w:1".into(), std::process::id().into());
+        let h = host.clone();
+        *fake.on_list.lock().unwrap() = Some(Box::new(move || {
+            let mut panes = h.panes.lock().unwrap();
+            let l = Local {
+                epoch: 1000,
+                ..panes.running("w:1").unwrap().clone()
+            };
+            panes.apply("w:1", PaneMove::Detected(l));
+        }));
+        host.scan_once(
+            &mut HashMap::new(),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Sweeps::load(d.path()),
+        )
+        .await
+        .unwrap();
+        let v = host.view().unwrap();
+        assert_eq!(v.state.agents["agent:h/s/a"].usage, None);
+    }
+
+    #[tokio::test]
+    async fn closing_the_newer_of_two_panes_of_one_name_first_still_takes_the_agent_down() {
+        let d = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(d.path(), "idle").await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up("w:2", &info).await;
+        host.agent_down("w:2", Down::PaneClosed).await;
+        assert!(up_session(&host).is_some(), "w:1 still runs it");
+        host.agent_down("w:1", Down::PaneClosed).await;
+        assert_eq!(up_session(&host), None);
     }
 
     #[tokio::test]
@@ -9297,7 +9458,7 @@ pub(crate) mod tests {
                 state: AgentState::Idle,
                 working: 0,
                 epoch: 0,
-                session: None,
+                session: String::new(),
                 name: Some("someone-else".into()),
             };
             panes.apply("w10", PaneMove::Detected(named));

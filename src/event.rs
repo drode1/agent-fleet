@@ -146,6 +146,18 @@ impl std::fmt::Display for Level {
     }
 }
 
+/// A new event id. Ids of one process sort in the order they were issued, also within one
+/// millisecond: an `agent.up` is refused when it is older than the session it would replace.
+pub fn new_id() -> String {
+    static IDS: std::sync::Mutex<Option<ulid::Generator>> = std::sync::Mutex::new(None);
+    let mut ids = IDS.lock().unwrap_or_else(|p| p.into_inner());
+    ids.get_or_insert_with(ulid::Generator::new)
+        .generate()
+        // 2^80 ids in one millisecond.
+        .unwrap_or_else(|_| ulid::Ulid::new())
+        .to_string()
+}
+
 /// Every event: the envelope fields plus a `type` tag and its `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "Event")]
@@ -1549,7 +1561,7 @@ impl Known {
 impl Envelope<Known> {
     pub fn new(actor: Actor, project: impl Into<String>, body: Known) -> Self {
         Self {
-            id: ulid::Ulid::new().to_string(),
+            id: new_id(),
             v: TYPE_VERSION,
             ts: Utc::now(),
             actor,

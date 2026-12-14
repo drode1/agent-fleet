@@ -1470,7 +1470,13 @@ async fn uv_prune(rep: &mut Report) {
 /// requested is not dead. `None` while it is up, or nothing remembers a down: an owner a
 /// marker names with no record and no `gone` is unproven, not dead-forever.
 pub fn dead_for(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
-    if crate::cache::in_use(s, agent) {
+    // A request past `REQUEST_MAX_AGE` is nobody's to answer any more but the sweep's own.
+    let in_flight = s.spawns.values().any(|sp| {
+        sp.request.agent == agent
+            && sp.result.is_none()
+            && (now - sp.since) <= crate::spawn::REQUEST_MAX_AGE
+    });
+    if s.agents.contains_key(agent) || in_flight {
         return None;
     }
     let spawn = crate::spawn::find_spawn(s, agent);
@@ -3606,16 +3612,29 @@ mod tests {
     }
 
     #[test]
+    fn a_request_nobody_answered_in_time_does_not_hold_the_dead() {
+        // #502: the dead-tree sweep is what answers it, so it must get that far.
+        let now = chrono::Utc::now();
+        let mut s = crate::state::State::default();
+        let a = "agent:h/s/x";
+        s.spawns
+            .insert("e0".into(), spawn_of(a, now - chrono::Duration::hours(7)));
+        assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 7 * 3600);
+    }
+
+    #[test]
     fn dead_for_measures_the_down_and_a_later_spawn_is_not_dead() {
         let now = chrono::Utc::now();
         let mut s = crate::state::State::default();
         let a = "agent:h/s/x";
         // Nothing remembers it: unproven, not dead.
         assert_eq!(dead_for(&s, a, now), None);
-        // A request nobody answered is not dead, however old (#502).
+        // A request still in flight is not dead (#502).
+        s.spawns
+            .insert("e0".into(), spawn_of(a, now - chrono::Duration::minutes(1)));
+        assert_eq!(dead_for(&s, a, now), None);
         s.spawns
             .insert("e0".into(), spawn_of(a, now - chrono::Duration::hours(7)));
-        assert_eq!(dead_for(&s, a, now), None);
         // Answered and never up: the answer is the proof.
         let sp = s.spawns.get_mut("e0").unwrap();
         sp.answered = Some(sp.since);
@@ -3627,10 +3646,8 @@ mod tests {
             .insert_away(a.into(), now - chrono::Duration::hours(2));
         assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 2 * 3600);
         // A respawn already requested: it may come up, it is not dead.
-        s.spawns.insert(
-            "e1".into(),
-            spawn_of(a, now - chrono::Duration::minutes(30)),
-        );
+        s.spawns
+            .insert("e1".into(), spawn_of(a, now - chrono::Duration::minutes(5)));
         assert_eq!(dead_for(&s, a, now), None);
         // Up is never dead.
         s.agents.insert(

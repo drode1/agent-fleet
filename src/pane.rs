@@ -15,9 +15,9 @@ pub struct Local {
     pub working: u64,
     /// Bumped each time an agent is (re)detected in the pane. A watcher serves one generation.
     pub epoch: u64,
-    /// The `agent.up` id this host opened or was answered: what its `agent.state` and
-    /// `agent.down` carry. `None` when that write failed.
-    pub session: Option<String>,
+    /// The `agent.up` id this generation opened or was answered: what its `agent.state` and
+    /// `agent.down` carry, whether or not the fold took it.
+    pub session: String,
     /// herdr's name for the pane.
     pub name: Option<String>,
 }
@@ -45,9 +45,10 @@ pub enum Pane {
 #[derive(Debug)]
 pub enum PaneMove {
     Detected(Local),
-    /// Its `agent.up` did not take: it speaks for whatever session the replica has.
-    Unsessioned {
+    /// The session the hub holds the agent in is this pane's after all.
+    Adopted {
         epoch: u64,
+        session: String,
     },
     Status {
         epoch: u64,
@@ -113,10 +114,12 @@ pub fn next(now: Option<&Pane>, m: &PaneMove) -> Option<Option<Pane>> {
             working: l.working + u64::from(*logged && *state == AgentState::Working),
             ..l.clone()
         })),
-        (Some(Agent(l)), M::Unsessioned { epoch }) if l.epoch == *epoch => Some(Agent(Local {
-            session: None,
-            ..l.clone()
-        })),
+        (Some(Agent(l)), M::Adopted { epoch, session }) if l.epoch == *epoch => {
+            Some(Agent(Local {
+                session: session.clone(),
+                ..l.clone()
+            }))
+        }
         (Some(Agent(l)), M::Left { epoch }) if l.epoch == *epoch => Some(Left {
             epoch: l.epoch,
             name: l.name.clone(),
@@ -210,7 +213,7 @@ mod tests {
             state: AgentState::Idle,
             working: 0,
             epoch,
-            session: None,
+            session: String::new(),
             name: Some("n".into()),
         }
     }
@@ -220,15 +223,12 @@ mod tests {
     fn a_detection_elsewhere_leaves_the_other_panes_session() {
         let mut panes = Panes::default();
         let with = |epoch, session: &str| Local {
-            session: Some(session.into()),
+            session: session.into(),
             ..local(epoch)
         };
         panes.apply("w:1", PaneMove::Detected(with(1, "one")));
         panes.apply("w:2", PaneMove::Detected(with(2, "two")));
-        assert_eq!(
-            panes.running("w:1").unwrap().session.as_deref(),
-            Some("one")
-        );
+        assert_eq!(panes.running("w:1").unwrap().session, "one");
     }
 
     #[test]
@@ -261,7 +261,13 @@ mod tests {
                 ("detected late", PaneMove::Detected(local(1))),
                 ("status old", status(1)),
                 ("status", status(2)),
-                ("unsessioned", PaneMove::Unsessioned { epoch: 2 }),
+                (
+                    "adopted",
+                    PaneMove::Adopted {
+                        epoch: 2,
+                        session: "s".into(),
+                    },
+                ),
                 ("left old", PaneMove::Left { epoch: 1 }),
                 ("left", PaneMove::Left { epoch: 2 }),
                 ("closed", PaneMove::Closed),
@@ -275,13 +281,7 @@ mod tests {
         let legal: [&[&str]; 4] = [
             &["detected", "detected late", "owed"],
             &[
-                "detected",
-                "status",
-                "unsessioned",
-                "left",
-                "closed",
-                "unlisted",
-                "at shell",
+                "detected", "status", "adopted", "left", "closed", "unlisted", "at shell",
             ],
             &["detected", "closed", "unlisted", "owed"],
             &[
