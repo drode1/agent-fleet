@@ -66,6 +66,7 @@ pub enum PaneMove {
 }
 
 impl Pane {
+    #[cfg(test)]
     pub fn agent(&self) -> &str {
         match self {
             Pane::Agent(l) => &l.agent,

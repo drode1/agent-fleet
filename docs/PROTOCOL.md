@@ -516,8 +516,7 @@ retries with backoff instead of misreading events; replica sync and delivery kee
   restart opens new sessions on purpose: the new process holds no pane yet. Agents the hub believes are up in this session but herdr
   no longer has are marked `agent.down`.
 - `events.subscribe` to `pane.agent_detected` drives `agent.up`, always a birth; `pane.closed`, `pane.exited`
-  and `workspace.closed` drive `agent.down`. Closing a pane whose program had already exited sends
-  no second `agent.down`, but still removes the agent's scratch dir and retires its worktree.
+  and `workspace.closed` drive `agent.down`.
 - The host keeps one state per pane: an agent running, left (the program exited, the shell is
   alive), at its shell after a herdr restart, or nothing. An exit seen by the watcher of an
   earlier detection in that pane is refused.

@@ -1335,6 +1335,7 @@ impl Host {
             }),
         };
         let event = self.presence(body);
+        let agent_id = agent.clone();
         let local = Local {
             agent,
             state,
@@ -1353,7 +1354,17 @@ impl Host {
             .lock()
             .unwrap()
             .apply(pane, PaneMove::Detected(local));
-        if !self.publish(event).await && seen.is_none() {
+        let (id, born) = (event.id.clone(), seen.is_none());
+        let written = self.publish(event).await;
+        // The fold refuses an `agent.up` older than the id's last session (a clock stepped back):
+        // then this pane speaks for whatever session the replica has.
+        let refused = born && written && self.session_of(&agent_id) != Some(id);
+        if refused {
+            eprintln!(
+                "agent-fleet host: agent.up of {agent_id} in {pane} refused: it is older than that agent's last session (did the clock step back?)"
+            );
+        }
+        if born && (!written || refused) {
             let mut panes = self.panes.lock().unwrap();
             if let Some(l) = panes.running(pane).filter(|l| l.epoch == epoch) {
                 let local = Local {
@@ -1603,37 +1614,25 @@ impl Host {
         .await;
     }
 
-    /// `pane` or its workspace closed: forgets it. `agent.down` is published only for an agent
-    /// still running there and not alive in another pane (a moved pane, or herdr restored with
-    /// the agent elsewhere). Its scratch dir and worktree go even if its program had exited.
+    /// `pane` or its workspace closed: forgets it. Only an agent still running there, and not
+    /// alive in another pane (a moved pane, or herdr restored with the agent elsewhere), is taken
+    /// down and cleaned up. A pane its agent had left cleans nothing: the tree and scratch dir
+    /// may be a later incarnation's, or work waiting for a resume.
     pub(crate) async fn agent_down(self: &Arc<Self>, pane: &str, reason: Down) {
-        let (was, elsewhere) = {
+        let l = {
             let mut panes = self.panes.lock().unwrap();
-            let Some(was) = panes.get(pane).cloned() else {
-                return;
-            };
+            let ran = panes.running(pane).cloned();
             panes.apply(pane, PaneMove::Closed);
-            let elsewhere = panes.agents().any(|(_, l)| l.agent == was.agent());
-            (was, elsewhere)
+            ran.filter(|l| !panes.agents().any(|(_, o)| o.agent == l.agent))
         };
-        if elsewhere {
-            return;
-        }
-        let agent = was.agent().to_string();
+        let Some(l) = l else { return };
+        let agent = l.agent.clone();
         // Read before `agent.down` is applied: it drops the agent, and its spawn record with it
         // once that is 24 h old. A pane its agent merely left, or a herdr listing gap, leaves a
         // live shell in the tree; only a close retires.
         let closed = matches!(reason, Down::PaneClosed | Down::WorkspaceClosed);
         let target = closed.then(|| self.retire_target(&agent)).flatten();
-        if let Pane::Agent(l) = &was {
-            self.publish_down(l, reason).await;
-        } else if self
-            .view()
-            .is_ok_and(|v| v.state.agents.contains_key(&agent))
-        {
-            // It is up again somewhere this host does not hold: not this pane's to clean.
-            return;
-        }
+        self.publish_down(&l, reason).await;
         // A closed pane's agent is gone, so is any use of its scratch dir: remove it now,
         // not in the retire that may follow. That one can end minutes later, when a respawn
         // under the same name already uses the dir; and none follows for a handoff's old
@@ -7463,9 +7462,38 @@ pub(crate) mod tests {
     /// #402: the agent left before the watch subscribed; the catch-up read finds the named pane
     /// at its shell, which is no idle agent.
     #[tokio::test]
+    async fn an_up_the_fold_refuses_leaves_the_pane_speaking_for_the_hubs_session() {
+        // #502: a clock stepped back makes a new `agent.up` older than the session the id has.
+        let d = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(d.path(), "idle").await;
+        let mut ahead = host
+            .presence(Known::AgentUp(AgentUp {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }))
+            .into_event();
+        ahead.id = "7ZZZZZZZZZZZZZZZZZZZZZZZZZ".into();
+        host.replica.lock().unwrap().append(&ahead).unwrap();
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up("w:1", &info).await;
+        host.agent_down("w:1", Down::PaneClosed).await;
+        assert!(
+            !host
+                .view()
+                .unwrap()
+                .state
+                .agents
+                .contains_key("agent:h/s/a")
+        );
+    }
+
+    #[tokio::test]
     async fn a_late_exit_of_an_older_generation_leaves_the_new_agent_in_the_pane() {
         // #502: the watcher's catch-up can answer from before a new agent was detected, and a
-        // close of a pane its agent already left still closes it.
+        // close of a pane its agent already left still forgets it.
         let d = tempfile::tempdir().unwrap();
         let (host, _fake, old) = host_on_fake(d.path(), "idle").await;
         let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });

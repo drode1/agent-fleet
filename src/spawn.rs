@@ -10058,6 +10058,8 @@ profile = "devin"
             .await;
         host.agent_up("w:1", &info).await;
         host.agent_left("w:1", host.epoch_of("w:1")).await;
+        // Closing the pane it left retires nothing either: a later incarnation may own the tree.
+        host.agent_down("w:1", crate::event::Down::PaneClosed).await;
         tokio::time::sleep(Duration::from_millis(400)).await;
         assert!(!co.join("retired-wt").exists());
     }
