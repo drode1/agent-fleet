@@ -1501,7 +1501,7 @@ impl Host {
             return s
                 .roles
                 .iter()
-                .filter(|(id, r)| r.level == Level::DomainLead && s.agents.contains_key(*id))
+                .filter(|(id, r)| r.level == Level::DomainLead && s.agents.contains_key(id))
                 .map(|(id, _)| id.clone())
                 .collect();
         }
@@ -3038,7 +3038,7 @@ impl Host {
             .await;
         }
         // After every pane is up: a domain lead listed after the pane hears it too.
-        let was_up: HashSet<String> = known.agents.into_keys().collect();
+        let was_up: HashSet<String> = known.agents.keys().cloned().collect();
         for a in entries.iter().filter(|a| a["agent"].is_null()) {
             let pane = a["pane_id"].as_str().unwrap_or_default();
             self.at_shell(pane, a, &was_up).await;

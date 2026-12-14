@@ -412,7 +412,7 @@ pub(crate) fn remember(file: &Path, session: &str) {
 pub fn questions(s: &State) -> Vec<(&str, chrono::DateTime<chrono::Utc>, &str)> {
     s.signals
         .iter()
-        .filter(|(id, _)| s.agents.contains_key(*id))
+        .filter(|(id, _)| s.agents.contains_key(id))
         .filter(|(_, sig)| sig.signal == "question")
         .map(|(id, sig)| (id.as_str(), sig.since, sig.detail.as_deref().unwrap_or("")))
         .collect()

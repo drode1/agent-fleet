@@ -1433,7 +1433,7 @@ pub fn handoff_request(
         let taken = |id: &str| {
             id == old.agent
                 || state.agents.contains_key(id)
-                || state.gone.contains_key(id)
+                || state.agents.away_since(id).is_some()
                 || state.spawns.values().any(|s| s.request.agent == id)
         };
         // Cut so `<base>-N` fits herdr's 32. Without an issue the base is the old name itself
@@ -3939,7 +3939,7 @@ fn next_escalation(
             if m.to != *link || (m.reference != short(id) && send.actor.id != id) {
                 return false;
             }
-            !state.agents.get(*link).is_some_and(|l| {
+            !state.agents.get(link).is_some_and(|l| {
                 l.state == AgentState::Working || l.worked.is_some_and(|w| w > d.ts)
             })
         });
@@ -8265,7 +8265,7 @@ profile = "devin"
         assert!(r.brief.contains("dv-7-2"), "the brief names the new agent");
         // A generation already used (down, or spawned) is skipped.
         let mut st = State::default();
-        st.gone.insert("agent:h/s/dv-7-2".into(), Utc::now());
+        st.agents.insert_away("agent:h/s/dv-7-2".into(), Utc::now());
         assert_eq!(to_own(&st, &sp).name, "dv-7-3");
         // The fresh session's own handoff counts on from the base name.
         let mut next = sp.clone();

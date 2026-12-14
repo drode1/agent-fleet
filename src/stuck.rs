@@ -1712,7 +1712,7 @@ pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) ->
         .filter(|(id, c)| {
             c.count >= COMPACTIONS
                 && id.starts_with(prefix)
-                && s.agents.get(*id).is_some_and(|a| {
+                && s.agents.get(id).is_some_and(|a| {
                     a.host == host && matches!(a.state, AgentState::Idle | AgentState::Done)
                 })
                 && s.roles

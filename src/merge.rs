@@ -567,9 +567,9 @@ fn review_due(
         // a herdr outage): nobody is left to post the review, so it must not hold the merge
         // forever. A down older than this spawn belongs to an earlier agent of the name.
         if !state.agents.contains_key(&sp.request.agent)
-            && let Some(down) = state.gone.get(&sp.request.agent)
-            && *down >= sp.since
-            && now - *down >= crate::state::GONE_AFTER
+            && let Some(down) = state.agents.away_since(&sp.request.agent)
+            && down >= sp.since
+            && now - down >= crate::state::GONE_AFTER
         {
             return Some(ReviewDue::Gone {
                 why: format!("its agent is down since {} UTC", down.format("%H:%M")),
@@ -2211,13 +2211,13 @@ esac
         let mut state = with_spawn(sp);
         state.spawns.get_mut("sp").unwrap().since = chrono::Utc::now() - chrono::Duration::hours(1);
         let down = chrono::Utc::now() - crate::state::GONE_AFTER + chrono::Duration::minutes(1);
-        state.gone.insert(agent.clone(), down);
+        state.agents.insert_away(agent.clone(), down);
         let (r, _) = f.run_review(H, None, None, Some(&state)).await;
         let e = format!("{:#}", r.unwrap_err());
         assert!(e.contains("is due from agent:h/s/s-rv7-01234567"), "{e}");
         state
-            .gone
-            .insert(agent, down - chrono::Duration::minutes(2));
+            .agents
+            .insert_away(agent, down - chrono::Duration::minutes(2));
         let (r, said) = f.run_review(H, None, None, Some(&state)).await;
         assert!(r.is_ok(), "{r:?}");
         assert!(

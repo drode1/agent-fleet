@@ -13,13 +13,16 @@ use crate::event::{
     RetireResult, SpawnQueued, SpawnRequested, SpawnResult, StuckCause, SweepResult, TYPE_VERSION,
     TaskState, TreesRequested, TreesResult, UpdateResult, WorktreeProcs, WorktreeState,
 };
+use crate::presence::{Agents, Move};
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct State {
     /// Id of the last event folded in.
     pub last: Option<String>,
     pub hosts: BTreeMap<String, Host>,
-    pub agents: BTreeMap<String, Agent>,
+    #[serde(flatten)]
+    #[schemars(with = "crate::presence::Wire")]
+    pub agents: Agents,
     /// The cwd an agent's own host first reported for its pane (`agent.usage`), by agent id; fixed
     /// until `agent.down`, so a later `cd` does not move it. The root of an agent nobody spawned.
     #[serde(default)]
@@ -67,18 +70,10 @@ pub struct State {
     /// outlives a state change, unlike `idle_rung`. Gone on `agent.down`.
     #[serde(default)]
     pub lead_idled: BTreeSet<String>,
-    /// When each agent last left its pane without the pane closing (`agent.down` "agent left the
-    /// pane"): it is about to come back, so its spawn record outlives the usual 24 h meanwhile.
-    #[serde(default)]
-    pub left_pane: BTreeMap<String, DateTime<Utc>>,
     /// The last `HELD` text rung per agent and how many times in a row: the host backs off an
     /// unchanged one. Gone once the agent works, changes state, goes down or is rung `IDLE`.
     #[serde(default)]
     pub held_streak: BTreeMap<String, (String, u32)>,
-    /// When each agent that is not up went down (`agent.down`), kept 24 h: a tell to it goes to
-    /// the coordinator `GONE_AFTER` later, never on a listing flap.
-    #[serde(default)]
-    pub gone: BTreeMap<String, DateTime<Utc>>,
     /// Tells handed back to their sender as `UNREAD` (`escalations`), kept while they are queued.
     #[serde(default)]
     pub escalated: BTreeSet<String>,
@@ -1148,7 +1143,10 @@ impl State {
                     "expired"
                 } else if mine
                     && !self.agents.contains_key(to)
-                    && self.gone.get(to).is_some_and(|at| now - *at >= GONE_AFTER)
+                    && self
+                        .agents
+                        .away_since(to)
+                        .is_some_and(|at| now - at >= GONE_AFTER)
                 {
                     "recipient gone"
                 } else {
@@ -1194,7 +1192,7 @@ impl State {
                     && now - w.since >= min
                     && self
                         .agents
-                        .get(*id)
+                        .get(id)
                         .is_some_and(|a| a.host == host && a.state != AgentState::Working)
             })
             .collect()
@@ -1658,7 +1656,7 @@ impl State {
     pub fn reports(&self, id: &str) -> Vec<&String> {
         self.roles
             .iter()
-            .filter(|(k, r)| r.lead.as_deref() == Some(id) && self.agents.contains_key(*k))
+            .filter(|(k, r)| r.lead.as_deref() == Some(id) && self.agents.contains_key(k))
             .map(|(k, _)| k)
             .collect()
     }
@@ -1668,7 +1666,7 @@ impl State {
     pub fn coordinator(&self) -> Option<&str> {
         self.roles
             .iter()
-            .filter(|(id, r)| r.level == Level::RootCoordinator && self.agents.contains_key(*id))
+            .filter(|(id, r)| r.level == Level::RootCoordinator && self.agents.contains_key(id))
             .max_by_key(|(_, r)| r.since)
             .map(|(id, _)| id.as_str())
     }
@@ -1965,9 +1963,9 @@ impl State {
             None => {
                 self.agents.contains_key(&k.agent)
                     || self
-                        .gone
-                        .get(&k.agent)
-                        .is_some_and(|t| now - *t <= KEEP_DOWN_GRACE)
+                        .agents
+                        .away_since(&k.agent)
+                        .is_some_and(|t| now - t <= KEEP_DOWN_GRACE)
             }
         }
     }
@@ -2017,10 +2015,22 @@ impl State {
 
     /// An up agent's new state (`agent.state`, `agent.seen`). Only `agent.up` brings an agent
     /// in: a late state change never revives a downed one.
-    fn agent_state(&mut self, agent: &str, state: AgentState, ts: DateTime<Utc>) {
-        let Some(a) = self.agents.get_mut(agent) else {
-            return;
+    fn agent_state(
+        &mut self,
+        agent: &str,
+        session: Option<&str>,
+        state: AgentState,
+        ts: DateTime<Utc>,
+    ) {
+        let was = self.agents.get(agent).map(|a| a.state);
+        let run = Move::Run {
+            session,
+            state,
+            at: ts,
         };
+        if !self.agents.apply(agent, run) {
+            return;
+        }
         if state == AgentState::Working {
             clear_asks(
                 &mut self.waiting,
@@ -2028,17 +2038,10 @@ impl State {
                 &mut self.held_streak,
                 agent,
             );
-            a.worked = Some(ts);
-            a.finished = None;
             self.signals.remove(agent);
         }
-        if state == AgentState::Done {
-            a.finished = Some(ts);
-        }
-        if a.state != state {
+        if was != Some(state) {
             self.held_streak.remove(agent);
-            a.state = state;
-            a.since = ts;
         }
     }
 
@@ -2051,12 +2054,19 @@ impl State {
         };
         let ts = e.ts;
         match k {
-            Known::AgentUp(d) => {
-                self.gone.remove(&d.agent);
-                self.left_pane.remove(&d.agent);
-                // A re-up (host or herdr restart) keeps what the entry already knows: the last
-                // working time, the current stretch when the state did not change, the usage.
-                let old = self.agents.get(&d.agent);
+            Known::AgentUp(d) => 'up: {
+                let old = self.agents.get(&d.agent).cloned();
+                let up = Move::Up {
+                    host: &d.host,
+                    kind: d.kind.as_deref(),
+                    pane: d.pane.as_deref(),
+                    state: d.state,
+                    session: &e.id,
+                    at: ts,
+                };
+                if !self.agents.apply(&d.agent, up) {
+                    break 'up;
+                }
                 // A handoff's replacement continues its predecessor's PR: that `READY` binds it
                 // too (#477).
                 if old.is_none()
@@ -2069,7 +2079,6 @@ impl State {
                 {
                     self.delivered.insert(d.agent.clone(), was.clone());
                 }
-                let old = self.agents.get(&d.agent);
                 // A new incarnation is the rotation (or a start by hand) that worked.
                 if old.is_none() && self.rotate_failed.get(&d.agent).is_some_and(|f| f.at <= ts) {
                     self.rotate_failed.remove(&d.agent);
@@ -2083,53 +2092,42 @@ impl State {
                         &d.agent,
                     );
                 }
-                if old.is_some_and(|a| a.state != d.state) {
+                if old.as_ref().is_some_and(|a| a.state != d.state) {
                     self.held_streak.remove(&d.agent);
                 }
                 // Another pane or program: the previous one's stuck episode and hook signal end
                 // with it (#455). A host restart re-ups the same program in the same pane, whose
                 // account stop or quota wait still stands; a down already cleared both.
-                if old.is_some_and(|a| a.pane != d.pane || (d.kind.is_some() && a.kind != d.kind)) {
+                if old
+                    .as_ref()
+                    .is_some_and(|a| a.pane != d.pane || (d.kind.is_some() && a.kind != d.kind))
+                {
                     self.stuck.remove(&d.agent);
                     self.signals.remove(&d.agent);
                 }
-                self.agents.insert(
-                    d.agent.clone(),
-                    Agent {
-                        host: d.host.clone(),
-                        kind: d.kind.clone().or_else(|| old.and_then(|a| a.kind.clone())),
-                        pane: d.pane.clone(),
-                        state: d.state,
-                        since: match old {
-                            Some(a) if a.state == d.state => a.since,
-                            _ => ts,
-                        },
-                        worked: (d.state == AgentState::Working)
-                            .then(|| {
-                                self.signals.remove(&d.agent);
-                                clear_asks(
-                                    &mut self.waiting,
-                                    &mut self.idle_rung,
-                                    &mut self.held_streak,
-                                    &d.agent,
-                                );
-                                ts
-                            })
-                            .or_else(|| old.and_then(|a| a.worked)),
-                        finished: if d.state == AgentState::Working {
-                            None
-                        } else {
-                            (d.state == AgentState::Done)
-                                .then_some(ts)
-                                .or_else(|| old.and_then(|a| a.finished))
-                        },
-                        usage: old.and_then(|a| a.usage.clone()),
-                        session: e.id.clone(),
-                    },
-                );
+                if d.state == AgentState::Working {
+                    self.signals.remove(&d.agent);
+                    clear_asks(
+                        &mut self.waiting,
+                        &mut self.idle_rung,
+                        &mut self.held_streak,
+                        &d.agent,
+                    );
+                }
             }
             Known::AgentUsage(d) => {
-                if let Some(a) = self.agents.get_mut(&d.agent) {
+                let usage = Move::Usage {
+                    usage: Usage {
+                        rss_kb: d.rss_kb,
+                        cpu_pct: d.cpu_pct,
+                        procs: d.procs,
+                        cwd: d.cwd.clone(),
+                        ts,
+                    },
+                };
+                if self.agents.apply(&d.agent, usage)
+                    && let Some(a) = self.agents.get(&d.agent)
+                {
                     // Only the agent's own host fixes where it was first seen.
                     if let Some(cwd) = d.cwd.clone().filter(|_| {
                         e.actor.kind == crate::event::ActorKind::Host
@@ -2137,13 +2135,6 @@ impl State {
                     }) {
                         self.first_cwd.entry(d.agent.clone()).or_insert(cwd);
                     }
-                    a.usage = Some(Usage {
-                        rss_kb: d.rss_kb,
-                        cpu_pct: d.cpu_pct,
-                        procs: d.procs,
-                        cwd: d.cwd.clone(),
-                        ts,
-                    });
                     // A worker seen in the tree restarts its agentless clock: a worker that leaves
                     // without a down leaves it counting from here (#477).
                     let a = a.clone();
@@ -2242,19 +2233,11 @@ impl State {
             }
             // Only the session it names, when it names one (#455).
             Known::AgentState(d) => {
-                if self.same_session(&d.agent, d.session.as_deref()) {
-                    self.agent_state(&d.agent, d.state, ts);
-                }
+                self.agent_state(&d.agent, d.session.as_deref(), d.state, ts);
             }
             // A heartbeat of the current session only: an older session's is refused (#455).
             Known::AgentSeen(d) => {
-                if self
-                    .agents
-                    .get(&d.agent)
-                    .is_some_and(|a| a.session == d.session)
-                {
-                    self.agent_state(&d.agent, d.state, ts);
-                }
+                self.agent_state(&d.agent, Some(&d.session), d.state, ts);
             }
             // The `agent.up` after a rename carries the new id; the role, and every role that
             // names the old id as its lead, move with it (#268).
@@ -2273,15 +2256,21 @@ impl State {
                     }
                 }
             }
-            // A late `agent.down` of an older session leaves the current one up (#455).
-            // An agent that is not up is already down: a late or repeated down of an older
-            // session must not release what was given to the id since (#502).
-            Known::AgentDown(d)
-                if !self.agents.contains_key(&d.agent)
-                    || !self.same_session(&d.agent, d.session.as_deref()) => {}
-            Known::AgentDown(d) => {
+            // A down of an older session, or of an agent that is not up, changes nothing: it
+            // must not release what was given to the id since (#455, #502).
+            Known::AgentDown(d) => 'down: {
+                let down = Move::Down {
+                    session: d.session.as_deref(),
+                    left: d.reason.as_deref() == Some("agent left the pane"),
+                    at: ts,
+                };
+                // A refused down costs nothing: `workers` walks the fleet, under the hub lock.
+                if !self.agents.allows(&d.agent, &down) {
+                    break 'down;
+                }
                 // The trees whose last worker this was start their agentless clock.
                 let worked = crate::doctor::workers(self);
+                self.agents.apply(&d.agent, down);
                 clear_asks(
                     &mut self.waiting,
                     &mut self.idle_rung,
@@ -2294,14 +2283,8 @@ impl State {
                 self.compactions.remove(&d.agent);
                 self.rotate_nudged.remove(&d.agent);
                 self.lead_idled.remove(&d.agent);
-                if d.reason.as_deref() == Some("agent left the pane") {
-                    self.left_pane.insert(d.agent.clone(), ts);
-                }
                 self.idle_rung
                     .remove(&format!("{}{UNMANAGED_KEY}", d.agent));
-                if self.agents.remove(&d.agent).is_some() {
-                    self.gone.insert(d.agent.clone(), ts);
-                }
                 self.first_cwd.remove(&d.agent);
                 self.job_sessions.retain(|_, j| j.agent != d.agent);
                 self.stuck.remove(&d.agent);
@@ -3315,7 +3298,7 @@ impl State {
         let mail = &self.mail;
         self.escalated
             .retain(|id| mail.get(id).is_some_and(Mail::queued));
-        self.gone.retain(|_, at| e.ts - *at <= MSG_EXPIRE);
+        self.agents.expire(e.ts);
         self.hogs.retain(|_, h| e.ts - h.ts <= HOG_KEPT);
         self.detached.retain(|_, d| e.ts - d.since <= DETACHED_KEPT);
         self.kept.retain(|_, k| k.until.is_none_or(|u| u > e.ts));
@@ -3325,11 +3308,10 @@ impl State {
         self.retires.retain(|_, r| e.ts - r.since <= SPAWN_KEPT);
         self.merges.retain(|_, m| e.ts - m.since <= SPAWN_KEPT);
         self.sweeps.retain(|_, w| e.ts - w.since <= SPAWN_KEPT);
-        self.left_pane.retain(|_, at| e.ts - *at <= SPAWN_KEPT);
-        let (agents, left) = (&self.agents, &self.left_pane);
+        let agents = &self.agents;
         self.spawns.retain(|_, s| {
             agents.contains_key(&s.request.agent)
-                || left.contains_key(&s.request.agent)
+                || agents.returning(&s.request.agent)
                 || e.ts - s.answered.unwrap_or(s.since) <= SPAWN_KEPT
         });
         self.spawn_started
@@ -4638,7 +4620,7 @@ mod tests {
         );
         // a keep lapsed with its owner down past the grace covers nothing
         s.agents.remove("agent:h/s/a");
-        s.gone.insert(
+        s.agents.insert_away(
             "agent:h/s/a".into(),
             now - KEEP_DOWN_GRACE - chrono::Duration::seconds(1),
         );
@@ -5006,7 +4988,162 @@ mod tests {
             .into_event(),
         );
         assert_eq!(s.tasks["task:p/1"].owner.as_deref(), Some("agent:h/s/n"));
-        assert!(!s.left_pane.contains_key("agent:h/s/n"));
+        assert!(!s.agents.returning("agent:h/s/n"));
+    }
+
+    fn up_a(state: AgentState) -> Known {
+        Known::AgentUp(AgentUp {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            kind: None,
+            state,
+            pane: None,
+        })
+    }
+
+    #[test]
+    fn finished_is_set_by_done_and_cleared_by_new_work() {
+        // `doctor::stalled` reads it.
+        let at = |secs: i64, body: Known| {
+            let mut e = ev(ActorKind::Host, body).into_event();
+            e.ts = DateTime::from_timestamp(1_000_000 + secs, 0).unwrap();
+            e
+        };
+        let now = |secs: i64, state: AgentState| {
+            at(
+                secs,
+                Known::AgentState(AgentStateChanged {
+                    agent: "agent:h/s/a".into(),
+                    state,
+                    session: None,
+                }),
+            )
+        };
+        let mut s = State::default();
+        let finished = |s: &State| s.agents["agent:h/s/a"].finished;
+        s.apply(&at(0, up_a(AgentState::Working)));
+        let done = now(1, AgentState::Done);
+        s.apply(&done);
+        s.apply(&now(2, AgentState::Idle));
+        assert_eq!(finished(&s), Some(done.ts));
+        s.apply(&at(3, up_a(AgentState::Idle)));
+        assert_eq!(finished(&s), Some(done.ts), "a re-up keeps it");
+        s.apply(&at(4, up_a(AgentState::Working)));
+        assert_eq!(finished(&s), None);
+        s.apply(&now(5, AgentState::Done));
+        s.apply(&now(6, AgentState::Working));
+        assert_eq!(finished(&s), None, "new work by a state report too");
+    }
+
+    #[test]
+    fn a_working_re_up_clears_the_signals_and_asks() {
+        let mut s = State::default();
+        s.apply(&ev(ActorKind::Host, up_a(AgentState::Idle)).into_event());
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::AgentSignal(AgentSignal {
+                    agent: "agent:h/s/a".into(),
+                    program: "claude".into(),
+                    signal: "permission".into(),
+                    detail: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::MsgSent(MsgSent {
+                    to: "agent:h/s/lead".into(),
+                    kind: "BLOCKED".into(),
+                    reference: "agent:h/s/a".into(),
+                    text: "stuck".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(!s.signals.is_empty() && !s.waiting.is_empty());
+        s.apply(&ev(ActorKind::Host, up_a(AgentState::Working)).into_event());
+        assert!(s.signals.is_empty() && s.waiting.is_empty());
+    }
+
+    #[test]
+    fn an_away_agent_ages_out_of_the_fold() {
+        let mut s = State::default();
+        s.apply(&ev(ActorKind::Host, up_a(AgentState::Idle)).into_event());
+        let mut down = ev(
+            ActorKind::Host,
+            Known::AgentDown(AgentDown {
+                agent: "agent:h/s/a".into(),
+                reason: Some("agent left the pane".into()),
+                session: None,
+            }),
+        )
+        .into_event();
+        down.ts = Utc::now();
+        s.apply(&down);
+        assert!(s.agents.returning("agent:h/s/a"));
+        // Any later event prunes.
+        let mut later = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/b".into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        )
+        .into_event();
+        later.ts = down.ts + chrono::Duration::hours(23);
+        s.apply(&later);
+        assert_eq!(s.agents.away_since("agent:h/s/a"), Some(down.ts));
+        assert!(s.agents.returning("agent:h/s/a"), "kept for the day");
+        later.ts = down.ts + chrono::Duration::hours(25);
+        s.apply(&later);
+        assert_eq!(s.agents.away_since("agent:h/s/a"), None);
+        assert!(!s.agents.returning("agent:h/s/a"));
+    }
+
+    #[test]
+    fn a_refused_down_does_not_walk_the_fleet() {
+        // The hub folds under its lock: a batch of late downs must stay cheap.
+        let walks = || crate::doctor::WORKER_WALKS.with(|n| n.get());
+        let down = |session: Option<&str>| {
+            ev(
+                ActorKind::Host,
+                Known::AgentDown(AgentDown {
+                    agent: "agent:h/s/a".into(),
+                    reason: None,
+                    session: session.map(str::to_string),
+                }),
+            )
+            .into_event()
+        };
+        let mut s = State::default();
+        let before = walks();
+        s.apply(&down(None)); // not up
+        s.apply(
+            &ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/s/a".into(),
+                    host: "h".into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(&down(Some("another session")));
+        assert_eq!(walks(), before);
+        // A legal one does walk, so the counter counts.
+        s.apply(&down(None));
+        assert!(walks() > before);
     }
 
     #[test]
@@ -5656,6 +5793,20 @@ mod tests {
         };
         let (first, second) = (up(), up());
         let mut s = State::fold([&first, &second]);
+        // Something a `working` report clears, so a refused one that clears it shows.
+        s.apply(
+            &ev(
+                ActorKind::Agent,
+                Known::AgentSignal(AgentSignal {
+                    agent: a.clone(),
+                    program: "claude".into(),
+                    signal: "permission".into(),
+                    detail: None,
+                }),
+            )
+            .into_event(),
+        );
+        assert!(!s.signals.is_empty());
         assert_eq!(
             s.agents[&a].session, second.id,
             "the latest agent.up opens the session"
@@ -5673,6 +5824,12 @@ mod tests {
             "the current one is folded"
         );
         assert!(s.agents[&a].worked.is_some());
+        // The same state again keeps the stretch's start.
+        let since = s.agents[&a].since;
+        let mut again = seen(&second.id, AgentState::Working);
+        again.ts = since + chrono::Duration::minutes(5);
+        s.apply(&again);
+        assert_eq!(s.agents[&a].since, since);
         // A heartbeat never brings an agent in.
         let mut gone = State::default();
         gone.apply(&seen(&second.id, AgentState::Working));
@@ -6396,10 +6553,10 @@ mod tests {
             ),
         );
         // Down 11 min: its tells go. Down 2 min (a listing flap) with a 30 min old tell: it waits.
-        s.gone
-            .insert("agent:h/s/gone".into(), now - chrono::Duration::minutes(11));
-        s.gone
-            .insert("agent:h/s/flap".into(), now - chrono::Duration::minutes(2));
+        s.agents
+            .insert_away("agent:h/s/gone".into(), now - chrono::Duration::minutes(11));
+        s.agents
+            .insert_away("agent:h/s/flap".into(), now - chrono::Duration::minutes(2));
         s.mail.insert(
             "gone".into(),
             crate::tell::Mail::sent(msg("agent:h/s/gone", "ASK", 12)),
@@ -7536,13 +7693,16 @@ mod tests {
             })
         };
         s.apply(&ev(ActorKind::Host, down()).into_event());
-        assert!(s.gone.is_empty(), "never up: no down time");
+        assert!(
+            s.agents.away_ids().next().is_none(),
+            "never up: no down time"
+        );
         s.apply(&ev(ActorKind::Host, up.clone()).into_event());
         let e = ev(ActorKind::Host, down()).into_event();
         s.apply(&e);
-        assert_eq!(s.gone.get("agent:h/s/a"), Some(&e.ts));
+        assert_eq!(s.agents.away_since("agent:h/s/a"), Some(e.ts));
         s.apply(&ev(ActorKind::Host, up).into_event());
-        assert!(s.gone.is_empty());
+        assert!(s.agents.away_ids().next().is_none());
     }
 
     /// #201 review: a long-lived agent restarting in its pane must not lose its spawn record to
@@ -7596,7 +7756,7 @@ mod tests {
         s.apply(&at(25, down("agent left the pane")));
         assert!(s.spawns.contains_key("sp"), "left, not closed");
         s.apply(&at(26, up()));
-        assert!(s.spawns.contains_key("sp") && s.left_pane.is_empty());
+        assert!(s.spawns.contains_key("sp") && !s.agents.returning("agent:h/s/a"));
         // a real close still lets it go
         s.apply(&at(27, down("pane closed")));
         s.apply(&at(60, up()));

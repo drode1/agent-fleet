@@ -2291,7 +2291,7 @@ pub fn known_agents(s: &crate::state::State, host: &str) -> HashSet<String> {
         .filter(|(_, a)| a.host == host)
         .map(|(id, _)| id.clone())
         .collect();
-    out.extend(s.gone.keys().cloned());
+    out.extend(s.agents.away_ids().cloned());
     out.extend(
         s.spawns
             .values()
@@ -2333,7 +2333,7 @@ pub fn marks_context(s: &crate::state::State, host: &str) -> (PaneOwners, PaneSp
                 sp.result.as_ref()?.pane.clone()?,
                 sp.request.agent.clone(),
                 sp.since,
-                s.gone.get(&sp.request.agent).copied(),
+                s.agents.away_since(&sp.request.agent),
             ))
         })
         .collect();

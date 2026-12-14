@@ -1056,7 +1056,7 @@ pub fn notice_recipients(
 ) -> Vec<String> {
     // A pane outside the fleet tree cannot act for the fleet: the escalation hears about
     // its processes as if it were down.
-    let live = agent.filter(|a| s.agents.contains_key(*a) && s.in_tree(a));
+    let live = agent.filter(|a| s.agents.contains_key(a) && s.in_tree(a));
     // The escalation itself must be in the tree too: an outside lead is never auto-rung.
     let all: Vec<String> = recipients(s, agent)
         .into_iter()
