@@ -1164,7 +1164,9 @@ a failed ack shows a tell twice, never zero times. With none, a hub that does no
 herdr, for a Claude Code subagent (its hook input has `agent_id`), for a pane whose agent is not
 `claude` (Devin keeps `hook mail`: both would show a tell twice) or on any error it prints nothing
 and exits 0, never 2: it never blocks a tool. A check that found nothing is not repeated for that
-pane for 2 s (`unread.checked.<pane>` in the data dir). The host still types its doorbell into the
+pane for 2 s (`unread.checked.<pane>` in the data dir). Outside Claude Code (`CLAUDECODE` unset:
+a Devin that reads the same settings) it returns before it asks herdr or the hub, so a Devin's tool
+call costs only the process start. The host still types its doorbell into the
 busy `claude`, which reads it at the turn boundary: it points at tells already read, and
 `agent-fleet read` finds nothing. A `claude -p` the agent itself starts in its own pane is
 indistinguishable from it and would take the tells. Codex and Antigravity (`agy`) expose no

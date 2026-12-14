@@ -1540,6 +1540,7 @@ async fn main() -> Result<()> {
                         &cli.project,
                         &host_name(&cli),
                         &input,
+                        |k| std::env::var(k).ok(),
                     )
                     .await
                 {

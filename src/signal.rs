@@ -72,13 +72,18 @@ pub fn map(v: &Value) -> Option<(String, Option<String>)> {
 /// Who the hooked process is: the herdr pane's agent id and program, exactly as `me()`
 /// derives them. Outside herdr (`HERDR_ENV` unset) there is nobody to report — `None`.
 pub(crate) async fn who(host: &str) -> Option<(String, String)> {
-    if std::env::var("HERDR_ENV").as_deref() != Ok("1") {
+    who_with(host, |k| std::env::var(k).ok()).await
+}
+
+/// `who`, with the environment `var` reads.
+async fn who_with(host: &str, var: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
+    if var("HERDR_ENV").as_deref() != Some("1") {
         return None;
     }
-    let (Ok(pane), Ok(session), Ok(sock)) = (
-        std::env::var("HERDR_PANE_ID"),
-        std::env::var("HERDR_SESSION"),
-        std::env::var("HERDR_SOCKET_PATH"),
+    let (Some(pane), Some(session), Some(sock)) = (
+        var("HERDR_PANE_ID"),
+        var("HERDR_SESSION"),
+        var("HERDR_SOCKET_PATH"),
     ) else {
         return None;
     };
@@ -281,8 +286,9 @@ fn fresh(stamp: &Path) -> bool {
         .is_some_and(|age| age < UNREAD_CACHE)
 }
 
-/// The `hook unread` entry, for a `claude` agent in a herdr pane only: Devin's tells come by
-/// `hook mail` (both would show it twice), and a `claude` run inside another program's pane, or a
+/// The `hook unread` entry, for a `claude` agent in a herdr pane only, with the environment `var`
+/// reads: outside Claude Code (`CLAUDECODE` unset) it asks nothing, not even herdr. Devin's tells
+/// come by `hook mail` (both would show it twice), and a `claude` run inside another program's pane, or a
 /// Claude Code subagent (its hook input carries `agent_id`), must not take the pane agent's.
 pub async fn unread_hook(
     paths: &Paths,
@@ -291,18 +297,25 @@ pub async fn unread_hook(
     project: &str,
     host: &str,
     input: &str,
+    var: impl Fn(&str) -> Option<String>,
 ) -> Option<String> {
+    // Outside Claude Code (a devin wired the same settings) there is no claude to read for.
+    if var("CLAUDECODE").is_none_or(|v| v.is_empty()) {
+        return None;
+    }
     if serde_json::from_str::<Value>(input)
         .ok()
         .is_some_and(|v| v.get("agent_id").is_some())
     {
         return None;
     }
-    let stamp = unread_stamp(paths, &std::env::var("HERDR_PANE_ID").ok()?);
+    let stamp = unread_stamp(paths, &var("HERDR_PANE_ID")?);
     if fresh(&stamp) {
         return None;
     }
-    let (agent, program) = tokio::time::timeout(HOOK_BUDGET, who(host)).await.ok()??;
+    let (agent, program) = tokio::time::timeout(HOOK_BUDGET, who_with(host, var))
+        .await
+        .ok()??;
     if program != "claude" {
         return None;
     }
@@ -697,17 +710,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_subagent_hook_takes_nothing() {
+    async fn a_hook_outside_claude_code_never_asks_herdr() {
+        // A devin wires `hook unread` too (#583): it must cost no herdr call per tool (#593).
         let dir = tempfile::tempdir().unwrap();
         let paths = Paths {
             dir: dir.path().to_path_buf(),
         };
-        let input = r#"{"hook_event_name":"PostToolUse","agent_id":"sub1"}"#;
+        let sock = dir.path().join("herdr.sock").to_string_lossy().into_owned();
+        let herdr = tokio::net::UnixListener::bind(&sock).unwrap();
+        let env = |claude: bool| {
+            let sock = sock.clone();
+            move |k: &str| match k {
+                "HERDR_ENV" => Some("1".into()),
+                "CLAUDECODE" if claude => Some("1".into()),
+                "HERDR_PANE_ID" => Some("w:1".into()),
+                "HERDR_SESSION" => Some("s".into()),
+                "HERDR_SOCKET_PATH" => Some(sock.clone()),
+                _ => None,
+            }
+        };
+        let asked = || tokio::time::timeout(Duration::from_millis(200), herdr.accept());
         assert!(
-            unread_hook(&paths, None, None, "p", "h", input)
+            unread_hook(&paths, None, None, "p", "h", "{}", env(false))
                 .await
                 .is_none()
         );
+        assert!(asked().await.is_err(), "a devin's tool call asked herdr");
+        // A Claude Code subagent (its input has `agent_id`) never takes the pane agent's tells.
+        let sub = r#"{"hook_event_name":"PostToolUse","agent_id":"sub1"}"#;
+        assert!(
+            unread_hook(&paths, None, None, "p", "h", sub, env(true))
+                .await
+                .is_none()
+        );
+        assert!(asked().await.is_err(), "a subagent's tool call asked herdr");
+        // Under Claude Code it does ask: the seam reaches herdr.
+        let (_, got) = tokio::join!(
+            unread_hook(&paths, None, None, "p", "h", "{}", env(true)),
+            asked()
+        );
+        assert!(got.is_ok(), "a claude's tool call never asked herdr");
     }
 
     fn client(base: &str, dir: &Path) -> crate::client::Client {
