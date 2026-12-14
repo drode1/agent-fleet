@@ -74,7 +74,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `agent.state` | agent, state (`idle` `working` `blocked` `done` `unknown`), session? (the `agent.up` id it belongs to) — one naming another session changes nothing; one naming none is folded (older writers) | | host |
 | | `agent.seen` | agent, session (the id of the `agent.up` that opened it), state — the heartbeat of an agent already up in the same pane with the same program; one of any other session, or of an agent that is not up, changes nothing | | host |
 | | `agent.down` | agent, reason?, session? — one naming another session than the agent's current one changes nothing, so a late down of an older incarnation leaves the new one up; one naming none takes the agent down; one for an agent that is not up changes nothing, so a repeated or late down never releases what was given to the id since | | host |
-| | `agent.cleared` | agent: the conversation that was rung is over (its program changed session in place, or its pane is back at a shell); read, not yet written or acted on (#548) | | host |
+| | `agent.cleared` | agent: the conversation that was rung is over (its program changed session in place, or its pane is back at a shell), so the tells rung to it have had no ring; written by its host | | host |
 | | `agent.renamed` | agent, pane, from?, rule — the fleet, not herdr, set the agent's name (`pane-name-memory`: herdr dropped it when the agent restarted in its pane; `session`: herdr restored an unnamed pane running the last session (`agent_session.value`) of a known agent that is not up elsewhere, kept per host in `sessions.json` in its data dir — a pane back at its shell holds no agent and is not `agent.up`; if it held a known agent the hub had up, by session or herdr name, that is reported once to its lead (the root coordinator's to every up domain lead) as a `BLOCKED` with the `herdr pane run` command that resumes it, nothing started; `adopt`: `agent-fleet adopt <pane> <name>`, which the pane's host registers as an `agent.up` and takes the pane-id record down, reason `adopted as <name>`); written just before the `agent.up` (or, on a re-listing, `agent.seen`) that carries it; the role held by `from`, and every role whose lead is `from`, move to `agent` | | agent, host, human |
 | | `host.health` | host, disk_free (worktree volume), disk_total, agents, machine? (load1/load5/load15, cores, memory_used/memory_total, swap_used/swap_total), disk? (the statvfs sample time and cached `dust` breakdown; a cache entry carries `agent` when a spawn proof attributes it), repos[]?, claude_untrusted[]? (sent, empty or not, by every host that can read its home; those of `repos` whose checkout Claude Code would ask to trust, "Is this a project you trust?", for one of the repository's claude profiles: the checkout itself (its path or its real one) not trusted in the `.claude.json` that profile's pane reads; Claude takes a worktree's main checkout by that exact key only, so a trusted folder above the checkout does not count; a worktree under a trusted folder of its own is trusted too, which the list does not see, so it may name a repository Claude would not ask about, never the reverse), stats?, commit? (the commit its binary was built from), behind_since? (since when its 5-minute fetch has found `origin/main` ahead of that commit; every minute) | | host |
 | | `agent.usage` | agent, rss_kb?, cpu_pct?, procs?, cwd? (each scan) | | host |
@@ -428,15 +428,17 @@ A tell's state, with the only moves the fold makes (any other event leaves it as
 |---|---|---|
 | `sent` | `msg.delivered` with `ack`, `attempts` not 0 | `delivered` (`at`, `rings` 1) |
 | `sent` | any other `msg.delivered` | `dropped` |
-| `delivered` | `msg.delivered` with `ack`, `attempts` not 0 | `delivered` (`rings` + 1) |
+| `delivered` | `msg.delivered` with `ack`, `attempts` not 0 | `delivered` (`rings` + 1; 1 if rung to another agent) |
+| `delivered` | the `agent.down` of the agent rung (not `gone from herdr`), or its `agent.cleared` | `delivered` (`rings` 0: no recipient has had one) |
 | `sent`, `delivered` | a `TELL-DIGEST` naming it | `digested` (`digest`) |
 | `sent`, `delivered`, `digested` | the recipient's `msg.read`, of it or of its digest | `read` (`by`, `at`) |
 | `sent`, `delivered`, `digested` | a `DEADLETTER` naming it or its digest | `dead-lettered` (`letter`, `at`) |
 
 A `msg.delivered` counts only from the recipient's host and for the current recipient (none while
-its role is vacant). One carrying a `session` that is not the recipient's current `agent.up` (an
-older one, or the recipient is down) is refused; no host writes it yet. A digest closing a digest
-does not take it. `read`, `dead-lettered` and `dropped` are final and kept 24 h.
+its role is vacant). One whose `session` is not the recipient's current `agent.up` (an older one, or the recipient is
+down) is refused; a session changed in place (`/clear`) opens a new `agent.up`. A digest closing
+a digest does not take it. `read`, `dead-lettered` and `dropped`
+are final and kept 24 h.
 
 ## Doorbells
 
@@ -475,7 +477,13 @@ made of tool calls never goes idle, so this is its turn boundary. A doorbell gon
 was taken, and the host then writes `msg.delivered` (`ack: true`). One still there when the agent
 stops working or leaves the pane is taken back (the hook renames a file before reading it, so only
 one of the two gets it) and the agent is rung as usual. A blocked agent waits. A failed ring is retried at most once a
-minute; if `msg.delivered` itself cannot be written, the message stays pending. `agent-fleet doctor`
+minute; if `msg.delivered` itself cannot be written, the message stays pending and the event is
+written again, without typing again. An attempt belongs to one recipient and one of its program's
+sessions (herdr's `agent_session`): when the role moves, the session changes or the agent leaves
+its pane, the tell is rung afresh, and a mailbox file taken for the earlier attempt delivers
+nothing. A ring typed and not seen is kept across a host restart (`unseen-rings.json` in the data
+dir), so it is not typed twice. So is every queued ring before it is typed, and a `msg.delivered` still
+to be written. `agent-fleet doctor`
 raises `undelivered` for an up recipient whose tell has waited 10 minutes.
 
 `agent-fleet broadcast <TYPE> <ref> <text>` tells an audience, with exactly one of `--all`,

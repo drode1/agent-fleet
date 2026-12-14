@@ -429,8 +429,7 @@ pub struct AgentRenamed {
 }
 
 /// The conversation that was rung is over: the program changed session in place (`/clear`) or
-/// its pane is back at a shell. No host writes it yet (#548): read first, so a hub rolled back to
-/// this version replays a log that holds it.
+/// its pane is back at a shell. Those tells have had no ring.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentCleared {
@@ -929,8 +928,8 @@ pub struct MsgDelivered {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ack: bool,
     /// The id of the `agent.up` of the recipient the ring was made to: a report naming an older
-    /// one is refused. No host writes it yet: the fold reads it first, so that a rollback from the
-    /// binary that does still replays the log.
+    /// one is refused. A rollback must land on a binary that reads it (the fold half of #504 or
+    /// later): an older one refuses the whole log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
 }

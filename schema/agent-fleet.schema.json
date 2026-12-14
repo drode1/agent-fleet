@@ -33,7 +33,7 @@
         },
         "AgentCleared": {
           "additionalProperties": false,
-          "description": "The conversation that was rung is over: the program changed session in place (`/clear`) or\nits pane is back at a shell. No host writes it yet (#548): read first, so a hub rolled back to\nthis version replays a log that holds it.",
+          "description": "The conversation that was rung is over: the program changed session in place (`/clear`) or\nits pane is back at a shell. Those tells have had no ring.",
           "properties": {
             "agent": {
               "type": "string"
@@ -1091,7 +1091,7 @@
               ]
             },
             "session": {
-              "description": "The id of the `agent.up` of the recipient the ring was made to: a report naming an older\none is refused. No host writes it yet: the fold reads it first, so that a rollback from the\nbinary that does still replays the log.",
+              "description": "The id of the `agent.up` of the recipient the ring was made to: a report naming an older\none is refused. A rollback must land on a binary that reads it (the fold half of #504 or\nlater): an older one refuses the whole log.",
               "type": [
                 "string",
                 "null"
@@ -4580,7 +4580,7 @@
               "type": "object"
             },
             {
-              "description": "Rung and not read: retransmitted from `at` (the last ring).",
+              "description": "Rung and not read: retransmitted from `at` (the last ring). `rings`: those `to` has had;\n`to`: the agent rung, none once its program left.",
               "properties": {
                 "at": {
                   "format": "date-time",
@@ -4594,6 +4594,12 @@
                 "state": {
                   "const": "delivered",
                   "type": "string"
+                },
+                "to": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
                 }
               },
               "required": [
