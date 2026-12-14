@@ -6092,6 +6092,105 @@ profile = "devin"
         )]);
         assert_eq!(s.retire_target("agent:h/s/a", "h"), None);
     }
+    /// #569: a READY reviewer borrows its author's tree; it never owns it.
+    fn borrowing_reviewer(secs: i64) -> Spawn {
+        let mut r = req(Some("/w".into()));
+        r.name = "s-rv12-01234567".into();
+        r.profile = "sonnet".into();
+        r.why =
+            "agent:h/s/dv READY o/r#12 at 01234567; profile devin has review = \"sonnet\"".into();
+        let mut sp = answered(r, "agent:h/s/s-rv12-01234567", "/w", secs);
+        sp.by = "host:h".into();
+        assert!(crate::review::borrowed(&State::default(), &sp));
+        sp
+    }
+    #[test]
+    fn a_borrowing_reviewer_never_owns_the_author_s_tree() {
+        let mut s = state_with(vec![
+            answered(req(None), "agent:h/s/dv", "/w", 0),
+            borrowing_reviewer(10),
+        ]);
+        let rv = "agent:h/s/s-rv12-01234567";
+        assert_eq!(
+            s.retire_target(rv, "h"),
+            None,
+            "never the reviewer's to retire"
+        );
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            None,
+            "answered, its pane not up yet: starting in the tree"
+        );
+        let up = crate::state::Agent {
+            host: "h".into(),
+            kind: Some("claude".into()),
+            pane: None,
+            state: AgentState::Working,
+            since: Utc::now(),
+            worked: None,
+            finished: None,
+            session: String::new(),
+            usage: None,
+        };
+        s.agents.insert(rv.into(), up);
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            None,
+            "the reviewer is up in the tree"
+        );
+        s.agents.remove(rv);
+        s.gone
+            .insert(rv.into(), Utc::now() + chrono::Duration::seconds(20));
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            Some(("o/r".into(), "/w".into(), Some(7))),
+            "a reviewer that is down holds nothing: still the author's"
+        );
+    }
+    /// #569: written, not answered yet: the reviewer is about to open in the tree.
+    #[test]
+    fn an_unanswered_borrowing_reviewer_holds_the_author_s_tree() {
+        let mut rv = borrowing_reviewer(10);
+        rv.result = None;
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+    }
+    /// #569: a handoff of a borrowing reviewer (quota, stuck) borrows too: it never takes the
+    /// author's tree over.
+    #[test]
+    fn a_handoff_of_a_borrowing_reviewer_still_borrows() {
+        let rv = "agent:h/s/s-rv12-01234567";
+        let mut r = req(Some("/w".into()));
+        r.name = "x-rv12".into();
+        r.replaces = Some(rv.into());
+        r.why = format!("handoff: {rv} -> x-rv12");
+        let mut s = state_with(vec![
+            answered(req(None), "agent:h/s/dv", "/w", 0),
+            borrowing_reviewer(10),
+            answered(r, "agent:h/s/x-rv12", "/w", 20),
+        ]);
+        s.gone
+            .insert(rv.into(), Utc::now() + chrono::Duration::seconds(15));
+        let h = crate::spawn::find_spawn(&s, "agent:h/s/x-rv12").unwrap();
+        assert!(
+            crate::review::borrowed(&s, h),
+            "follows replaces to the reviewer"
+        );
+        assert_eq!(s.retire_target("agent:h/s/x-rv12", "h"), None);
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            None,
+            "the replacement is answered and not down: it holds the tree"
+        );
+        s.gone.insert(
+            "agent:h/s/x-rv12".into(),
+            Utc::now() + chrono::Duration::seconds(30),
+        );
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            Some(("o/r".into(), "/w".into(), Some(7)))
+        );
+    }
     #[test]
     fn retire_target_skips_a_tree_handed_to_a_newer_agent_and_follows_a_handoff_to_its_end() {
         let s = state_with(vec![

@@ -92,6 +92,9 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #               is out of quota with a KNOWN reset >30m away moves to this profile, if its kind
 #               still has quota on this host
 #   handoff_min minutes a spawned agent has to reach `working` before its lead is told (default 5)
+#   review      a reviewer profile spawned at the agent's READY, only for a program that cannot
+#               run review subagents (devin, codex): it opens in the author's own worktree on the
+#               author's host, never a new one. A claude author reviews with its own subagents
 #   host        pin this profile to one host; strict unless an explicit --host overrides it.
 #               A handoff keeps the old worktree, so a profile pinned elsewhere cannot take it
 #   browser     default true: the agent keeps its browser tools (Claude in Chrome, browser MCP

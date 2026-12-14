@@ -1,6 +1,7 @@
 //! An independent reviewer at READY (#369), for a worker that cannot run review subagents: a
 //! profile's `review = "<profile>"` makes its agent's `READY <owner/repo>#<pr> ... <sha>` spawn one
-//! reviewer of that profile for the PR at that sha. The reviewer posts one PR comment ending
+//! reviewer of that profile for the PR at that sha, in the worker's own worktree on its host
+//! (#569): no new tree, no new build. The reviewer posts one PR comment ending
 //! `REVIEW: <sha> <n findings>` (never a `VERDICT`), marks its task done and tells the worker's
 //! lead `DONE`; the lead still decides and merges, and `auto_retire` retires it.
 
@@ -24,11 +25,13 @@ pub const FRESH: Duration = Duration::hours(1);
 pub const GENERIC: &str = "\
 You are @@NAME@@, an independent reviewer: you review pull request @@SLUG@@#@@PR@@ at commit @@SHA@@, opened by @@WORKER@@, and change nothing. Your lead is @@LEAD@@.
 
-1. `git fetch @@REMOTE@@ pull/@@PR@@/head && git checkout --detach @@SHA@@`. Read the PR (`gh pr view @@PR@@ -R @@SLUG@@`), the issue it closes, and the repository's rules (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, whichever exist).
-2. Review the diff at @@SHA@@ against its merge base: correctness, tests, what the issue asks, the repository's rules.
-3. Post ONE comment on the PR: the findings ranked, most severe first, each with file:line, what is wrong and why. Its last line is exactly `REVIEW: @@SHA@@ <n findings>`.
-4. Never write a `VERDICT`, never push, never merge, never edit the repository: the lead decides.
-5. Restore the tree: `git checkout @@NAME@@ && git submodule update --init --recursive`. `git status --short` must print nothing.
+You work in @@WORKER@@'s own worktree, which is theirs: they may still be working in it.
+
+1. `git rev-parse HEAD` must print @@SHA@@. If it prints anything else, post one PR comment saying `not reviewed: HEAD of the tree is <what it printed>, not @@SHA8@@` (no `REVIEW:` line), `agent-fleet tell @@LEAD@@ BLOCKED @@SLUG@@#@@PR@@ \"HEAD is <what it printed>, not @@SHA8@@: not reviewed\"`, and stop with your task left open: the lead decides.
+2. Read the PR (`gh pr view @@PR@@ -R @@SLUG@@`), the issue it closes, and the repository's rules (AGENTS.md, CLAUDE.md, CONTRIBUTING.md, whichever exist).
+3. Review the commit, not the working files: `git diff <merge base> @@SHA@@` and `git show @@SHA@@:<path>`. Check correctness, tests, what the issue asks, the repository's rules. Build and run tests only while `git status --porcelain` prints nothing (they reuse the tree's own build output); otherwise say in your comment that they were not run because the tree had uncommitted changes.
+4. Post ONE comment on the PR: the findings ranked, most severe first, each with file:line, what is wrong and why. Its last line is exactly `REVIEW: @@SHA@@ <n findings>`.
+5. Never write a `VERDICT`, never push, never merge: the lead decides. Never check out, switch, commit, stash, reset or edit anything in this tree; leave `git status` as you found it.
 6. `agent-fleet task done @@TASK@@`, then `agent-fleet tell @@LEAD@@ DONE @@SLUG@@#@@PR@@ \"review at @@SHA8@@: <n> findings\"`, and stop.
 ";
 
@@ -39,6 +42,29 @@ const MADE: &str = " has review = ";
 /// review profile): its tree holds no work, which `retire` reads (#383).
 pub fn made(sp: &crate::state::Spawn) -> bool {
     sp.by.starts_with("host:") && sp.request.why.contains(MADE)
+}
+
+/// Whether `sp` is a reviewer that works in its author's tree (#569), or a handoff of one
+/// (`replaces`, followed back through the fold): the tree is the author's, never the
+/// reviewer's to retire or to be counted against.
+pub fn borrowed(s: &State, sp: &crate::state::Spawn) -> bool {
+    let mut at = sp;
+    loop {
+        if made(at) && at.request.worktree.is_some() {
+            return true;
+        }
+        // Each step goes to an older spawn, so the walk ends.
+        match at
+            .request
+            .replaces
+            .as_deref()
+            .and_then(|r| find_spawn(s, r))
+            .filter(|p| p.since < at.since)
+        {
+            Some(p) => at = p,
+            None => return false,
+        }
+    }
 }
 
 /// The deterministic task id `serve` gives the reviewer spawn.
@@ -176,7 +202,7 @@ pub fn due(
             ))));
             continue;
         };
-        out.push(want(s, id, sp, repos, rv, (&slug, pr, &sha), now));
+        out.push(want(s, id, sp, repos, rv, (&slug, pr, &sha)));
     }
     out.retain(|w| match w {
         Ok(w) => {
@@ -192,59 +218,34 @@ pub fn due(
     out
 }
 
-/// The host a reviewer of `prof` for `repo` goes to: the profile's pinned host, else the
-/// worker's. Claude Code asks "Is this a project you trust?" in a checkout it was never told to
-/// trust, and the fleet never answers (#487): a claude reviewer goes only to a host whose last
-/// `host.health` does not list `repo` in `claude_untrusted`. An unpinned one falls back to the
-/// live host serving `repo` with the freshest report that sends the list and does not name it
-/// (an older host sends none: unproven); a pinned one stays pinned.
+/// The host a reviewer of `prof` goes to: the worker's, where its tree is (#569). A profile
+/// pinned to another host cannot review there. Claude Code asks "Is this a project you trust?"
+/// in a checkout it was never told to trust, and the fleet never answers (#487): a claude
+/// reviewer goes only where the worker host's last `host.health` does not list `repo` in
+/// `claude_untrusted`.
 pub(crate) fn reviewer_host(
     s: &State,
     (kind, pin): (&str, Option<&str>),
     worker_host: &str,
     repo: &str,
-    now: DateTime<Utc>,
 ) -> Result<String, String> {
+    if let Some(pin) = pin.filter(|p| *p != worker_host) {
+        return Err(format!(
+            "the review profile is pinned to {pin}, and the worker's tree is on {worker_host}"
+        ));
+    }
     // Slugs compare exactly: the target host finds its checkout by the request's spelling.
-    let asks = |h: &str| {
-        kind == "claude"
-            && s.hosts
-                .get(h)
-                .and_then(|x| x.claude_untrusted.as_ref())
-                .is_some_and(|u| u.iter().any(|r| r == repo))
-    };
-    let why = |h: &str| {
-        format!(
-            "Claude Code would ask to trust {repo} on {h}, and the fleet never answers: the operator trusts it once there (start claude in a worktree of it and accept 'Yes, I trust this folder and its repository')"
-        )
-    };
-    if let Some(pin) = pin {
-        return if asks(pin) {
-            Err(why(pin))
-        } else {
-            Ok(pin.to_string())
-        };
+    let asks = kind == "claude"
+        && s.hosts
+            .get(worker_host)
+            .and_then(|x| x.claude_untrusted.as_ref())
+            .is_some_and(|u| u.iter().any(|r| r == repo));
+    if asks {
+        return Err(format!(
+            "Claude Code would ask to trust {repo} on {worker_host}, and the fleet never answers: the operator trusts it once there (start claude in a worktree of it and accept 'Yes, I trust this folder and its repository')"
+        ));
     }
-    if !asks(worker_host) {
-        return Ok(worker_host.to_string());
-    }
-    s.hosts
-        .iter()
-        .filter(|(h, x)| {
-            *h != worker_host
-                && now - x.ts <= crate::doctor::HOST_LIVE
-                && x.repos.iter().any(|r| r == repo)
-                && x.claude_untrusted.is_some()
-                && !asks(h)
-        })
-        .max_by_key(|(_, x)| x.ts)
-        .map(|(h, _)| h.clone())
-        .ok_or_else(|| {
-            format!(
-                "{}, or pins the review profile's host; no other live host serving it trusts it",
-                why(worker_host)
-            )
-        })
+    Ok(worker_host.to_string())
 }
 
 fn want(
@@ -254,25 +255,12 @@ fn want(
     repos: &BTreeMap<String, Repo>,
     rv: &str,
     (slug, pr, sha): (&str, u64, &str),
-    now: DateTime<Utc>,
 ) -> Result<Want, Skip> {
     let w = &sp.request;
     let repo = &repos[&w.repo];
-    // The reviewer's worktree is in the PR's repository when this host has it with the review
-    // profile (the spawn reads the profile, and `auto_retire` its `[idle]`, from there), else
-    // in the worker's, fetching the PR from its repository. Slugs compare as GitHub's do.
-    // ponytail: "this host" even when the review profile pins another host.
-    let at = repos
-        .iter()
-        .find(|(k, r)| k.eq_ignore_ascii_case(slug) && r.cfg.profiles.contains_key(rv));
-    let (spawn_repo, remote, cfg) = match at {
-        Some((k, r)) => (k.clone(), "origin".to_string(), &r.cfg),
-        None => (
-            w.repo.clone(),
-            format!("https://github.com/{slug}.git"),
-            &repo.cfg,
-        ),
-    };
+    // The reviewer's spawn is in the worker's repository, whose fleet.toml names `rv`.
+    let (spawn_repo, cfg) = (w.repo.clone(), &repo.cfg);
+    let remote = "origin".to_string();
     let prof = &cfg.profiles[rv];
     let sha8 = &sha[..sha.len().min(8)];
     let name = format!("{}rv{pr}-{sha8}", prof.prefix);
@@ -285,17 +273,25 @@ fn want(
         .and_then(|r| r.lead.clone())
         .or_else(|| w.lead.clone())
         .unwrap_or_else(|| sp.by.clone());
-    let host = reviewer_host(
-        s,
-        (&prof.kind, prof.host.as_deref()),
-        &w.host,
-        &spawn_repo,
-        now,
-    )
-    .map_err(|why| Skip {
+    let skip = |why: String| Skip {
         why: format!("reviewer for {slug}#{pr} at {sha8} not started: {why}"),
         tell: Some(lead.clone()),
-    })?;
+    };
+    // The author's tree holds the PR's commit only when the PR is in the tree's repository.
+    if !slug.eq_ignore_ascii_case(&w.repo) {
+        return Err(skip(format!(
+            "the PR is in {slug}, and {worker}'s tree is of {}: it cannot be reviewed there",
+            w.repo
+        )));
+    }
+    let tree = sp
+        .result
+        .as_ref()
+        .filter(|r| r.ok && !w.in_place)
+        .and_then(|r| r.worktree.clone())
+        .ok_or_else(|| skip(format!("{worker} has no worktree of its own to review in")))?;
+    let host =
+        reviewer_host(s, (&prof.kind, prof.host.as_deref()), &w.host, &spawn_repo).map_err(skip)?;
     let agent = format!("agent:{host}/{}/{name}", w.session);
     let task = format!("task:{}/{name}", task_project(&spawn_repo));
     let mut vals = repo.cfg.vars.clone();
@@ -318,7 +314,7 @@ fn want(
         title: format!("review {slug}#{pr} at {sha8}"),
         task,
         request: SpawnRequested {
-            branch: name.clone(),
+            branch: w.branch.clone(),
             name,
             agent,
             host,
@@ -329,7 +325,7 @@ fn want(
             brief,
             level: Some(Level::Implementer),
             lead: Some(lead),
-            worktree: None,
+            worktree: Some(tree),
             in_place: false,
             replaces: None,
             expect: None,
@@ -404,18 +400,20 @@ fn load(dir: &Path, machine: Option<&Path>) -> Result<(Repo, Option<String>)> {
 /// reviewer's spawn, then its task and the task's assignment. A spawn the hub did not take is
 /// asked again next tick; one it took is in the replica, so `due` skips it. `warned` keeps each
 /// problem to one log line.
+/// Logs `msg` once per host process; true the first time.
+fn warn_once(warned: &mut HashSet<String>, msg: String) -> bool {
+    let new = warned.insert(msg.clone());
+    if new {
+        eprintln!("agent-fleet host: review: {msg}");
+    }
+    new
+}
+
 pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
-    let mut warn = |msg: String| {
-        let new = warned.insert(msg.clone());
-        if new {
-            eprintln!("agent-fleet host: review: {msg}");
-        }
-        new
-    };
     let checkouts = match host.cfg.checkouts_now() {
         Ok(c) => c,
         Err(e) => {
-            warn(format!("connected repositories unreadable: {e:#}"));
+            warn_once(warned, format!("connected repositories unreadable: {e:#}"));
             return;
         }
     };
@@ -424,12 +422,12 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
         match load(&dir, host.cfg.config_dir.as_deref()) {
             Ok((repo, note)) => {
                 if let Some(n) = note {
-                    warn(format!("{slug}: {n}"));
+                    warn_once(warned, format!("{slug}: {n}"));
                 }
                 repos.insert(slug, repo);
             }
             Err(e) => {
-                warn(format!("{slug}: fleet.toml: {e:#}"));
+                warn_once(warned, format!("{slug}: fleet.toml: {e:#}"));
             }
         }
     }
@@ -439,9 +437,10 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
             Ok(w) => w,
             Err(e) => {
                 // Told once, like the log line: no spawn is written, so nothing else shows it.
-                if warn(e.why.clone())
+                if warn_once(warned, e.why.clone())
                     && let Some(lead) = e.tell
                 {
+                    let why = e.why.clone();
                     let m = Known::MsgSent(crate::event::MsgSent {
                         to: lead,
                         kind: "BLOCKED".into(),
@@ -451,7 +450,10 @@ pub async fn serve(host: &Host, state: &State, warned: &mut HashSet<String>) {
                         group: None,
                     });
                     if !host.publish(host.presence(m)).await {
-                        eprintln!("agent-fleet host: review: the lead was not told");
+                        eprintln!(
+                            "agent-fleet host: review: the lead was not told; asked again next tick"
+                        );
+                        warned.remove(&why);
                     }
                 }
                 continue;
@@ -556,6 +558,15 @@ mod tests {
             "agent:h/s/lead",
             Known::SpawnRequested(Box::new(req)),
         );
+        for sp in s.spawns.values_mut() {
+            sp.result = Some(crate::event::SpawnResult {
+                agent: "agent:h/s/dv-7".into(),
+                ok: true,
+                pane: None,
+                worktree: Some("/w/dv-7".into()),
+                error: None,
+            });
+        }
         apply(
             &mut s,
             ActorKind::Host,
@@ -612,6 +623,62 @@ mod tests {
         assert!(w.request.brief.contains(SHA), "{}", w.request.brief);
     }
 
+    /// #569: no new worktree for review. The reviewer opens in the tree its author's spawn
+    /// was answered with, on the author's host, on the author's branch.
+    #[test]
+    fn the_reviewer_works_in_the_author_s_tree_on_the_author_s_host() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let w = oks(&s, &repos(TOML, None)).remove(0);
+        assert_eq!(w.request.worktree.as_deref(), Some("/w/dv-7"));
+        assert_eq!(w.request.host, "h");
+        assert_eq!(w.request.repo, "o/r");
+        assert_eq!(w.request.branch, "dv-7", "the author's branch, no new one");
+        assert!(!w.request.in_place);
+        assert!(
+            w.request.brief.contains("agent:h/s/dv-7's own worktree"),
+            "names whose tree: {}",
+            w.request.brief
+        );
+    }
+
+    /// #569: no recorded tree to borrow (unanswered, failed, or in place in the host's own
+    /// checkout): no reviewer, and the lead hears why, since no spawn shows it.
+    #[test]
+    fn an_author_without_a_tree_of_its_own_gets_no_reviewer_and_its_lead_hears_why() {
+        let ready = |s: &mut State| tell(s, "READY", "o/r#12", SHA);
+        let mut s = worker("devin");
+        for sp in s.spawns.values_mut() {
+            sp.result = None;
+        }
+        ready(&mut s);
+        let e = due(&s, "h", "s", Utc::now(), &repos(TOML, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(e.why.contains("no worktree of its own"), "{e:?}");
+        assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
+        let mut s = worker("devin");
+        for sp in s.spawns.values_mut() {
+            sp.request.in_place = true;
+        }
+        ready(&mut s);
+        assert!(
+            due(&s, "h", "s", Utc::now(), &repos(TOML, None))
+                .remove(0)
+                .is_err()
+        );
+        let mut s = worker("devin");
+        for sp in s.spawns.values_mut() {
+            sp.result.as_mut().unwrap().ok = false;
+        }
+        ready(&mut s);
+        assert!(
+            due(&s, "h", "s", Utc::now(), &repos(TOML, None))
+                .remove(0)
+                .is_err()
+        );
+    }
+
     /// `host` reports serving `repos`, Claude Code asking to trust `untrusted` of them.
     fn health(s: &mut State, host: &str, repos: &[&str], untrusted: &[&str]) {
         let d = serde_json::from_value(serde_json::json!({
@@ -623,55 +690,52 @@ mod tests {
         apply(s, ActorKind::Host, &actor, Known::HostHealth(Box::new(d)));
     }
 
-    /// #487: a claude reviewer never goes to a host where Claude Code would ask to trust the
-    /// checkout; it falls back to the live host serving the repo with the freshest report.
+    /// #487, #569: the tree is on the author's host, so the reviewer goes nowhere else. A claude
+    /// reviewer where Claude Code would ask to trust the checkout, or a profile pinned to another
+    /// host, starts none and the lead hears why.
     #[test]
-    fn a_claude_reviewer_goes_only_where_claude_trusts_the_checkout() {
-        let ready = |s: &mut State| tell(s, "READY", "o/r#12", SHA);
+    fn the_reviewer_goes_only_to_the_author_s_host_and_only_where_claude_trusts_it() {
         let mut s = worker("devin");
-        ready(&mut s);
+        tell(&mut s, "READY", "o/r#12", SHA);
         health(&mut s, "h", &["o/r"], &["o/r"]);
+        health(&mut s, "h2", &["o/r"], &[]);
         let got = |s: &State, toml: &str| due(s, "h", "s", Utc::now(), &repos(toml, None));
-        // Nowhere to go: said, not spawned on the host that would stall.
         let e = got(&s, TOML).remove(0).unwrap_err();
         assert!(e.why.contains("trust o/r on h"), "{e:?}");
-        // No spawn is written, so the worker's lead is told: nothing else would show it.
         assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
-        health(&mut s, "old", &["o/r"], &[]);
-        s.hosts.get_mut("old").unwrap().ts -= chrono::Duration::minutes(11);
-        health(&mut s, "asks", &["o/r"], &["o/r"]);
-        health(&mut s, "elsewhere", &["o/other"], &[]);
-        // Its checkout is keyed `O/R`: a request for `o/r` would find none there.
-        health(&mut s, "spelled", &["O/R"], &[]);
-        // An older binary sends no list: unproven, and it would type the brief into the dialog.
-        let d = serde_json::from_value(serde_json::json!({
-            "host": "older", "disk_free": 1, "disk_total": 1, "agents": 0, "repos": ["o/r"],
-        }))
-        .unwrap();
-        apply(
-            &mut s,
-            ActorKind::Host,
-            "host:older",
-            Known::HostHealth(Box::new(d)),
-        );
-        assert!(
-            got(&s, TOML).remove(0).is_err(),
-            "stale, asking, not serving o/r, spelled otherwise, or older"
-        );
-        health(&mut s, "h2", &["o/r"], &[]);
-        let w = got(&s, TOML).remove(0).unwrap();
-        assert_eq!(w.request.host, "h2");
-        assert_eq!(w.request.agent, "agent:h2/s/s-rv12-01234567");
-        // A pinned claude profile stays pinned: refused there, not moved.
-        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"asks\"");
-        let e = got(&s, &pinned).remove(0).unwrap_err();
-        assert!(e.why.contains("trust o/r on asks"), "{e:?}");
-        // Another program never sees the dialog: the worker's host as before.
+        // Another program never sees the dialog.
         let codex = TOML.replace("kind = \"claude\"", "kind = \"codex\"");
         assert_eq!(got(&s, &codex).remove(0).unwrap().request.host, "h");
-        // Once the operator trusts it on h, the reviewer stays with its worker.
         health(&mut s, "h", &["o/r"], &[]);
         assert_eq!(got(&s, TOML).remove(0).unwrap().request.host, "h");
+        // Pinned to another host: the author's tree is not there.
+        let pinned = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h2\"");
+        let e = got(&s, &pinned).remove(0).unwrap_err();
+        assert!(e.why.contains("pinned to h2"), "{e:?}");
+        // Pinned to the author's host: fine.
+        let here = TOML.replace("prefix = \"s-\"", "prefix = \"s-\"\nhost = \"h\"");
+        assert_eq!(got(&s, &here).remove(0).unwrap().request.host, "h");
+    }
+
+    /// A READY naming another repository's PR (a submodule's, say): the author's tree does not
+    /// hold that commit, so no reviewer starts there and the lead hears why.
+    #[test]
+    fn a_ready_naming_another_repository_s_pr_starts_no_reviewer_and_tells_the_lead() {
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "other/repo#7", SHA);
+        let e = due(&s, "h", "s", Utc::now(), &repos(TOML, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(e.why.contains("the PR is in other/repo"), "{e:?}");
+        assert_eq!(e.tell.as_deref(), Some("agent:h/s/lead"));
+        // The same repository spelled otherwise is the author's.
+        let mut s = worker("devin");
+        tell(&mut s, "READY", "O/R#7", SHA);
+        assert!(
+            due(&s, "h", "s", Utc::now(), &repos(TOML, None))
+                .remove(0)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -893,22 +957,22 @@ mod tests {
         tell(&mut s, "READY", "o/r#12", SHA);
         let b = oks(&s, &repos(TOML, None)).remove(0).request.brief;
         assert!(b.contains(&format!("REVIEW: {SHA} <n findings>")), "{b}");
-        assert!(b.contains("git checkout --detach 0123456789abcdef"), "{b}");
+        assert!(b.contains("git rev-parse HEAD"), "{b}");
+        assert!(
+            !b.contains("git checkout"),
+            "no checkout in the author's tree: {b}"
+        );
+        assert!(!b.contains("git fetch"), "{b}");
         assert!(b.contains("Never write a `VERDICT`, never push, never merge"));
+        let mismatch = &b[..b.find("2. ").unwrap()];
+        assert!(mismatch.contains("task left open"), "{b}");
+        assert!(
+            !mismatch.contains("task done"),
+            "a closed task would let merge pass: {b}"
+        );
         assert!(b.contains("agent-fleet task done task:r/s-rv12-01234567"));
         assert!(b.contains("agent-fleet tell agent:h/s/lead DONE o/r#12"));
         assert!(!b.contains("@@"), "{b}");
-    }
-
-    #[test]
-    fn the_generic_brief_restores_the_tree_before_done() {
-        let mut s = worker("devin");
-        tell(&mut s, "READY", "o/r#12", SHA);
-        let b = oks(&s, &repos(TOML, None)).remove(0).request.brief;
-        let restore = b.find("git checkout s-rv12-01234567").expect(&b);
-        assert!(b[restore..].contains("git submodule update --init --recursive"));
-        assert!(b[restore..].contains("`git status --short` must print nothing"));
-        assert!(restore < b.find("agent-fleet task done").unwrap(), "{b}");
     }
 
     #[test]
@@ -946,55 +1010,6 @@ mod tests {
     }
 
     #[test]
-    fn a_ready_naming_another_repository_s_pr_reviews_that_pr() {
-        let mut s = worker("devin");
-        tell(&mut s, "READY", "other/repo#7", SHA);
-        let r = repos(TOML, None);
-        let got = oks(&s, &r);
-        assert_eq!(got.len(), 1, "{got:?}");
-        let w = &got[0];
-        assert_eq!(w.title, "review other/repo#7 at 01234567");
-        assert_eq!(
-            w.request.repo, "o/r",
-            "not connected: the worker's repository"
-        );
-        let b = &w.request.brief;
-        assert!(b.contains("gh pr view 7 -R other/repo"), "{b}");
-        assert!(
-            b.contains("git fetch https://github.com/other/repo.git pull/7/head"),
-            "{b}"
-        );
-        // Connected, with the reviewer profile: its own worktree, its own profile's prefix.
-        let mut r = repos(TOML, None);
-        let other = TOML.replace("prefix = \"s-\"", "prefix = \"x-\"");
-        r.extend(
-            repos(&other, None)
-                .into_values()
-                .map(|v| ("Other/Repo".to_string(), v)),
-        );
-        let w = due(&s, "h", "s", Utc::now(), &r).remove(0).unwrap();
-        assert_eq!(w.request.repo, "Other/Repo", "connected: its own worktree");
-        assert_eq!(w.request.name, "x-rv7-01234567");
-        assert_eq!(w.task, "task:Repo/x-rv7-01234567");
-        assert!(w.request.brief.contains("git fetch origin pull/7/head"));
-        // Connected without the reviewer profile: the worker's repository, as if not connected.
-        let mut r = repos(TOML, None);
-        let none = "session = \"s\"\nbrief = \"b.md\"\n[profiles.codex]\nkind = \"codex\"\nprefix = \"c-\"\n[[rules]]\nprofile = \"codex\"\n";
-        r.extend(
-            repos(none, None)
-                .into_values()
-                .map(|v| ("other/repo".to_string(), v)),
-        );
-        let w = due(&s, "h", "s", Utc::now(), &r).remove(0).unwrap();
-        assert_eq!(w.request.repo, "o/r");
-        assert!(
-            w.request
-                .brief
-                .contains("https://github.com/other/repo.git")
-        );
-    }
-
-    #[test]
     fn the_first_pr_wins_ref_before_text() {
         let mut s = worker("devin");
         tell(
@@ -1003,9 +1018,12 @@ mod tests {
             "task:r/7",
             &format!("sub/mod#3 (o/r#12) {SHA}"),
         );
-        assert_eq!(
-            oks(&s, &repos(TOML, None))[0].title,
-            "review sub/mod#3 at 01234567"
+        let e = due(&s, "h", "s", Utc::now(), &repos(TOML, None))
+            .remove(0)
+            .unwrap_err();
+        assert!(
+            e.why.contains("sub/mod#3"),
+            "the ref's PR, not the text's: {e:?}"
         );
         let mut s = worker("devin");
         tell(&mut s, "READY", "o/r#12", &format!("sub/mod#3 {SHA}"));

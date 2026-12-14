@@ -2559,10 +2559,11 @@ impl Host {
             .spawns
             .values()
             .filter(|s| {
-                s.result
-                    .as_ref()
-                    .and_then(|r| r.worktree.as_deref())
-                    .is_some_and(|w| scan::real(w) == t)
+                !crate::review::borrowed(cx.state, s)
+                    && s.result
+                        .as_ref()
+                        .and_then(|r| r.worktree.as_deref())
+                        .is_some_and(|w| scan::real(w) == t)
             })
             .max_by_key(|s| s.since)
             .or_else(|| {

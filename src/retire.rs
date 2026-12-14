@@ -1481,12 +1481,25 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     }
     // In place: no tree was made; retire is the pane close and nothing else — plus the
     // agent's own marked processes wherever they detached (#449: never an unmarked one).
-    if sp.request.in_place && sp.request.host == h.host {
+    // A READY reviewer in its author's tree (#569) retires the same way: the tree is the author's.
+    let borrowed = crate::review::borrowed(h.state, sp);
+    if borrowed && sp.result.is_none() && sp.request.host == h.host {
+        return Ok(done(
+            false,
+            format!("{agent}: its spawn is not answered yet; nothing closed, retire it once it is"),
+        ));
+    }
+    if (sp.request.in_place || borrowed) && sp.request.host == h.host {
         let up = h.state.agents.contains_key(&sp.request.agent);
         let pane = sp.result.as_ref().and_then(|r| r.pane.clone());
         let step = pane_step(up, pane.as_deref(), h.sock.as_deref())
             .map_err(|e| anyhow::anyhow!("{agent}: {e}; nothing closed"))?;
         let mut stopped = Vec::new();
+        let closed = if step.is_some() && h.decide != Some(Decide::Keep) {
+            "pane closed"
+        } else {
+            "no pane to close"
+        };
         if h.decide != Some(Decide::Keep) {
             if let Some((p, s)) = step {
                 crate::host::herdr_call(s, "pane.close", serde_json::json!({ "pane_id": p }))
@@ -1501,7 +1514,13 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         };
         return Ok(done(
             true,
-            format!("{agent} runs in place: pane closed, the checkout left alone{tail}"),
+            if borrowed {
+                format!(
+                    "{agent} reviewed in its author's tree: {closed}, the tree left alone{tail}"
+                )
+            } else {
+                format!("{agent} runs in place: {closed}, the checkout left alone{tail}")
+            },
         ));
     }
     // The host's own rule: only a tree the fleet made, on THIS host, that no newer spawn handed
@@ -1902,10 +1921,11 @@ async fn try_path(h: &PathArgs<'_>, up: Option<(&Unrecorded, Option<&Path>)>) ->
         .spawns
         .values()
         .filter(|s| {
-            s.result
-                .as_ref()
-                .and_then(|r| r.worktree.as_deref())
-                .is_some_and(|w| crate::scan::real(w) == wt)
+            !crate::review::borrowed(h.state, s)
+                && s.result
+                    .as_ref()
+                    .and_then(|r| r.worktree.as_deref())
+                    .is_some_and(|w| crate::scan::real(w) == wt)
         })
         .max_by_key(|s| s.since)
         .or_else(|| {
@@ -2298,6 +2318,72 @@ mod tests {
         let d = run_here(&here).await;
         assert!(d.ok, "{}", d.text);
         assert!(d.text.contains("left alone"));
+    }
+
+    /// #569: a READY reviewer in its author's tree closes its pane and leaves the tree, even
+    /// with the author down, where the tree would otherwise look like the reviewer's own.
+    #[tokio::test]
+    async fn retire_of_a_reviewer_in_its_author_s_tree_closes_the_pane_and_keeps_the_tree() {
+        use crate::state::{Spawn, State};
+        let tree = tempfile::tempdir().unwrap();
+        let wt = tree.path().to_string_lossy().into_owned();
+        let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "s-rv12-01234567", "agent": "agent:h/s/s-rv12-01234567", "host": "h",
+            "session": "s", "repo": "o/r", "branch": "dv-7", "profile": "sonnet", "brief": "x",
+            "worktree": wt,
+            "why": "agent:h/s/dv-7 READY o/r#12 at 01234567; profile devin has review = \"sonnet\""
+        }))
+        .unwrap();
+        let sp = Spawn {
+            request,
+            by: "host:h".into(),
+            project: "r".into(),
+            result: Some(crate::event::SpawnResult {
+                agent: "agent:h/s/s-rv12-01234567".into(),
+                ok: true,
+                pane: None,
+                worktree: Some(wt.clone()),
+                error: None,
+            }),
+            since: chrono::Utc::now(),
+            answered: None,
+        };
+        assert!(crate::review::borrowed(
+            &crate::state::State::default(),
+            &sp
+        ));
+        let state = State::default(); // author and reviewer down
+        let data = std::env::temp_dir();
+        let here = Here {
+            state: &state,
+            sp: &sp,
+            host: "h",
+            decide: None,
+            replace_lead: None,
+            machine: None,
+            cwd_checkout: None,
+            data_dir: &data,
+            sock: None,
+        };
+        let d = run_here(&here).await;
+        assert!(d.ok, "{}", d.text);
+        assert!(d.text.contains("its author's tree"), "{}", d.text);
+        assert!(
+            d.text.contains("no pane to close"),
+            "nothing was up: {}",
+            d.text
+        );
+        assert!(tree.path().exists(), "the author's tree stays");
+        // Not answered yet: its pane may still come up, so it is not called retired.
+        let mut flight = sp.clone();
+        flight.result = None;
+        let d = run_here(&Here {
+            sp: &flight,
+            ..here
+        })
+        .await;
+        assert!(!d.ok, "{}", d.text);
+        assert!(d.text.contains("not answered yet"), "{}", d.text);
     }
 
     fn standing_in_place(level: crate::event::Level) -> (crate::state::Spawn, crate::state::State) {
@@ -3509,6 +3595,83 @@ mod tests {
             assert_eq!(done.ok, retired, "{why}: {}", done.text);
             assert_eq!(f.wt.exists(), !retired, "{why}");
         }
+    }
+
+    /// #569: a reviewer that borrowed the tree is newer than its author's spawn, but the tree is
+    /// the author's: a retire by path reads the author's spawn, not the reviewer's leniency.
+    #[tokio::test]
+    async fn a_retire_by_worktree_path_reads_the_author_not_a_borrowing_reviewer() {
+        let f = fx();
+        at_pr_head(&f);
+        let mut s = crate::state::State::default();
+        let spawn = |name: &str, by: &str, why: &str, worktree: Option<String>, secs: i64| {
+            let agent = format!("agent:h/s/{name}");
+            crate::state::Spawn {
+                request: crate::event::SpawnRequested {
+                    expect: None,
+                    name: name.into(),
+                    agent: agent.clone(),
+                    host: "h".into(),
+                    session: "s".into(),
+                    repo: "o/r".into(),
+                    issue: None,
+                    branch: "feat".into(),
+                    profile: "rv".into(),
+                    brief: String::new(),
+                    level: None,
+                    lead: None,
+                    worktree,
+                    in_place: false,
+                    replaces: None,
+                    why: why.into(),
+                },
+                by: by.into(),
+                project: "p".into(),
+                result: Some(crate::event::SpawnResult {
+                    agent,
+                    ok: true,
+                    pane: None,
+                    worktree: Some(f.wt().to_string()),
+                    error: None,
+                }),
+                since: chrono::Utc::now() + chrono::Duration::seconds(secs),
+                answered: Some(chrono::Utc::now()),
+            }
+        };
+        s.spawns.insert(
+            "e1".into(),
+            spawn("dv-7", "agent:h/s/lead", "routed", None, 0),
+        );
+        s.spawns.insert(
+            "e2".into(),
+            spawn(
+                "t-rv7-01234567",
+                "host:h",
+                "dv-7 READY o/r#7 at 01234567; profile p has review = \"rv\"",
+                Some(f.wt().to_string()),
+                10,
+            ),
+        );
+        // Both down since their answers: no spawn in flight claims the tree.
+        for a in ["agent:h/s/dv-7", "agent:h/s/t-rv7-01234567"] {
+            s.gone
+                .insert(a.into(), chrono::Utc::now() + chrono::Duration::minutes(1));
+        }
+        let done = run_path(&PathArgs {
+            state: &s,
+            wt: f.wt(),
+            host: "h",
+            decide: None,
+            machine: None,
+            data_dir: f.co.parent().unwrap(),
+        })
+        .await;
+        assert!(
+            !done.ok,
+            "the author's tree, read as the author's: {}",
+            done.text
+        );
+        assert!(f.wt.exists());
     }
 
     #[tokio::test]

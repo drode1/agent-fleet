@@ -1672,32 +1672,40 @@ checkout is pulled. When an agent spawned on this host and session from such a p
 last `msg.sent`, the reducer's `reports`, which keeps the tell's `ref`) naming `<owner/repo>#<pr>`
 (the first one in its `ref`, then in its text; any repository's, so a PR in a submodule's repository counts) and a full commit sha (the text's last word of 40 hex digits), the host
 writes, once: `spawn.requested`, then (once the hub took it) `task.created` `task:<repo name>/<name>` titled `review <owner/repo>#<pr> at <sha8>`,
-and `task.assigned` to the reviewer with the worker's lead as lead. The spawn is for
-`<review prefix>rv<pr>-<sha8>` of the review profile, on that profile's `host` pin or the worker's
-host. A claude review profile never goes to a host whose last `host.health` lists the spawn's
-repository in `claude_untrusted`: the fleet never answers Claude's trust dialog. An unpinned one
-then goes to the live host (a `host.health` in the last 10 min) serving that repository under
-the same slug, sending `claude_untrusted` (a host that sends none proves nothing) and not
-listing it, with the freshest report; a pinned one, or one with no such host, starts nothing:
-the host logs why and tells the worker's lead `BLOCKED` once (the operator trusts the repository
-once there, by starting claude in a worktree of it and accepting `Yes, I trust this folder and
-its repository`, or pins the profile), and `merge` reports the review missing ("no reviewer host")
-at once rather than waiting the READY's hour. It is placed in the PR's repository when it is connected on this host and its fleet.toml has the review
-profile (that profile, prefix and `[idle]` then apply), else in the worker's (the brief
-then fetches the PR from `https://github.com/<owner/repo>.git`), with no issue (the worker keeps its task) and the worker's lead as lead. A `READY` older than
+and `task.assigned` to the reviewer with the worker's lead as lead. There is no new worktree
+for review (#569): a claude author reviews its own PR with review subagents in its own session,
+and a reviewer spawn is only for an author that cannot run them. The spawn is for
+`<review prefix>rv<pr>-<sha8>` of the review profile, in the worker's repository, on the
+worker's host, with `worktree` set to the tree the worker's spawn was answered `ok` with and
+`branch` the worker's: the reviewer opens in the author's tree, as a handoff does, and reuses its
+build. It starts nothing, and the host logs why and tells the worker's lead `BLOCKED` once, when
+the PR is in another repository than the worker's (a submodule's: the worker's tree does not hold
+its commit), when the worker has no tree of its own (its spawn unanswered, failed, or `in_place`), when the review
+profile is pinned to another host, or when the review profile is claude and the worker host's
+last `host.health` lists the repository in `claude_untrusted` (the fleet never answers Claude's
+trust dialog: the operator trusts the repository once there, by starting claude in a worktree of
+it and accepting `Yes, I trust this folder and its repository`); `merge` then reports the review
+missing ("no reviewer host") at once rather than waiting the READY's hour. It has no issue (the
+worker keeps its task) and the worker's lead as lead. A `READY` older than
 1 h starts nothing; an existing task, agent or spawn of that name holds off a second one, so a
 new `READY` at the same sha does nothing and one at a new sha starts a new reviewer. A `READY`
 missing the PR or the full sha, or a brief that does not render, is logged by the host once; a
 spawn the hub refused is asked again next tick. The generic
-brief has the reviewer check out the sha, post ONE PR comment whose last line is
-`REVIEW: <sha> <n findings>`, never write a `VERDICT`, push or merge, restore its tree (its own
-branch, `git submodule update --init --recursive`, `git status --short` empty), then `task done` its task
-and tell the lead `DONE`; `auto_retire` then retires it (every task it owns ended). A reviewer's tree
-holds no work: its retire (a spawn the host wrote whose `why` names the review profile) counts a
-moved submodule pointer as no change when the submodule is clean and its HEAD is advertised by
-one of its remotes (`git ls-remote`, so a PR head under `refs/pull/` counts) with nothing else
-unpushed; any other change still stops it. Brief tokens:
-`@@NAME@@ @@SLUG@@` (the PR's repository) `@@REMOTE@@` (the git remote to fetch the PR from) `@@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@` and `[vars]`. The lead
+brief has the reviewer check that `git rev-parse HEAD` is the sha (else post a `not reviewed`
+PR comment with no `REVIEW:` line, tell the lead `BLOCKED` and stop with its task open, so the
+merge gate keeps waiting for the lead), review the commit (`git diff`, `git show <sha>:<path>`)
+and build or test only while `git status --porcelain` is empty, post ONE PR comment whose last
+line is `REVIEW: <sha> <n findings>`, never write a `VERDICT`, push or merge, never check out,
+commit, stash, reset or edit anything in the tree, then `task done` its task and tell the lead
+`DONE`; `auto_retire` then retires it (every task it owns ended). A repository's `review_brief`
+runs in the author's tree too, so it must not check out, switch or reset either. The tree is the
+author's, never the reviewer's (`review::borrowed`: the host-made reviewer spawn with
+`worktree` set, or a handoff of one, followed back through `replaces`): retiring the reviewer
+closes its pane and leaves the tree, as for an in-place agent, and is refused while its spawn is
+unanswered (its pane may still come up); the author's retire treats a reviewer in it as holding
+the tree from its request until an `agent.down` after its answer. `doctor` does not report the
+author and its reviewer in one tree as `duplicate`. Brief tokens:
+`@@NAME@@ @@SLUG@@` (the PR's repository) `@@REMOTE@@` (`origin`: the PR is always in the worker's repository) `@@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@` and `[vars]`. The lead
 still gives the deciding verdict (`agent-fleet verdict`, or the reviewer's own); `merge` reads
 it from the hub's `review.verdict` fold, never from the comment, and waits for the reviewer's
 own `REVIEW` before merging. No `review` key, nothing

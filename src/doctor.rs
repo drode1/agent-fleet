@@ -853,7 +853,10 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     let mut occupied: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
     for (id, a) in &s.agents {
         let wt = worktree_of(s, a);
-        if let Some((key, _)) = wt {
+        // A READY reviewer in its author's tree (#569) is there on purpose.
+        if let Some((key, _)) = wt
+            && !crate::spawn::find_spawn(s, id).is_some_and(|sp| crate::review::borrowed(s, sp))
+        {
             occupied.entry(key).or_default().push(id);
         }
         let idle_for = now - a.since;
@@ -3278,6 +3281,42 @@ mod tests {
                 .insert(name.into(), agent(AgentState::Working, now, "/w/a", 50, 1));
         }
         assert_eq!(kinds(&findings(&s, now)), vec![("duplicate", "h:/w/a")]);
+    }
+
+    /// #569: a READY reviewer works in its author's tree on purpose; the pair is no duplicate.
+    #[test]
+    fn an_author_and_its_borrowing_reviewer_in_one_worktree_are_not_duplicate_work() {
+        let now = Utc::now();
+        let mut s = State::default();
+        s.worktrees
+            .insert(worktree_key("h", "/w/a"), tree("/w/a", &[], 0, 0, now));
+        for name in ["agent:h/s/x", "agent:h/s/s-rv12-01234567"] {
+            s.agents
+                .insert(name.into(), agent(AgentState::Working, now, "/w/a", 50, 1));
+        }
+        let req: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "s-rv12-01234567", "agent": "agent:h/s/s-rv12-01234567", "host": "h",
+            "session": "s", "repo": "o/r", "branch": "x", "profile": "sonnet", "brief": "",
+            "worktree": "/w/a",
+            "why": "agent:h/s/x READY o/r#12 at 01234567; profile devin has review = \"sonnet\""
+        }))
+        .unwrap();
+        s.spawns.insert(
+            "e1".into(),
+            crate::state::Spawn {
+                request: req,
+                by: "host:h".into(),
+                project: "r".into(),
+                result: None,
+                since: now,
+                answered: None,
+            },
+        );
+        assert!(
+            kinds(&findings(&s, now)).is_empty(),
+            "{:?}",
+            kinds(&findings(&s, now))
+        );
     }
 
     #[test]

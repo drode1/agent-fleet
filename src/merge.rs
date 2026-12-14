@@ -621,25 +621,36 @@ fn review_due(
             reviewer.map(|p| p.prefix.as_str()).unwrap_or_default(),
             sha8(sha)
         );
-        // The host the worker's host will choose (`review::reviewer_host`), in the PR's
-        // repository when that host serves it, else in the worker's. With none, no reviewer
-        // starts: said at once, not after the READY's hour (#487).
+        // The host the worker's host will choose (`review::reviewer_host`): the worker's own,
+        // where its tree is (#569). With none, or no tree to review in, no reviewer starts:
+        // said at once, not after the READY's hour (#487).
         let w = &worker.request;
-        let spawn_repo = state
-            .hosts
-            .get(&w.host)
-            .and_then(|h| h.repos.iter().find(|r| r.eq_ignore_ascii_case(repo)))
-            .unwrap_or(&w.repo);
-        let candidate = match crate::review::reviewer_host(
-            state,
-            (
-                reviewer.map(|p| p.kind.as_str()).unwrap_or_default(),
-                reviewer.and_then(|p| p.host.as_deref()),
-            ),
-            &w.host,
-            spawn_repo,
-            now,
-        ) {
+        let tree = worker
+            .result
+            .as_ref()
+            .is_some_and(|r| r.ok && r.worktree.is_some())
+            && !w.in_place;
+        let host = if !w.repo.eq_ignore_ascii_case(repo) {
+            Err(format!(
+                "{worker_id}'s tree is of {}, not of {repo}: it cannot be reviewed there",
+                w.repo
+            ))
+        } else if tree {
+            crate::review::reviewer_host(
+                state,
+                (
+                    reviewer.map(|p| p.kind.as_str()).unwrap_or_default(),
+                    reviewer.and_then(|p| p.host.as_deref()),
+                ),
+                &w.host,
+                &w.repo,
+            )
+        } else {
+            Err(format!(
+                "{worker_id} has no worktree of its own to review in"
+            ))
+        };
+        let candidate = match host {
             Ok(host) => ReviewDue::Waiting {
                 agent: format!("agent:{host}/{}/{name}", w.session),
                 since: report.since,
@@ -2316,6 +2327,13 @@ esac
         sp.request.agent = worker.into();
         sp.request.profile = "devin".into();
         sp.request.why = "routed".into();
+        sp.result = Some(crate::event::SpawnResult {
+            agent: worker.into(),
+            ok: true,
+            pane: None,
+            worktree: Some("/w/dv-7".into()),
+            error: None,
+        });
         state.spawns.insert("worker".into(), sp);
         (f, state)
     }
@@ -2330,6 +2348,48 @@ esac
         assert!(e.contains("agent:h/s/s-rv7-01234567"), "{e}");
         assert!(e.contains("2m"), "{e}");
         assert!(!f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    /// #569: a worker whose tree is of another repository than the PR's gets no reviewer
+    /// (`review::want` skips it), so the gate says so at once instead of waiting the hour.
+    #[tokio::test]
+    async fn a_fresh_ready_from_a_tree_of_another_repository_merges_with_the_missing_note() {
+        let (f, mut state) = worker_ready_state(
+            "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        );
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.request.repo = "o/super".into();
+            }
+        }
+        let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("review missing") && l.contains("tree is of o/super")),
+            "{said:?}"
+        );
+    }
+
+    /// #569: a worker with no tree of its own gets no reviewer (`review::want`), so the gate
+    /// says so at once.
+    #[tokio::test]
+    async fn a_fresh_ready_from_a_worker_with_no_tree_merges_with_the_missing_note() {
+        let (f, mut state) = worker_ready_state(
+            "brief = \"b.md\"\n[profiles.devin]\nkind = \"devin\"\nprefix = \"dv-\"\nreview = \"sonnet\"\n[profiles.sonnet]\nkind = \"claude\"\nprefix = \"s-\"\n",
+        );
+        for sp in state.spawns.values_mut() {
+            if sp.request.name == "dv-7" {
+                sp.result = None;
+            }
+        }
+        let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(
+            said.iter()
+                .any(|l| l.contains("review missing") && l.contains("no worktree of its own")),
+            "{said:?}"
+        );
     }
 
     /// #487: a claude reviewer no host can take never starts, so the gate says so at once
