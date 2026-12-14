@@ -188,11 +188,18 @@ pub fn unassigned(s: &State, host: &str, session: &str) -> Vec<(String, TaskAssi
 pub struct Skip {
     pub why: String,
     pub tell: Option<String>,
+    /// The `<owner/repo>`, `<pr>` a due review is for, when there is one: `serve` tells or logs
+    /// nothing until GitHub calls that PR open (#610).
+    pub pr: Option<(String, u64)>,
 }
 
 impl From<String> for Skip {
     fn from(why: String) -> Self {
-        Skip { why, tell: None }
+        Skip {
+            why,
+            tell: None,
+            pr: None,
+        }
     }
 }
 
@@ -314,6 +321,7 @@ pub fn due(
             Err(Skip {
                 why: format!("reviewer for {slug}#{pr} not started: {why}"),
                 tell: Some(lead_of(s, worker, ready_lead.clone())),
+                pr: Some((slug.clone(), pr)),
             })
         };
         // The tree is the spawn's, so its repository wins over the READY's copy, as in merge's
@@ -359,7 +367,12 @@ pub fn due(
                 Some((r.worktree.clone()?, sp.request.branch.clone()))
             }),
         };
-        out.push(want(s, &facts, repos, rv, (&slug, pr, &ready.sha)));
+        out.push(
+            want(s, &facts, repos, rv, (&slug, pr, &ready.sha)).map_err(|mut e| {
+                e.pr = Some((slug.clone(), pr));
+                e
+            }),
+        );
     }
     // A malformed READY cannot key a lifecycle, so reports are still scanned — only to say
     // what is wrong. They never prove a valid review is due; the lifecycle alone does that.
@@ -466,6 +479,7 @@ fn want(
     let skip = |why: String| Skip {
         why: format!("reviewer for {slug}#{pr} at {sha8} not started: {why}"),
         tell: Some(lead.clone()),
+        pr: None,
     };
     // The author's tree holds the PR's commit only when the PR is in the tree's repository.
     if !slug.eq_ignore_ascii_case(&w.repo) {
@@ -687,6 +701,54 @@ async fn pr_open_with(gh: &str, repo: &str, pr: u64) -> Result<bool> {
 /// reviewer's spawn, then its task and the task's assignment. A spawn the hub did not take is
 /// asked again next tick; one it took is in the replica, so `due` skips it. `warned` keeps each
 /// problem to one log line.
+/// Whether GitHub calls `<repo>#<pr>` open now, through `check`; one answer is kept (open
+/// 1 min, not open 1 h) in `open_checks`. Not open or not known: false, logged once (#610).
+// ponytail: one gh call an hour per stale lifecycle PR per host; end such lifecycles if it adds up.
+async fn still_open<F, Fut>(
+    (repo, pr): &(String, u64),
+    open_checks: &mut BTreeMap<(String, u64), (bool, DateTime<Utc>)>,
+    warned: &mut HashSet<String>,
+    now: DateTime<Utc>,
+    check: F,
+) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<bool>>,
+{
+    let key = (repo.clone(), *pr);
+    let cached = open_checks.get(&key).and_then(|(open, at)| {
+        let keep = if *open {
+            Duration::minutes(1)
+        } else {
+            Duration::hours(1)
+        };
+        (now - *at < keep).then_some(*open)
+    });
+    let open = match cached {
+        Some(open) => open,
+        None => match check().await {
+            Ok(open) => {
+                open_checks.insert(key, (open, now));
+                open
+            }
+            Err(e) => {
+                warn_once(
+                    warned,
+                    format!("{repo}#{pr} could not be checked open ({e:#}): no reviewer this tick"),
+                );
+                return false;
+            }
+        },
+    };
+    if !open {
+        warn_once(
+            warned,
+            format!("{repo}#{pr} is no longer open: no reviewer is owed for its durable READY"),
+        );
+    }
+    open
+}
+
 /// Logs `msg` once per host process; true the first time.
 fn warn_once(warned: &mut HashSet<String>, msg: String) -> bool {
     let new = warned.insert(msg.clone());
@@ -725,6 +787,22 @@ pub async fn serve(
     }
     let now = Utc::now();
     for w in due(state, &host.cfg.host, &host.cfg.session, &repos) {
+        // A skip already said once says nothing new: no GitHub call for it.
+        if let Err(e) = &w
+            && warned.contains(&e.why)
+        {
+            continue;
+        }
+        // A READY on a merged or closed PR owes nothing: no spawn, no tell (#610).
+        let key = match &w {
+            Ok(w) => Some((w.repo.clone(), w.pr)),
+            Err(e) => e.pr.clone(),
+        };
+        if let Some(key) = key
+            && !still_open(&key, open_checks, warned, now, || pr_open(&key.0, key.1)).await
+        {
+            continue;
+        }
         let w = match w {
             Ok(w) => w,
             Err(e) => {
@@ -751,48 +829,6 @@ pub async fn serve(
                 continue;
             }
         };
-        let key = (w.repo.clone(), w.pr);
-        let cached = open_checks.get(&key).and_then(|(open, at)| {
-            let keep = if *open {
-                Duration::minutes(1)
-            } else {
-                Duration::hours(1)
-            };
-            (now - *at < keep).then_some(*open)
-        });
-        let open = match cached {
-            Some(open) => Some(open),
-            None => match pr_open(&w.repo, w.pr).await {
-                Ok(open) => {
-                    open_checks.insert(key, (open, now));
-                    Some(open)
-                }
-                Err(e) => {
-                    warn_once(
-                        warned,
-                        format!(
-                            "{}#{} could not be checked open ({e:#}): no reviewer this tick",
-                            w.repo, w.pr
-                        ),
-                    );
-                    None
-                }
-            },
-        };
-        match open {
-            Some(true) => {}
-            Some(false) => {
-                warn_once(
-                    warned,
-                    format!(
-                        "{}#{} is no longer open: no reviewer is spawned for its durable READY",
-                        w.repo, w.pr
-                    ),
-                );
-                continue;
-            }
-            None => continue,
-        }
         let project = task_project(&w.request.repo).to_string();
         let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
         let (agent, lead, why) = (
@@ -1017,6 +1053,55 @@ mod tests {
             "names whose tree: {}",
             w.request.brief
         );
+    }
+
+    /// #610: a skip of a due review names its PR, so `serve` asks GitHub whether it is still
+    /// open before it tells the lead: a READY on a merged or closed PR owes nothing.
+    #[test]
+    fn a_skip_of_a_due_review_names_its_pr() {
+        let mut s = worker("devin");
+        for sp in s.spawns.values_mut() {
+            sp.result = None;
+        }
+        tell(&mut s, "READY", "o/r#12", SHA);
+        let e = due(&s, "h", "s", &repos(TOML, None)).remove(0).unwrap_err();
+        assert_eq!(e.pr, Some(("o/r".to_string(), 12)), "{e:?}");
+    }
+
+    /// #610: the open check gates every due result. Not open, or not known: nothing is told
+    /// and nothing spawns. One answer is cached (open 1 min, not open 1 h), so a stale PR costs
+    /// one GitHub call an hour.
+    #[tokio::test]
+    async fn only_a_pr_github_calls_open_passes_the_open_check() {
+        let now = Utc::now();
+        let key = ("o/r".to_string(), 12);
+        let mut checks = BTreeMap::new();
+        let mut warned = HashSet::new();
+        let calls = std::cell::Cell::new(0);
+        let ask = |answer: Result<bool>| {
+            calls.set(calls.get() + 1);
+            async move { answer }
+        };
+        assert!(
+            !still_open(&key, &mut checks, &mut warned, now, || ask(Ok(false))).await,
+            "merged or closed"
+        );
+        assert!(
+            !still_open(&key, &mut checks, &mut warned, now, || ask(Ok(true))).await,
+            "the closed answer is kept for the hour"
+        );
+        assert_eq!(calls.get(), 1);
+        let later = now + Duration::hours(2);
+        assert!(still_open(&key, &mut checks, &mut warned, later, || ask(Ok(true))).await);
+        let other = ("o/r".to_string(), 13);
+        assert!(
+            !still_open(&other, &mut checks, &mut warned, now, || ask(Err(
+                anyhow::anyhow!("gh down")
+            )))
+            .await,
+            "an unknown answer tells nobody this tick"
+        );
+        assert!(!checks.contains_key(&other), "a failed check is not cached");
     }
 
     /// #569: no recorded tree to borrow (unanswered, failed, or in place in the host's own
