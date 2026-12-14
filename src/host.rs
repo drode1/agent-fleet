@@ -7296,6 +7296,26 @@ pub(crate) mod tests {
         assert!(take_mail(&mailbox).is_none());
     }
 
+    #[test]
+    fn this_repository_wires_hook_mail_for_a_devin_working_in_it() {
+        // Devin CLI reads its hooks from the project's .claude/settings.json: without
+        // `hook mail` there, a devin here gets no tell until its turn ends (#561).
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/.claude/settings.json");
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let v: Value = serde_json::from_str(&text).unwrap_or_default();
+        let wired = v["hooks"]["PostToolUse"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m.get("matcher").is_none())
+            .flat_map(|m| m["hooks"].as_array().into_iter().flatten())
+            .any(|h| h["command"] == "agent-fleet hook mail || true");
+        assert!(
+            wired,
+            "{path}: no PostToolUse `agent-fleet hook mail || true`"
+        );
+    }
+
     #[tokio::test]
     async fn a_newer_agent_in_the_pane_retires_the_old_watcher() {
         let dir = tempfile::tempdir().unwrap();

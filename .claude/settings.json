@@ -1,0 +1,2 @@
+{ "hooks": { "PostToolUse": [ { "hooks": [ { "type": "command",
+  "command": "agent-fleet hook mail || true" } ] } ] } }
