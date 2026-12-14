@@ -979,6 +979,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/c-1".into(),
             Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,

@@ -2172,7 +2172,7 @@ impl Host {
             .retires
             .values()
             .filter(|r| r.request.host == self.cfg.host)
-            .filter(|r| r.result.as_ref().is_some_and(|x| x.ok))
+            .filter(|r| r.removed())
             .map(|r| r.since.timestamp())
             .max();
         // `agent-fleet sweep` asks: run now, whatever the timers say (#226).
@@ -10555,6 +10555,7 @@ pub(crate) mod tests {
             state.agents.insert(
                 id.into(),
                 crate::state::Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: None,
                     pane: None,

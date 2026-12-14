@@ -1583,6 +1583,7 @@ chmod +x "$root/bin/agent-fleet"
     fn the_root_coordinator_is_told_and_nobody_when_there_is_none() {
         let now = Utc::now();
         let agent = || crate::state::Agent {
+            life: String::new(),
             host: "h".into(),
             kind: None,
             pane: None,

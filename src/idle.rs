@@ -1,6 +1,9 @@
 //! Idle agents are rung, not just listed: `[idle]` in fleet.toml. The decisions are pure
 //! (`due`); `spawn::idle` runs them against the log.
 
+/// `retire.requested.rule` of a retire the idle policy asks for.
+pub const AUTO_RETIRE_RULE: &str = "idle.auto_retire";
+
 use chrono::{DateTime, Duration, Utc};
 use serde::Deserialize;
 
@@ -49,6 +52,13 @@ pub enum Act {
     },
     /// `retire.requested` for the agent.
     Retire,
+}
+
+/// Whether its lead told it something it has not reported on since.
+pub fn told_unanswered(s: &State, id: &str, a: &crate::state::Agent) -> bool {
+    s.told
+        .get(id)
+        .is_some_and(|t| *t > s.reports.get(id).map_or(a.since, |r| r.since))
 }
 
 /// What this host owes now, as `(agent, act)`. `cfg` gives an agent's config (its repo's
@@ -113,10 +123,7 @@ pub fn due(
         let since = a.worked.or(report.map(|r| r.since)).unwrap_or(a.since);
         // Only the agent's own next report answers a tell, not its working again: the unfiltered
         // last report (the agent's last `msg.sent`), else when it came up.
-        let told = s
-            .told
-            .get(id)
-            .is_some_and(|t| *t > s.reports.get(id).map_or(a.since, |r| r.since));
+        let told = told_unanswered(s, id, a);
         let finished = !told
             && (report.is_some_and(|r| r.kind == "MERGED")
                 || (!mine.is_empty() && mine.iter().all(|t| t.state.is_terminal())));
@@ -137,7 +144,7 @@ pub fn due(
             if asked.is_empty() {
                 out.push((id.clone(), Act::Retire));
             }
-            if asked.is_empty() || asked.iter().any(|r| r.result.is_none()) {
+            if asked.is_empty() || asked.iter().any(|r| r.open()) {
                 continue;
             }
         }
@@ -238,6 +245,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: None,
                     pane: None,
@@ -1188,23 +1196,20 @@ mod tests {
         );
         s.retires.insert(
             "r1".into(),
-            crate::state::Retire {
-                request: crate::event::RetireRequested {
+            crate::state::Retire::requested(
+                crate::event::RetireRequested {
                     agent: "agent:h/s/a".into(),
                     host: "h".into(),
                     decide: None,
                     rule: None,
                     replace_lead: None,
                 },
-                by: "host:h".into(),
-                project: "p".into(),
-                result: Some(crate::event::RetireResult {
-                    agent: "agent:h/s/a".into(),
-                    ok: false,
-                    text: "dirty".into(),
-                }),
-                since: t0() + Duration::minutes(10),
-            },
+                "host:h".into(),
+                "p".into(),
+                t0() + Duration::minutes(10),
+                None,
+            )
+            .answered(crate::event::RetireOutcome::Refused),
         );
         // idle -> done at +15: a.since moves past the retire, the refusal still stands
         s.agents.get_mut("agent:h/s/a").unwrap().since = t0() + Duration::minutes(15);
@@ -1251,19 +1256,19 @@ mod tests {
         );
         s.retires.insert(
             "r1".into(),
-            crate::state::Retire {
-                request: crate::event::RetireRequested {
+            crate::state::Retire::requested(
+                crate::event::RetireRequested {
                     agent: "agent:h/s/a".into(),
                     host: "h".into(),
                     decide: None,
                     rule: None,
                     replace_lead: None,
                 },
-                by: "host:h".into(),
-                project: "p".into(),
-                result: None,
-                since: t0() + Duration::minutes(10),
-            },
+                "host:h".into(),
+                "p".into(),
+                t0() + Duration::minutes(10),
+                None,
+            ),
         );
         let on = Config {
             auto_retire: true,

@@ -2333,6 +2333,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 crate::state::Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: None,
                     pane: pane.map(str::to_string),
@@ -4357,6 +4358,7 @@ mod tests {
             s.agents.insert(
                 id.into(),
                 crate::state::Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: None,
                     pane: None,
@@ -4665,6 +4667,7 @@ mod tests {
         s.agents.insert(
             lead.into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -4827,6 +4830,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/a".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,

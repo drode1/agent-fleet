@@ -1645,6 +1645,38 @@
           ],
           "type": "object"
         },
+        "RetireOutcome": {
+          "description": "How a retire ended. Only `retired`, `stashed` and `gone` mean the agent is retired: they\nalone release its tasks, drop its process keeps and ask other hosts for its trees (#507).",
+          "oneOf": [
+            {
+              "enum": [
+                "retired",
+                "refused"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "stashed",
+              "description": "Retired after the uncommitted changes were saved as a patch.",
+              "type": "string"
+            },
+            {
+              "const": "kept",
+              "description": "`--decide keep`: nothing removed, the agent stays.",
+              "type": "string"
+            },
+            {
+              "const": "gone",
+              "description": "The tree was already gone.",
+              "type": "string"
+            },
+            {
+              "const": "expired",
+              "description": "No host ran it within the request's age limit.",
+              "type": "string"
+            }
+          ]
+        },
         "RetireRequested": {
           "additionalProperties": false,
           "description": "`agent-fleet retire` run on a host that is not the agent's asks the agent's host to run the\nretire itself: the pane, the locks and the repository's hook are all that host's.",
@@ -1695,6 +1727,17 @@
             "ok": {
               "description": "False when nothing was retired: refused over uncommitted changes, or an error.",
               "type": "boolean"
+            },
+            "outcome": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RetireOutcome"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What became of it. Absent from an older host: `ok` then reads as retired or refused."
             },
             "text": {
               "description": "What `agent-fleet retire` prints on that host.",
@@ -3563,6 +3606,11 @@
                 "null"
               ]
             },
+            "life": {
+              "default": "",
+              "description": "The id of the `agent.up` that began this incarnation. A re-up of the same pane and\nprogram (a host restart) keeps it, unlike `session`.",
+              "type": "string"
+            },
             "pane": {
               "type": [
                 "string",
@@ -4560,6 +4608,59 @@
           ],
           "type": "object"
         },
+        "Phase": {
+          "oneOf": [
+            {
+              "description": "`life`: `Agent::life` of the agent when it was asked; `None` when it was not up.",
+              "properties": {
+                "life": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "phase": {
+                  "const": "requested",
+                  "type": "string"
+                },
+                "superseded": {
+                  "default": false,
+                  "description": "A newer life of the agent came up since. It stays true once that one is down.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "phase"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "outcome": {
+                  "$ref": "#/$defs/RetireOutcome"
+                },
+                "phase": {
+                  "const": "closed",
+                  "type": "string"
+                },
+                "superseded": {
+                  "default": false,
+                  "description": "The answer was about a life since replaced: it retired nobody who is there now.",
+                  "type": "boolean"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "phase",
+                "outcome",
+                "text"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "ProcessHog": {
           "additionalProperties": false,
           "description": "A process group on the writer's host that stayed at or over 50% CPU for three scans and at\nleast 15 minutes while no agent pane or held lock owned it. `cpu_pct` and `stopped` both\nabsent clears the report; `stopped` records what the host's kill path did to a group every\nmember of which was a proved orphan.",
@@ -5023,27 +5124,25 @@
           "type": "object"
         },
         "Retire": {
-          "description": "A `retire.requested` and the `retire.result` that answered it.",
+          "description": "A `retire.requested` and what became of it.",
           "properties": {
             "by": {
               "description": "Who asked (the request's actor id).",
               "type": "string"
+            },
+            "phase": {
+              "$ref": "#/$defs/Phase",
+              "default": {
+                "phase": "requested",
+                "superseded": false
+              },
+              "description": "Absent from an older hub's state: the whole state must still parse."
             },
             "project": {
               "type": "string"
             },
             "request": {
               "$ref": "#/$defs/RetireRequested"
-            },
-            "result": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/RetireResult"
-                },
-                {
-                  "type": "null"
-                }
-              ]
             },
             "since": {
               "description": "The request's `ts`.",
@@ -5058,6 +5157,38 @@
             "since"
           ],
           "type": "object"
+        },
+        "RetireOutcome": {
+          "description": "How a retire ended. Only `retired`, `stashed` and `gone` mean the agent is retired: they\nalone release its tasks, drop its process keeps and ask other hosts for its trees (#507).",
+          "oneOf": [
+            {
+              "enum": [
+                "retired",
+                "refused"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "stashed",
+              "description": "Retired after the uncommitted changes were saved as a patch.",
+              "type": "string"
+            },
+            {
+              "const": "kept",
+              "description": "`--decide keep`: nothing removed, the agent stays.",
+              "type": "string"
+            },
+            {
+              "const": "gone",
+              "description": "The tree was already gone.",
+              "type": "string"
+            },
+            {
+              "const": "expired",
+              "description": "No host ran it within the request's age limit.",
+              "type": "string"
+            }
+          ]
         },
         "RetireRequested": {
           "additionalProperties": false,
@@ -5096,29 +5227,6 @@
           "required": [
             "agent",
             "host"
-          ],
-          "type": "object"
-        },
-        "RetireResult": {
-          "additionalProperties": false,
-          "description": "The `retire.requested` named by `re`, answered by the host that ran it.",
-          "properties": {
-            "agent": {
-              "type": "string"
-            },
-            "ok": {
-              "description": "False when nothing was retired: refused over uncommitted changes, or an error.",
-              "type": "boolean"
-            },
-            "text": {
-              "description": "What `agent-fleet retire` prints on that host.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "agent",
-            "ok",
-            "text"
           ],
           "type": "object"
         },

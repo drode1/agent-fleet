@@ -110,7 +110,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry | | agent, host |
 | | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the queued spawn leaves the queue; `dropped` only from its requester, the rest only from its host | re = the `spawn.queued` | agent, host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
-| | `retire.result` | agent, ok, text — folds only from the host the request names, for the agent it names, once | re = the request | host |
+| | `retire.result` | agent, ok, outcome? (`retired`, `stashed`, `kept`, `gone`, `refused`, `expired`), text — folds only from the host the request names, for the agent it names, once (a removal also replaces `expired`) | re = the request | host |
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
 | | `trees.result` | agent, ok, text — what was taken and what stayed, with why | re = the request | host |
 | | `merge.requested` | repo, pr, sha, host, allow_pin_rewind?, skip_review? — `[merge] host` runs `merge` itself | | agent, host |
@@ -154,8 +154,12 @@ Ownership is tied to a live implementer or implementation-lead pane, not to a pa
 already gone: an `agent.down` releases that owner's open tasks in the fold and resolves the
 blockers open on those tasks. A domain-lead or root-coordinator task survives `agent.down`,
 because that role survives the restart and its holder comes back under the same id. An explicit
-retire is different: a `retire.result` with `ok: true` releases the owner's open tasks whatever
-level it holds, and a failed or refused retire releases nothing. This release is part of the
+retire is different: a `retire.result` of `retired`, `stashed` or `gone` releases the owner's open
+tasks and drops its process keeps whatever level it holds; `kept`, `refused` and `expired` release
+nothing. A request is `requested` until its one answer closes it with that outcome. It pins the
+agent's life (the `agent.up` that began it; a re-up in the same pane keeps it) at the moment it was
+asked: a newer life, or for `idle.auto_retire` new work since, is refused by the host, and a late
+answer releases nothing of a newer life. The host answers a request older than 15 min `expired`; a session that does not run the agent does so only after 30 min. If the retire ran all the same, its `retired`, `stashed` or `gone` replaces that `expired` and releases as above. This release is part of the
 fold, not a synthetic event appended behind anyone's back. A domain-lead or root-coordinator is a
 standing lead: `agent-fleet retire` refuses one (`standing lead; leads are not retired`) wherever
 the command runs, unless `--replace-lead <reason>` says why the lead is being replaced. A standing
@@ -872,7 +876,8 @@ spawn record names it and the spawn's marker is not in its git admin dir); a pan
 no agent for must be closed by hand first.
 `agent-fleet retire <name>` for an up agent on this host whose spawn record aged out (or no
 longer proves the tree it was made: `no worktree to retire`) falls back to the worktree its first
-cwd is in, when that is a linked worktree whose spawn marker names this agent: the tree is read
+cwd is in, when that is a linked worktree whose spawn marker names this agent, or one that the
+agent's latest ok spawn received by handoff and no later spawn took on: the tree is read
 under the same locks and refusals (the agent's own claim on it aside), then the agent's pane
 closes and the tree retires; a refusal leaves the pane up and, for a request a host runs, sends
 the lead the BLOCKED. A short name that names two up agents here wants the full id. A standing

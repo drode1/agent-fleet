@@ -1726,7 +1726,7 @@ pub fn worn_out<'a>(s: &'a State, events: &[Event], host: &str, prefix: &str) ->
                 && !s
                     .retires
                     .values()
-                    .any(|r| &r.request.agent == *id && r.result.is_none())
+                    .any(|r| &r.request.agent == *id && r.open())
                 && !events.iter().any(|e| {
                     e.ts > c.last
                         && matches!(&e.body, Body::Known(Known::MsgSent(m))
@@ -2462,6 +2462,7 @@ mod tests {
     fn agent(state: AgentState, worked: bool) -> Agent {
         let now = Utc::now();
         Agent {
+            life: String::new(),
             host: "h".into(),
             kind: Some("devin".into()),
             pane: None,

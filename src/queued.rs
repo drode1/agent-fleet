@@ -306,6 +306,7 @@ mod tests {
         s.agents.insert(
             "agent:box/s/me".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "box".into(),
                 kind: None,
                 pane: None,

@@ -81,6 +81,7 @@ mod tests {
         s.agents.insert(
             id.into(),
             Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: Some(pane.into()),

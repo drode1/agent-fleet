@@ -540,11 +540,11 @@ fn review_due(
                 why: format!("its spawn failed{error}"),
             });
         }
-        let retired = state.retires.values().any(|r| {
-            r.result
-                .as_ref()
-                .is_some_and(|result| result.ok && result.agent == sp.request.agent)
-        });
+        // Only a retire asked since this reviewer's spawn: an older one retired an earlier one.
+        let retired = state
+            .retires
+            .values()
+            .any(|r| r.removed() && r.request.agent == sp.request.agent && r.since >= sp.since);
         if retired {
             return Some(ReviewDue::Gone {
                 why: "its agent is retired".into(),
@@ -2189,6 +2189,33 @@ esac
             "merge says who gave the verdict: {said:?}"
         );
         assert!(f.calls().contains("pr merge"), "{}", f.calls());
+    }
+
+    #[tokio::test]
+    async fn a_retire_older_than_the_reviewers_spawn_does_not_make_it_gone() {
+        let f = Fake::new();
+        let sp = reviewer_spawn(H, None);
+        let agent = sp.request.agent.clone();
+        let since = sp.since;
+        let mut state = with_spawn(sp);
+        let old = crate::state::Retire::requested(
+            crate::event::RetireRequested {
+                agent,
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            },
+            "agent:h/s/me".into(),
+            "p".into(),
+            since - chrono::Duration::hours(1),
+            None,
+        )
+        .answered(crate::event::RetireOutcome::Retired);
+        state.retires.insert("r".into(), old);
+        let (r, said) = f.run_review(H, None, None, Some(&state)).await;
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("is due from"), "{e} {said:?}");
     }
 
     /// A reviewer whose pane closed, never retired and never back past `GONE_AFTER`, does not

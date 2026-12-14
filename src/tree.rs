@@ -630,6 +630,7 @@ mod tests {
                 worked: None,
                 finished: None,
                 session: String::new(),
+                life: String::new(),
                 usage: None,
             },
         );

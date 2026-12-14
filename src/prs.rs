@@ -324,6 +324,7 @@ mod tests {
             s.agents.insert(
                 format!("agent:h/s/{name}"),
                 Agent {
+                    life: String::new(),
                     host: "h".into(),
                     kind: None,
                     pane: None,

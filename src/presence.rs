@@ -14,6 +14,8 @@ use crate::state::{Agent, Usage};
 const AWAY_KEPT: chrono::Duration = chrono::Duration::hours(24);
 
 #[derive(Debug, Clone, PartialEq)]
+// One per agent in a map, moved rarely: boxing `Up` would cost more reading than it saves.
+#[allow(clippy::large_enum_variant)]
 pub enum Presence {
     Up(Agent),
     Away {
@@ -86,7 +88,14 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
             };
             // A re-up (host or herdr restart) keeps what the entry already knows.
             let working = *state == AgentState::Working;
+            // One life: the same program in the same pane. A retire is asked of a life (#507).
+            let life = old
+                .filter(|a| {
+                    a.pane.as_deref() == *pane && (kind.is_none() || a.kind.as_deref() == *kind)
+                })
+                .map_or_else(|| session.to_string(), |a| a.life.clone());
             Some(Up(Agent {
+                life,
                 host: host.to_string(),
                 kind: kind
                     .map(str::to_string)

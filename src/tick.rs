@@ -402,6 +402,7 @@ mod tests {
         s.agents.insert(
             "agent:h/s/root".into(),
             Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: Some("claude".into()),
                 pane: None,

@@ -629,6 +629,7 @@ pub(crate) mod tests {
         s.agents.insert(
             "agent:h/two/dv-1".into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
@@ -660,6 +661,7 @@ pub(crate) mod tests {
         s.agents.insert(
             id.into(),
             crate::state::Agent {
+                life: String::new(),
                 host: "h".into(),
                 kind: None,
                 pane: None,
