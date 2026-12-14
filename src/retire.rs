@@ -3654,8 +3654,8 @@ mod tests {
         );
         // Both down since their answers: no spawn in flight claims the tree.
         for a in ["agent:h/s/dv-7", "agent:h/s/t-rv7-01234567"] {
-            s.gone
-                .insert(a.into(), chrono::Utc::now() + chrono::Duration::minutes(1));
+            s.agents
+                .insert_away(a.into(), chrono::Utc::now() + chrono::Duration::minutes(1));
         }
         let done = run_path(&PathArgs {
             state: &s,

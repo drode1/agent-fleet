@@ -6139,8 +6139,8 @@ profile = "devin"
             "the reviewer is up in the tree"
         );
         s.agents.remove(rv);
-        s.gone
-            .insert(rv.into(), Utc::now() + chrono::Duration::seconds(20));
+        s.agents
+            .insert_away(rv.into(), Utc::now() + chrono::Duration::seconds(20));
         assert_eq!(
             s.retire_target("agent:h/s/dv", "h"),
             Some(("o/r".into(), "/w".into(), Some(7))),
@@ -6169,8 +6169,8 @@ profile = "devin"
             borrowing_reviewer(10),
             answered(r, "agent:h/s/x-rv12", "/w", 20),
         ]);
-        s.gone
-            .insert(rv.into(), Utc::now() + chrono::Duration::seconds(15));
+        s.agents
+            .insert_away(rv.into(), Utc::now() + chrono::Duration::seconds(15));
         let h = crate::spawn::find_spawn(&s, "agent:h/s/x-rv12").unwrap();
         assert!(
             crate::review::borrowed(&s, h),
@@ -6182,7 +6182,7 @@ profile = "devin"
             None,
             "the replacement is answered and not down: it holds the tree"
         );
-        s.gone.insert(
+        s.agents.insert_away(
             "agent:h/s/x-rv12".into(),
             Utc::now() + chrono::Duration::seconds(30),
         );

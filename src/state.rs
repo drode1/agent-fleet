@@ -3353,9 +3353,9 @@ impl State {
             s.request.agent != agent
                 && if crate::review::borrowed(self, s) {
                     let down = self
-                        .gone
-                        .get(&s.request.agent)
-                        .is_some_and(|t| *t >= s.answered.unwrap_or(s.since));
+                        .agents
+                        .away_since(&s.request.agent)
+                        .is_some_and(|t| t >= s.answered.unwrap_or(s.since));
                     pending || in_tree && (up || !down)
                 } else {
                     in_tree && up || s.since > mine.since && (in_tree || pending)
