@@ -1382,7 +1382,7 @@
         },
         "ProcessKept": {
           "additionalProperties": false,
-          "description": "An agent's declaration that a process on `host` it runs on purpose is not an orphan:\nthe watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the pid\nis reused (`started` no longer matches), the owning `agent` retires, or — with no `until`\nset — the owning agent stays down past a restart's length. A descendant inside the\ndeclared `cwd` tree, started at or after the kept process, shares the cover. Written by the owning agent or its lead — or,\nfor a process no worktree owns, by the agent named in `--for` itself, a domain-lead or\nthe root-coordinator (`agent` is then `--for` or the caller). A second keep for the same\n`<host>:<pid>` replaces the first.",
+          "description": "An agent's declaration that a process on `host` it runs on purpose is not an orphan:\nthe watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the\nprocess exits (`proc.unkept`), the owning `agent` retires, or — with no `until`\nset — the owning agent stays down past a restart's length. A descendant inside the\ndeclared `cwd` tree, started at or after the kept process, shares the cover. Written by the owning agent or its lead — or,\nfor a process no worktree owns, by the agent named in `--for` itself, a domain-lead or\nthe root-coordinator (`agent` is then `--for` or the caller). A second keep for the same\n`<host>:<pid>` replaces the first.",
           "properties": {
             "agent": {
               "description": "The agent the process belongs to; its retire ends the keep.",
@@ -1409,7 +1409,7 @@
               "type": "string"
             },
             "until": {
-              "description": "When the keep lapses on its own; absent means until retire or pid reuse.",
+              "description": "When the keep lapses on its own; absent means until retire or the process exits.",
               "format": "date-time",
               "type": [
                 "string",
@@ -1432,7 +1432,7 @@
         },
         "ProcessOrphaned": {
           "additionalProperties": false,
-          "description": "A process on the writer's host doctor proved an orphan: reparented to init with its\ndevice gone, a lock's recorded owner dead, or a reparented leftover of a retired,\ndeleted or unheld worktree. `why`/`cwd`/`since` absent clears it — the process is gone\nor somebody's parent chain claimed it.",
+          "description": "A process on the writer's host doctor proved an orphan: reparented to init with its\ndevice gone, a lock's recorded owner dead, or a reparented leftover of a retired,\ndeleted or unheld worktree. `why` absent clears it — the process is gone or somebody's\nparent chain claimed it. A positive proof without `started` folds nothing.",
           "properties": {
             "cwd": {
               "description": "Where it runs, when the platform reports one.",
@@ -1458,7 +1458,7 @@
               ]
             },
             "started": {
-              "description": "The proved process's start time: a keep answers only the process it named, and a\ndescendant cover reads the start order from it.",
+              "description": "The proved process's start time: the process-attempt id. A positive proof without it\nfolds nothing, and a kill matches the live process against it.",
               "format": "date-time",
               "type": [
                 "string",
@@ -1481,7 +1481,7 @@
         },
         "ProcessService": {
           "additionalProperties": false,
-          "description": "A process on the writer's host a service manager runs: a member of a systemd\n`*.service` cgroup on Linux (a `*.scope` — a login session, a pane — is never one),\nor a job `launchctl list` names on macOS. Reported only for pids an orphan proof\nwould otherwise hold. Service-managed is intentional: the watch never proves it an\norphan and `proc`/`ps`/`doctor` show it kept. `unit` absent clears it — the process\nis gone or its cgroup moved.",
+          "description": "A process on the writer's host a service manager runs: a member of a systemd\n`*.service` cgroup on Linux (a `*.scope` — a login session, a pane — is never one),\nor a job `launchctl list` names on macOS. Reported only for pids an orphan proof\nwould otherwise hold. Service-managed is intentional: the watch never proves it an\norphan and `proc`/`ps`/`doctor` show it kept. `unit` absent clears it — the process\nis gone or its cgroup moved. A positive report without `started` folds nothing.",
           "properties": {
             "host": {
               "type": "string"
@@ -1510,6 +1510,31 @@
           "required": [
             "host",
             "pid"
+          ],
+          "type": "object"
+        },
+        "ProcessUnkept": {
+          "additionalProperties": false,
+          "description": "The host's scan ends a keep because the process attempt it names is gone or a zombie;\nanother start on the pid is no end (a stepped clock moves a Linux start). Only the keep's own host writes it; a start that does not name the\nstanding keep's attempt folds nothing.",
+          "properties": {
+            "host": {
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "started": {
+              "description": "The process start time of the attempt whose keep ends.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "pid",
+            "started"
           ],
           "type": "object"
         },
@@ -2471,6 +2496,14 @@
               "format": "uint32",
               "minimum": 0,
               "type": "integer"
+            },
+            "read_at": {
+              "description": "When the scan's process table read began. The pid list is legacy evidence with no\nper-pid start times; this conservative read time is its reuse bound. Absent only in\nrecords written before the field existed, which fail closed as kill proof.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "rss_kb": {
               "format": "uint64",
@@ -3484,6 +3517,22 @@
             },
             "type": {
               "const": "proc.kept",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/ProcessUnkept"
+            },
+            "type": {
+              "const": "proc.unkept",
               "type": "string"
             }
           },
@@ -4908,14 +4957,12 @@
               "type": "string"
             },
             "started": {
-              "description": "The proved process's start time: a keep answers only the process it named.",
+              "description": "The proved process's start time: the attempt id. It is mandatory because without it a\nreused pid cannot be told from the process the proof named.",
               "format": "date-time",
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             },
             "why": {
+              "description": "Why the scan proved it. This is evidence, never the killability test: killability is\nthe variant of [`ProofState`] the record sits in.",
               "type": "string"
             }
           },
@@ -4923,7 +4970,8 @@
             "host",
             "pid",
             "why",
-            "since"
+            "since",
+            "started"
           ],
           "type": "object"
         },
@@ -5037,6 +5085,34 @@
               "type": "object"
             }
           ]
+        },
+        "ProcProof": {
+          "description": "One process attempt's proof state. `Unproved` is stored too: its `last_started` and the\nrecord's `at` are what refuse a late proof or clear of the attempt that just ended.",
+          "properties": {
+            "at": {
+              "description": "The newest event time the state machine accepted for this record.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "host": {
+              "type": "string"
+            },
+            "pid": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "state": {
+              "$ref": "#/$defs/ProofState"
+            }
+          },
+          "required": [
+            "host",
+            "pid",
+            "at",
+            "state"
+          ],
+          "type": "object"
         },
         "ProcessHog": {
           "additionalProperties": false,
@@ -5205,6 +5281,101 @@
             "ts"
           ],
           "type": "object"
+        },
+        "ProofState": {
+          "description": "The state, with each state's data on that state. `Orphan` is killable proof;\n`ReportOnly` is the same scan visibility for a stray in a live tree and never permits a\nkill. `Kept` and `Service` are live claims that win over a scan proof of the same process.",
+          "oneOf": [
+            {
+              "properties": {
+                "data": {
+                  "properties": {
+                    "last_started": {
+                      "description": "The attempt that ended, when it was known.",
+                      "format": "date-time",
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "type": "object"
+                },
+                "kind": {
+                  "const": "unproved",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/Orphan"
+                },
+                "kind": {
+                  "const": "orphan",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/Orphan"
+                },
+                "kind": {
+                  "const": "report_only",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/Kept"
+                },
+                "kind": {
+                  "const": "kept",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/Service"
+                },
+                "kind": {
+                  "const": "service",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "data"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "Queued": {
           "description": "A `spawn.queued` not yet answered by `spawn.unqueued`.",
@@ -6114,12 +6285,9 @@
               "type": "string"
             },
             "started": {
-              "description": "The process's start time: `service_of` matches on it so a reused pid is not\ncovered.",
+              "description": "The process's start time: the record dies with the process it named.",
               "format": "date-time",
-              "type": [
-                "string",
-                "null"
-              ]
+              "type": "string"
             },
             "unit": {
               "description": "The unit or label that owns it.",
@@ -6130,6 +6298,7 @@
             "host",
             "pid",
             "unit",
+            "started",
             "since"
           ],
           "type": "object"
@@ -7180,6 +7349,14 @@
               "minimum": 0,
               "type": "integer"
             },
+            "read_at": {
+              "description": "When the scan's process table read began. The pid list is legacy evidence with no\nper-pid start times; this conservative read time is its reuse bound. Absent only in\nrecords written before the field existed, which fail closed as kill proof.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "rss_kb": {
               "format": "uint64",
               "minimum": 0,
@@ -7440,14 +7617,6 @@
           "description": "The sessions `run --detach` jobs started in, keyed `<host>:<sid>` (#470): kept when the\ngroup's record clears, so a job that left its group and hides its environment is still\nits agent's; dropped on that agent's `agent.down`.",
           "type": "object"
         },
-        "kept": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Kept"
-          },
-          "default": {},
-          "description": "Processes an agent declared kept on purpose, keyed `<host>:<pid>`.",
-          "type": "object"
-        },
         "last": {
           "description": "Id of the last event folded in.",
           "type": [
@@ -7496,12 +7665,12 @@
           "description": "Merge requests by their `merge.requested` id, kept for 24 h.",
           "type": "object"
         },
-        "orphans": {
+        "proofs": {
           "additionalProperties": {
-            "$ref": "#/$defs/Orphan"
+            "$ref": "#/$defs/ProcProof"
           },
           "default": {},
-          "description": "Processes each host proved orphaned, keyed `<host>:<pid>`.",
+          "description": "Orphan proof and kill permission for process attempts, keyed `<host>:<pid>`. The\nrecord is one explicit state machine: scan proof (killable or report-only), keep or\nservice claim, or an `Unproved` tombstone that refuses a late event of its attempt.",
           "type": "object"
         },
         "prs": {
@@ -7598,14 +7767,6 @@
           },
           "default": {},
           "description": "Each agent's coordinator-rotation projection this incarnation. Events of an older\nsession or attempt are refused by `next_rotation`; a new `agent.up` resets to `Fresh`.",
-          "type": "object"
-        },
-        "services": {
-          "additionalProperties": {
-            "$ref": "#/$defs/Service"
-          },
-          "default": {},
-          "description": "Processes a service manager owns on each host, keyed `<host>:<pid>`.",
           "type": "object"
         },
         "signals": {

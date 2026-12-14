@@ -160,9 +160,11 @@ fn self_check_in(
         let Ok(pid) = pid.parse::<u32>() else {
             continue;
         };
-        let o = s.orphans.get(&x.subject);
+        let o = s.proof(h, pid).and_then(crate::state::ProcProof::orphan);
         // A stray in a live agent's tree carrying that agent's mark is expected, not a bug.
-        if o.is_some_and(|o| o.why == crate::scan::LIVE_WHY) {
+        if s.proof(h, pid)
+            .is_some_and(crate::state::ProcProof::report_only)
+        {
             continue;
         }
         // The marker may sit on the process or on any ancestor — attribution covers the
@@ -172,7 +174,7 @@ fn self_check_in(
         for _ in 0..512 {
             let Some(cur) = at else { break };
             let started = if cur == pid {
-                o.and_then(|o| o.started)
+                o.map(|o| o.started)
             } else {
                 procs.0.get(&cur).and_then(|p| p.started)
             };
@@ -717,27 +719,81 @@ fn told(s: &State, id: &str) -> String {
     escalate(s, id).map_or_else(|| "; nobody to tell".to_string(), |t| format!("; {t} told"))
 }
 
-/// Whether the live process is the one an orphan proof recorded: its start time is the
-/// recorded one (to the second `ps` reports), so a pid reused since the scan is never killed on
-/// that proof (#506). No recorded start claims nothing; an unreadable live start fails closed.
-pub fn same_start(recorded: Option<DateTime<Utc>>, live: Option<DateTime<Utc>>) -> bool {
-    match (recorded, live) {
-        (None, _) => true,
-        (Some(_), None) => false,
-        (Some(r), Some(l)) => (r - l).num_seconds().abs() <= 1,
+/// What proves one pid killable at scan time. `Worktree` group records are the legacy
+/// cwd-backed proof and carry no process start; a `proc.orphaned` record is the explicit
+/// proof state and is re-checked against the live attempt by `proof::may_kill` before a
+/// signal. `dir` is absent when the proof recorded no cwd: only the legacy proof fails its
+/// cwd re-check closed there rather than treating `/` as proof.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Killable {
+    pub dir: Option<String>,
+    pub scan_proof: Option<crate::state::ProcProof>,
+    /// The legacy worktree-group evidence's conservative process-table read time. It carries
+    /// no start time, so a live process started after it cannot be proved the scan's process.
+    pub evidence_at: Option<DateTime<Utc>>,
+}
+
+/// Whether the live process is the attempt a kill proof names. A `proc.orphaned` record is
+/// permission only through `may_kill`. A worktree group's pid list carries no start time, so
+/// its legacy proof is bounded by the scan's process-table read time instead: a pid reused
+/// after that scan started later than the evidence and is not its process.
+pub fn proof_attempt(proof: &Killable, live_started: Option<DateTime<Utc>>) -> bool {
+    match (&proof.scan_proof, proof.evidence_at) {
+        (Some(p), _) => crate::proof::may_kill(Some(p), live_started).is_ok(),
+        (None, Some(at)) => crate::proof::legacy_scan_attempt(at, live_started),
+        (None, None) => false,
     }
 }
 
-/// Pids on `host` that doctor proves orphaned, with the directory each runs in. A repo's main
-/// checkout is never included: its processes may be the human's. The host's own `proc.orphaned`
-/// proofs — a reparented tool whose device is gone, a lock whose recorded owner died — count
-/// the same: their `cwd`, when the platform reports one, is the directory to check.
+/// Whether the live cwd still satisfies a killable proof's cwd evidence. A legacy
+/// worktree-group proof is cwd-backed and its directory is mandatory; an explicit scan
+/// proof recorded without one is not cwd-backed, so its process-attempt identity alone is
+/// the permission `may_kill` re-checks.
+pub fn proof_cwd_matches(proof: &Killable, cwd: Option<&str>) -> bool {
+    if let Some(o) = proof
+        .scan_proof
+        .as_ref()
+        .and_then(crate::state::ProcProof::killable_orphan)
+    {
+        return o
+            .cwd
+            .as_deref()
+            .is_none_or(|dir| cwd.is_some_and(|cwd| crate::scan::inside(cwd, dir)));
+    }
+    proof
+        .dir
+        .as_deref()
+        .is_some_and(|dir| cwd.is_some_and(|cwd| crate::scan::inside(cwd, dir)))
+}
+
+/// Whether the legacy cwd-backed worktree-group proof may act on a pid whose `<host>:<pid>`
+/// key also has an explicit proof record. No record is the legacy case; every record goes
+/// through `may_kill`, except that a keep which no longer holds is not a veto. `live_started`
+/// is the process-table start when the caller has one, or the record's own start when doctor
+/// is only deciding which records may name the pid.
+pub fn legacy_proof_permits(
+    s: &State,
+    host: &str,
+    pid: u32,
+    live_started: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> bool {
+    match s.proof(host, pid) {
+        None => true,
+        Some(p) if p.kept().is_some_and(|k| !s.keep_live(k, now)) => true,
+        Some(p) => crate::proof::may_kill(Some(p), live_started).is_ok(),
+    }
+}
+
+/// Pids on `host` that doctor proves orphaned. A repo's main checkout is never included:
+/// its processes may be the human's. The host's own `proc.orphaned` proofs — a reparented
+/// tool whose device is gone, a lock whose recorded owner died — count the same.
 pub fn killable(
     s: &State,
     now: DateTime<Utc>,
     host: &str,
-) -> std::collections::BTreeMap<u32, String> {
-    let mut out: std::collections::BTreeMap<u32, String> = findings(s, now)
+) -> std::collections::BTreeMap<u32, Killable> {
+    let mut out: std::collections::BTreeMap<u32, Killable> = findings(s, now)
         .iter()
         .filter(|f| {
             f.kind == "orphan"
@@ -748,35 +804,61 @@ pub fn killable(
         })
         .filter_map(|f| s.worktree_procs.get(&f.subject))
         .filter(|p| p.procs.host == host)
-        .flat_map(|p| p.procs.pids.iter().map(|&pid| (pid, p.procs.path.clone())))
-        .filter(|(pid, _)| !kept_pid(s, host, *pid, now))
+        .flat_map(|p| {
+            p.procs
+                .pids
+                .iter()
+                .map(|&pid| (pid, p.procs.path.clone(), p.procs.read_at))
+        })
+        .filter(|(_, _, evidence_at)| evidence_at.is_some())
+        .filter(|(pid, _, _)| !kept_pid(s, host, *pid, now))
+        .filter(|(pid, _, _)| {
+            let started = s
+                .proof(host, *pid)
+                .and_then(crate::state::ProcProof::started);
+            legacy_proof_permits(s, host, *pid, started, now)
+        })
+        .map(|(pid, dir, evidence_at)| {
+            (
+                pid,
+                Killable {
+                    dir: Some(dir),
+                    scan_proof: None,
+                    evidence_at,
+                },
+            )
+        })
         .collect();
-    for o in s.orphans.values().filter(|o| {
-        o.host == host
-            && o.why != crate::scan::LIVE_WHY
-            && !s.services.contains_key(&format!("{host}:{}", o.pid))
-            && !covered_by_keep(s, o, now)
-    }) {
-        out.insert(o.pid, o.cwd.clone().unwrap_or_else(|| "/".into()));
+    // Doctor has no live process table. This still goes through the one permission check,
+    // evaluated at the attempt the proof recorded; `kill` evaluates it again against the
+    // live process before signalling.
+    for p in s
+        .proof_records()
+        .filter(|p| p.host == host && crate::proof::may_kill(Some(*p), p.started()).is_ok())
+    {
+        let Some(o) = p.killable_orphan() else {
+            continue;
+        };
+        out.entry(o.pid)
+            .and_modify(|k| {
+                k.scan_proof = Some(p.clone());
+                if k.dir.is_none() {
+                    k.dir = o.cwd.clone();
+                }
+            })
+            .or_insert_with(|| Killable {
+                dir: o.cwd.clone(),
+                scan_proof: Some(p.clone()),
+                evidence_at: None,
+            });
     }
     out
-}
-
-/// A live keep on the proved pid itself (same start) answers the record — the host's
-/// scan clears a covered descendant's record, so neither a finding nor a kill proof is
-/// drawn meanwhile. Doctor has no process table: a descendant cover needs real
-/// parentage, which only the scan can prove — anything else inside the kept tree keeps
-/// proving.
-fn covered_by_keep(s: &State, o: &crate::state::Orphan, now: DateTime<Utc>) -> bool {
-    s.keep_of(&o.host, o.pid, o.started, now).is_some()
 }
 
 /// A keep on `<host>:<pid>` that still holds — the pid's own start is not checked here:
 /// callers with no process table accept the small window a reused pid opens.
 fn kept_pid(s: &State, host: &str, pid: u32, now: DateTime<Utc>) -> bool {
-    s.kept
-        .get(&format!("{host}:{pid}"))
-        .is_some_and(|k| s.keep_live(k, now))
+    s.keep(host, pid).is_some_and(|k| s.keep_live(k, now))
 }
 
 /// Pids on `host` a `proc.hung` report names, with when it was first found hung: a live
@@ -1015,6 +1097,12 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
                 .pids
                 .iter()
                 .filter(|pid| !kept_pid(s, &p.host, **pid, now))
+                .filter(|pid| {
+                    let started = s
+                        .proof(&p.host, **pid)
+                        .and_then(crate::state::ProcProof::started);
+                    legacy_proof_permits(s, &p.host, **pid, started, now)
+                })
                 .map(u32::to_string)
                 .collect();
             let kill = if pids.is_empty() {
@@ -1044,13 +1132,11 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             ));
         }
     }
-    for (key, o) in &s.orphans {
-        if covered_by_keep(s, o, now) || s.services.contains_key(key) {
-            continue;
-        }
+    for (p, o) in s.orphan_proofs() {
+        let key = format!("{}:{}", o.host, o.pid);
         // A stray in a live agent's tree is reported, not killable: nobody's `kill` should
         // reach into a worktree an agent still runs.
-        let how = if o.why == crate::scan::LIVE_WHY {
+        let how = if p.report_only() {
             format!("reparented {}, {}", o.pid, o.why)
         } else {
             format!(
@@ -1058,9 +1144,9 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
                 o.pid, o.why, o.pid
             )
         };
-        out.push(finding("orphan", key.clone(), how));
+        out.push(finding("orphan", key, how));
     }
-    for (key, k) in &s.kept {
+    for k in s.kepts() {
         // The pid check is the watch's and `proc`'s — doctor has no process table; a
         // keep that no longer holds (`until` past, or a down owner with none) is no
         // finding.
@@ -1074,12 +1160,12 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         if let Some(u) = k.until {
             detail += &format!(", until {}", crate::ui::at(now, u));
         }
-        out.push(finding("kept", key.clone(), detail));
+        out.push(finding("kept", format!("{}:{}", k.host, k.pid), detail));
     }
-    for (key, v) in &s.services {
+    for v in s.services() {
         out.push(finding(
             "kept",
-            key.clone(),
+            format!("{}:{}", v.host, v.pid),
             format!("kept {}, service {}", v.pid, v.unit),
         ));
     }
@@ -1108,9 +1194,9 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             detail += &format!("; stopped: {stopped}");
         } else if d.procs as usize == d.pids.len()
             && d.pids.iter().all(|pid| {
-                s.orphans
-                    .get(&format!("{}:{pid}", d.host))
-                    .is_some_and(|o| o.why != crate::scan::LIVE_WHY && !covered_by_keep(s, o, now))
+                s.proof(&d.host, *pid)
+                    .and_then(crate::state::ProcProof::killable_orphan)
+                    .is_some()
             })
             && !d.pids.is_empty()
         {
@@ -1500,6 +1586,54 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
 
 #[cfg(test)]
 mod tests {
+    /// `kill`'s attempt check: an explicit proof only through `may_kill`, legacy group
+    /// evidence only for a process started by its table read, and neither refuses.
+    #[test]
+    fn a_kill_proof_names_only_its_own_process_attempt() {
+        use super::*;
+        use crate::proof::{ProofWrite, write};
+        let t0: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        let later = Some(t0 + chrono::Duration::seconds(1));
+        let scan = |why: &str| {
+            write(
+                "h",
+                42,
+                None,
+                ProofWrite::Scan {
+                    started: Some(t0),
+                    cwd: None,
+                    why: Some(why.into()),
+                    since: None,
+                    at: t0,
+                },
+            )
+        };
+        let proof = |scan_proof, evidence_at| Killable {
+            dir: None,
+            scan_proof,
+            evidence_at,
+        };
+        let orphan = proof(scan("worktree gone"), None);
+        assert!(proof_attempt(&orphan, Some(t0)));
+        assert!(!proof_attempt(&orphan, later), "reused pid");
+        assert!(!proof_attempt(&orphan, None), "unreadable start");
+        let stray = proof(scan(crate::scan::LIVE_WHY), Some(t0));
+        assert!(
+            !proof_attempt(&stray, Some(t0)),
+            "a report-only proof is not widened by group evidence"
+        );
+        let group = proof(None, Some(t0));
+        assert!(proof_attempt(&group, Some(t0)));
+        assert!(
+            !proof_attempt(&group, later),
+            "started after the group's scan"
+        );
+        assert!(
+            !proof_attempt(&proof(None, None), Some(t0)),
+            "no evidence time"
+        );
+    }
+
     /// #458: a failed coordinator rotation is one `rotate` finding naming why.
     #[test]
     fn a_failed_rotation_is_one_finding() {
@@ -2465,6 +2599,7 @@ mod tests {
                 names: vec!["bun".into(), "postgres".into()],
                 pids: vec![41, 42],
                 orphaned,
+                read_at: Some(now),
             },
             ts: now,
         };
@@ -2478,16 +2613,58 @@ mod tests {
             vec![("orphan", "h:/w/gone"), ("forgotten", "h:/w/old")]
         );
         assert!(f[0].detail.ends_with("kill 41 42"), "{}", f[0].detail);
+        // Explicit proof state vetoes the legacy group proof in the kill line too:
+        // a service-owned pid and a report-only stray are not advertised to `kill`.
+        s.worktree_procs
+            .get_mut(&worktree_key("h", "/w/gone"))
+            .unwrap()
+            .procs
+            .pids
+            .push(43);
+        s.insert_test_service(crate::state::Service {
+            host: "h".into(),
+            pid: 41,
+            unit: "example.service".into(),
+            started: now,
+            since: now,
+        });
+        s.insert_test_report_only_orphan(crate::state::Orphan {
+            host: "h".into(),
+            pid: 42,
+            cwd: Some("/w/gone".into()),
+            why: crate::scan::LIVE_WHY.into(),
+            since: now,
+            started: now,
+        });
+        s.insert_test_orphan(crate::state::Orphan {
+            host: "h".into(),
+            pid: 43,
+            cwd: Some("/w/gone".into()),
+            why: "worktree gone".into(),
+            since: now,
+            started: now,
+        });
+        let f = findings(&s, now);
+        let orphan = f
+            .iter()
+            .find(|f| f.kind == "orphan" && f.subject == "h:/w/gone")
+            .unwrap();
+        assert!(orphan.detail.ends_with(": kill 43"), "{}", orphan.detail);
+        let forgotten = f
+            .iter()
+            .find(|f| f.kind == "forgotten" && f.subject == "h:/w/old")
+            .unwrap();
         assert!(
-            f[1].detail
+            forgotten
+                .detail
                 .contains("still runs 2 processes (bun, postgres), 300 MB"),
             "{}",
-            f[1].detail
+            forgotten.detail
         );
         assert!(
-            !f[1].detail.contains("remove it"),
+            !forgotten.detail.contains("remove it"),
             "stop what runs first: {}",
-            f[1].detail
+            forgotten.detail
         );
     }
 
@@ -2510,6 +2687,7 @@ mod tests {
                 names: vec!["bun".into()],
                 pids,
                 orphaned,
+                read_at: Some(now),
             },
             ts: now,
         };
@@ -2529,6 +2707,136 @@ mod tests {
         assert_eq!(
             killable(&s, now, "h").keys().copied().collect::<Vec<_>>(),
             vec![41]
+        );
+    }
+
+    #[test]
+    fn a_group_pid_with_a_claim_or_scan_state_is_not_legacy_killable() {
+        // The worktree group's pid list is legacy cwd-backed proof. Once the same key's
+        // explicit proof state says report-only, kept or service, that state machine answer
+        // wins and the legacy proof no longer permits a signal.
+        use crate::event::WorktreeProcs;
+        use crate::state::Procs;
+        let now = Utc::now();
+        let started = now - Duration::minutes(5);
+        let mut s = State::default();
+        s.worktree_procs.insert(
+            worktree_key("h", "/w/gone"),
+            Procs {
+                procs: WorktreeProcs {
+                    host: "h".into(),
+                    path: "/w/gone".into(),
+                    procs: 5,
+                    rss_kb: 1024,
+                    cpu_pct: 0,
+                    names: vec!["server".into()],
+                    pids: vec![41, 42, 43, 44, 45],
+                    orphaned: true,
+                    read_at: Some(now),
+                },
+                ts: now,
+            },
+        );
+        s.insert_test_service(crate::state::Service {
+            host: "h".into(),
+            pid: 42,
+            unit: "example.service".into(),
+            started,
+            since: now,
+        });
+        s.insert_test_report_only_orphan(crate::state::Orphan {
+            host: "h".into(),
+            pid: 43,
+            cwd: Some("/w/live".into()),
+            why: crate::scan::LIVE_WHY.into(),
+            since: now,
+            started,
+        });
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 44,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "review server".into(),
+            until: Some(now + Duration::hours(1)),
+            started,
+            cwd: None,
+            since: now,
+        });
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 45,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "finished review server".into(),
+            until: Some(now - Duration::minutes(1)),
+            started,
+            cwd: None,
+            since: now - Duration::minutes(2),
+        });
+        let found = killable(&s, now, "h");
+        assert_eq!(
+            found.keys().copied().collect::<Vec<_>>(),
+            vec![41, 45],
+            "only the pid with no contradicting proof state keeps legacy proof"
+        );
+        assert_eq!(
+            found[&41].evidence_at,
+            Some(now),
+            "the conservative process-table read time is the legacy proof's attempt bound"
+        );
+        s.worktree_procs
+            .get_mut(&worktree_key("h", "/w/gone"))
+            .unwrap()
+            .procs
+            .read_at = None;
+        assert!(
+            killable(&s, now, "h").is_empty(),
+            "legacy evidence from before read_at existed fails closed"
+        );
+    }
+
+    #[test]
+    fn a_cwdless_scan_proof_is_not_cwd_backed_but_a_group_proof_is() {
+        let at = Utc::now();
+        let orphan = crate::state::ProcProof {
+            host: "h".into(),
+            pid: 42,
+            at,
+            state: crate::proof::ProofState::Orphan(crate::proof::Orphan {
+                host: "h".into(),
+                pid: 42,
+                cwd: None,
+                why: "device gone".into(),
+                since: at,
+                started: at,
+            }),
+        };
+        let scan = Killable {
+            dir: None,
+            scan_proof: Some(orphan),
+            evidence_at: None,
+        };
+        assert!(proof_cwd_matches(&scan, None));
+        let merged = Killable {
+            dir: Some("/w/gone".into()),
+            scan_proof: scan.scan_proof.clone(),
+            evidence_at: Some(at),
+        };
+        assert!(
+            proof_cwd_matches(&merged, Some("/elsewhere")),
+            "the explicit proof's missing cwd, not the legacy group's directory, is its evidence"
+        );
+        let legacy = Killable {
+            dir: Some("/w/gone".into()),
+            scan_proof: None,
+            evidence_at: Some(at),
+        };
+        assert!(proof_cwd_matches(&legacy, Some("/w/gone/server")));
+        assert!(!proof_cwd_matches(&legacy, Some("/elsewhere")));
+        assert!(
+            !proof_cwd_matches(&legacy, None),
+            "cwd-backed legacy proof cannot act where the live cwd is unreadable"
         );
     }
 
@@ -2553,6 +2861,7 @@ mod tests {
                     names: vec!["server".into()],
                     pids: vec![77],
                     orphaned: false,
+                    read_at: Some(now),
                 },
                 ts: now,
             },
@@ -2595,7 +2904,9 @@ mod tests {
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("forgotten", "h:/w/fresh")], "{f:#?}");
         assert_eq!(
-            killable(&s, now, "h").get(&77).map(String::as_str),
+            killable(&s, now, "h")
+                .get(&77)
+                .and_then(|k| k.dir.as_deref()),
             Some("/w/fresh")
         );
         assert!(
@@ -2805,17 +3116,14 @@ mod tests {
             },
         );
         for pid in [100, 101] {
-            s.orphans.insert(
-                format!("h:{pid}"),
-                crate::state::Orphan {
-                    host: "h".into(),
-                    pid,
-                    cwd: Some("/w/gone".into()),
-                    why: "worktree gone".into(),
-                    since: now,
-                    started: None,
-                },
-            );
+            s.insert_test_orphan(crate::state::Orphan {
+                host: "h".into(),
+                pid,
+                cwd: Some("/w/gone".into()),
+                why: "worktree gone".into(),
+                since: now,
+                started: now,
+            });
         }
         let f = findings(&s, now);
         let hog = f.iter().find(|f| f.kind == "hog").expect("hog finding");
@@ -2838,7 +3146,8 @@ mod tests {
         );
         s.hogs.get_mut("h:100").unwrap().hog.procs = 2;
 
-        s.orphans.get_mut("h:101").unwrap().why = crate::scan::LIVE_WHY.into();
+        s.make_test_orphan_report_only("h", 101);
+        s.test_orphan_mut("h", 101).unwrap().why = crate::scan::LIVE_WHY.into();
         let f = findings(&s, now);
         let hog = f.iter().find(|f| f.kind == "hog").expect("hog finding");
         assert!(
@@ -2847,7 +3156,7 @@ mod tests {
             "a stray in a live worktree is no kill proof: {}",
             hog.detail
         );
-        s.orphans.get_mut("h:101").unwrap().why = "worktree gone".into();
+        s.test_orphan_mut("h", 101).unwrap().why = "worktree gone".into();
 
         s.hogs.get_mut("h:100").unwrap().hog.cpu_pct = None;
         s.hogs.get_mut("h:100").unwrap().hog.stopped = Some("TERM 100, 101".into());
@@ -2874,20 +3183,17 @@ mod tests {
     fn a_kept_process_is_shown_with_its_reason_and_no_kill_hint() {
         let mut s = State::default();
         let now = Utc::now();
-        s.kept.insert(
-            "h:55".into(),
-            crate::state::Kept {
-                host: "h".into(),
-                pid: 55,
-                agent: "agent:h/s/a".into(),
-                by: "agent:h/s/a".into(),
-                why: "serving the review build".into(),
-                until: Some(now + Duration::hours(2)),
-                started: now - Duration::minutes(5),
-                cwd: None,
-                since: now - Duration::minutes(5),
-            },
-        );
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 55,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "serving the review build".into(),
+            until: Some(now + Duration::hours(2)),
+            started: now - Duration::minutes(5),
+            cwd: None,
+            since: now - Duration::minutes(5),
+        });
         let f = findings(&s, now);
         let kept = f.iter().find(|f| f.kind == "kept").expect("kept finding");
         assert_eq!(kept.subject, "h:55");
@@ -2899,57 +3205,25 @@ mod tests {
             kept.detail
         );
         // a keep written by the reportee's lead says so
-        s.kept.get_mut("h:55").unwrap().by = "agent:h/s/lead".into();
+        s.test_keep_mut("h", 55).unwrap().by = "agent:h/s/lead".into();
         let f = findings(&s, now);
         let kept = f.iter().find(|f| f.kind == "kept").unwrap();
         assert!(kept.detail.contains("agent:h/s/lead"), "{}", kept.detail);
         // an expired keep is no finding
-        s.kept.get_mut("h:55").unwrap().until = Some(now - Duration::minutes(1));
+        s.test_keep_mut("h", 55).unwrap().until = Some(now - Duration::minutes(1));
         assert!(findings(&s, now).iter().all(|f| f.kind != "kept"));
         // kept pids are never killable proof
         assert!(killable(&s, now, "h").is_empty());
         // a keep with no `until` holds while its owner is up
-        s.kept.get_mut("h:55").unwrap().until = None;
+        s.test_keep_mut("h", 55).unwrap().until = None;
         assert!(findings(&s, now).iter().all(|f| f.kind != "kept"));
         s.agents.insert(
             "agent:h/s/a".into(),
             agent(AgentState::Idle, now - Duration::minutes(10), "/w", 0, 0),
         );
         assert!(findings(&s, now).iter().any(|f| f.kind == "kept"));
-        // a proof of the very process the keep named (same start) draws no finding and no
-        // killable pid; a proof of a reused pid still does
-        s.orphans.insert(
-            "h:55".into(),
-            crate::state::Orphan {
-                host: "h".into(),
-                pid: 55,
-                cwd: Some("/w".into()),
-                why: "worktree retired".into(),
-                since: now,
-                started: Some(now - Duration::minutes(5)),
-            },
-        );
-        let f = findings(&s, now);
-        assert!(f.iter().all(|f| f.kind != "orphan"), "{f:?}");
-        assert!(killable(&s, now, "h").is_empty());
-        s.orphans.get_mut("h:55").unwrap().started = Some(now - Duration::minutes(6));
-        assert!(findings(&s, now).iter().any(|f| f.kind == "orphan"));
-        assert!(killable(&s, now, "h").contains_key(&55));
-    }
-
-    #[test]
-    fn a_pid_reused_since_the_proof_is_not_the_proven_process() {
-        let t = Utc::now();
-        assert!(same_start(
-            Some(t),
-            Some(t + chrono::Duration::milliseconds(800))
-        ));
-        assert!(
-            !same_start(Some(t), Some(t + chrono::Duration::seconds(30))),
-            "reused"
-        );
-        assert!(!same_start(Some(t), None), "unreadable fails closed");
-        assert!(same_start(None, None), "no recorded start, no claim");
+        // A scan proof of the same attempt cannot sit beside the keep: the proof state
+        // machine makes that overlap impossible (the reducer tests cover the race).
     }
 
     #[test]
@@ -2963,20 +3237,6 @@ mod tests {
             "agent:h/s/gate".into(),
             agent(AgentState::Working, t0, "/repo", 0, 0),
         );
-        s.kept.insert(
-            "h:60".into(),
-            crate::state::Kept {
-                host: "h".into(),
-                pid: 60,
-                agent: "agent:h/s/gate".into(),
-                by: "agent:h/s/gate".into(),
-                why: "release-gate demo backend".into(),
-                until: None,
-                started: t0,
-                cwd: Some("/repo".into()),
-                since: t0,
-            },
-        );
         // proofs folded before the keep covered them: the kept pid itself, a descendant
         // inside its declared cwd tree, a stray that started before it, and one started
         // after it but not under the kept pid
@@ -2986,18 +3246,26 @@ mod tests {
             (70, "/repo/tmp", t0 - Duration::minutes(1)),
             (71, "/repo/also", t0 + Duration::minutes(2)),
         ] {
-            s.orphans.insert(
-                format!("h:{pid}"),
-                crate::state::Orphan {
-                    host: "h".into(),
-                    pid,
-                    cwd: Some(cwd.into()),
-                    why: "group leader dead".into(),
-                    since: now,
-                    started: Some(started),
-                },
-            );
+            s.insert_test_orphan(crate::state::Orphan {
+                host: "h".into(),
+                pid,
+                cwd: Some(cwd.into()),
+                why: "group leader dead".into(),
+                since: now,
+                started,
+            });
         }
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/gate".into(),
+            by: "agent:h/s/gate".into(),
+            why: "release-gate demo backend".into(),
+            until: None,
+            started: t0,
+            cwd: Some("/repo".into()),
+            since: t0,
+        });
         // doctor has no process table: only the kept pid's own record is answered here —
         // every stray inside the tree, before or after the keep, keeps proving until the
         // host's scan (real parentage) clears a covered descendant's record
@@ -3013,9 +3281,9 @@ mod tests {
             vec![61, 70, 71]
         );
         assert!(crate::ui::ps(&s, now, &Default::default()).contains("KEPT"));
-        // the host's scan spares what the keep truly covers and clears those records
-        s.orphans.remove("h:60");
-        s.orphans.remove("h:61");
+        // the host's scan spares what the keep truly covers and clears the covered
+        // descendant's record; the kept pid itself was never both keep and orphan
+        s.remove_test_proof("h", 61);
         let f = findings(&s, now);
         let orphans = f
             .iter()
@@ -3045,17 +3313,14 @@ mod tests {
             (60, "/repo", t0),
             (61, "/repo/backend", t0 + Duration::minutes(1)),
         ] {
-            s.orphans.insert(
-                format!("h:{pid}"),
-                crate::state::Orphan {
-                    host: "h".into(),
-                    pid,
-                    cwd: Some(cwd.into()),
-                    why: "group leader dead".into(),
-                    since: now,
-                    started: Some(started),
-                },
-            );
+            s.insert_test_orphan(crate::state::Orphan {
+                host: "h".into(),
+                pid,
+                cwd: Some(cwd.into()),
+                why: "group leader dead".into(),
+                since: now,
+                started,
+            });
         }
         let f = findings(&s, now);
         let orphans = f
@@ -3081,17 +3346,14 @@ mod tests {
             "agent:h/s/r-1".into(),
             agent(AgentState::Working, now - Duration::minutes(30), "/w", 0, 0),
         );
-        s.orphans.insert(
-            "h:42".into(),
-            crate::state::Orphan {
-                host: "h".into(),
-                pid: 42,
-                cwd: Some("/tmp".into()),
-                why: "worktree gone".into(),
-                since: now,
-                started: Some(now - Duration::minutes(5)),
-            },
-        );
+        s.insert_test_orphan(crate::state::Orphan {
+            host: "h".into(),
+            pid: 42,
+            cwd: Some("/tmp".into()),
+            why: "worktree gone".into(),
+            since: now,
+            started: now - Duration::minutes(5),
+        });
         let env = |pid: u32| {
             (pid == 42).then_some(crate::scan::Marks {
                 agent: Some("agent:h/s/r-1".into()),
@@ -3161,28 +3423,22 @@ mod tests {
                 "reparented 42, worktree gone — kill: agent-fleet kill 42".into(),
             ),
         ];
-        s.orphans.insert(
-            "h:43".into(),
-            crate::state::Orphan {
-                host: "h".into(),
-                pid: 43,
-                cwd: Some("/w".into()),
-                why: crate::scan::LIVE_WHY.into(),
-                since: now,
-                started: Some(now - Duration::minutes(5)),
-            },
-        );
-        s.orphans.insert(
-            "other:42".into(),
-            crate::state::Orphan {
-                host: "other".into(),
-                pid: 42,
-                cwd: None,
-                why: "worktree gone".into(),
-                since: now,
-                started: None,
-            },
-        );
+        s.insert_test_report_only_orphan(crate::state::Orphan {
+            host: "h".into(),
+            pid: 43,
+            cwd: Some("/w".into()),
+            why: crate::scan::LIVE_WHY.into(),
+            since: now,
+            started: now - Duration::minutes(5),
+        });
+        s.insert_test_orphan(crate::state::Orphan {
+            host: "other".into(),
+            pid: 42,
+            cwd: None,
+            why: "worktree gone".into(),
+            since: now,
+            started: now,
+        });
         self_check_in(&s, "h", &mut f, &crate::scan::Procs::default(), &env);
         assert!(f.iter().all(|x| x.kind == "orphan"), "{f:?}");
     }
@@ -3191,16 +3447,13 @@ mod tests {
     fn a_service_owned_process_is_a_kept_finding_naming_its_unit() {
         let mut s = State::default();
         let now = Utc::now();
-        s.services.insert(
-            "h:100".into(),
-            crate::state::Service {
-                host: "h".into(),
-                pid: 100,
-                unit: "x.service".into(),
-                started: Some(now - Duration::minutes(5)),
-                since: now - Duration::minutes(5),
-            },
-        );
+        s.insert_test_service(crate::state::Service {
+            host: "h".into(),
+            pid: 100,
+            unit: "x.service".into(),
+            started: now - Duration::minutes(5),
+            since: now - Duration::minutes(5),
+        });
         let f = findings(&s, now);
         let kept = f.iter().find(|f| f.kind == "kept").expect("kept finding");
         assert_eq!(kept.subject, "h:100");
@@ -3208,22 +3461,8 @@ mod tests {
         assert!(!kept.detail.contains("agent-fleet kill"));
         // a service pid is never killable proof
         assert!(killable(&s, now, "h").is_empty());
-        // a stale orphan record under the service report draws no finding and no
-        // killable pid, until the host's scan clears it
-        s.orphans.insert(
-            "h:100".into(),
-            crate::state::Orphan {
-                host: "h".into(),
-                pid: 100,
-                cwd: Some("/w".into()),
-                why: "worktree retired".into(),
-                since: now - Duration::minutes(10),
-                started: None,
-            },
-        );
-        let f = findings(&s, now);
-        assert!(f.iter().all(|f| f.kind != "orphan"), "{f:?}");
-        assert!(killable(&s, now, "h").is_empty());
+        // A scan proof cannot sit beside the service claim: one proof state names the
+        // process attempt.
     }
 
     #[test]

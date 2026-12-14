@@ -788,11 +788,28 @@ pub struct Plan<'a> {
     /// per-uid scratch dir — each removed after the tree is gone, and only while no path the
     /// name could encode still exists.
     pub transcripts: &'a [PathBuf],
+    /// Keeps or other outside proof a process stop must honor. `None` disables the stop:
+    /// use it only where no stop may happen.
+    pub protect: Option<Box<crate::scan::Protect<'a>>>,
 }
 
 /// No PR is known merged: unpushed commits keep an extra tree.
 pub fn none_merged(_: &str) -> bool {
     false
+}
+
+/// A retire's stop-time protection read. When an agent itself retires, its own keeps end with
+/// the retire, so only another agent's proof vetoes a signal; a tree cleanup that retires no
+/// agent passes `None`, and every keep vetoes.
+pub(crate) fn protect_for<'a>(
+    state: &'a crate::state::State,
+    host: &'a str,
+    retiring: Option<&'a str>,
+) -> Box<crate::scan::Protect<'a>> {
+    let retiring = retiring.unwrap_or("");
+    Box::new(move |table, pid| {
+        crate::scan::keep_protected_except(state, table, host, pid, chrono::Utc::now(), retiring)
+    })
 }
 
 /// The agent's own extra linked worktrees, beside the tree its spawn made (`own`): each linked
@@ -910,6 +927,7 @@ pub async fn sweep(
         merged,
         reviewer: false,
         transcripts: &[],
+        protect: None,
     };
     let mut clean = Clean::default();
     for x in &found {
@@ -1257,7 +1275,8 @@ pub async fn finish(
     let left = crate::scan::wait_free(tree, LINGER).await;
     if !left.is_empty() {
         let mut stop_err = String::new();
-        if let Some(procs) = crate::scan::table_wait().await
+        if let Some(protect) = plan.protect.as_deref()
+            && let Some(procs) = crate::scan::table_wait().await
             && let (own, _) = crate::scan::occupants(
                 &procs,
                 wt,
@@ -1265,7 +1284,7 @@ pub async fn finish(
             )
             && !own.is_empty()
         {
-            match crate::scan::stop(&own, wt, crate::scan::GRACE).await {
+            match crate::scan::stop_guarded(&own, wt, crate::scan::GRACE, protect).await {
                 Ok(line) => clean.stopped = line,
                 Err(e) => stop_err = e,
             }
@@ -1355,6 +1374,12 @@ async fn stop_detached_in(
 ) -> Vec<String> {
     let mut notes = Vec::new();
     let mut stopped: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    // The retiring agent's own keeps end with the retire, so they are no veto here. Another
+    // agent's cover — proved, or undecidable while the covered cwd is unreadable — is.
+    let protect = |table: &crate::scan::Procs, pid: u32| {
+        let at = chrono::Utc::now();
+        crate::scan::keep_protected_except(state, table, host, pid, at, agent)
+    };
     for d in state
         .detached
         .values()
@@ -1369,7 +1394,8 @@ async fn stop_detached_in(
             ));
             continue;
         }
-        match crate::scan::stop_group(d.pid, d.started, crate::scan::GRACE).await {
+        match crate::scan::stop_group_guarded(d.pid, d.started, crate::scan::GRACE, &protect).await
+        {
             Ok(how) => {
                 stopped.insert(d.pid);
                 notes.push(how);
@@ -1393,7 +1419,7 @@ async fn stop_detached_in(
         })
         .collect();
     if !rest.is_empty() {
-        match crate::scan::stop_identified(&rest, crate::scan::GRACE).await {
+        match crate::scan::stop_identified_guarded(&rest, crate::scan::GRACE, &protect).await {
             Ok(line) => notes.push(line),
             Err(e) => notes.push(e),
         }
@@ -1621,6 +1647,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         merged: &merged,
         reviewer: crate::review::made(sp),
         transcripts: &transcripts,
+        protect: Some(protect_for(h.state, h.host, Some(&sp.request.agent))),
     };
     // Locked, then read, all BEFORE the pane closes: a refusal leaves the agent up and starts no
     // host retire; the host's retire of the close that does follow waits on these locks and finds
@@ -2074,6 +2101,7 @@ async fn try_path(
             crate::transcripts::for_agent_here(c, maker.map(|s| s.request.profile.as_str()), &wt)
         })
         .unwrap_or_default();
+    let retiring = me;
     let plan = Plan {
         checkout: &repo,
         script: cfg.as_ref().and_then(|c| c.retire_script()),
@@ -2085,6 +2113,7 @@ async fn try_path(
         merged: &merged,
         reviewer,
         transcripts: &transcripts,
+        protect: Some(protect_for(h.state, h.host, retiring)),
     };
     let (outcome, clean) = match up {
         None => guarded(&plan, &wt, h.decide, WAIT).await?,
@@ -2836,6 +2865,7 @@ mod tests {
                 merged: &none_merged,
                 reviewer: false,
                 transcripts: &[],
+                protect: Some(Box::new(|_: &crate::scan::Procs, _: u32| false)),
             }
         }
         fn wt(&self) -> &str {
@@ -4165,6 +4195,63 @@ profile = "p"
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("the leftover outlived the retire");
+    }
+
+    /// The retire's stop honors the protection proof it is handed: another agent's live keep
+    /// is no leftover the retiring agent may take, so the stop refuses before any signal.
+    #[tokio::test]
+    async fn a_retire_never_stops_a_leftover_another_agents_keep_covers() {
+        let f = fx();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "(cd {} && exec sleep 60) </dev/null >/dev/null 2>&1 & echo $!",
+                f.wt.display()
+            ))
+            .output()
+            .unwrap();
+        let stray: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        let mut started = None;
+        for _ in 0..50 {
+            let procs = crate::scan::Procs::read();
+            if procs
+                .0
+                .get(&stray)
+                .is_some_and(|p| crate::scan::reparented(&procs, stray) && p.started.is_some())
+            {
+                started = procs.0.get(&stray).and_then(|p| p.started);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let started = started.expect("the leftover is reparented in the process table");
+        let now = chrono::Utc::now();
+        let mut state = crate::state::State::default();
+        state.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: stray,
+            agent: "agent:h/s/other".into(),
+            by: "agent:h/s/other".into(),
+            why: "review server".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started,
+            cwd: Some(f.wt().into()),
+            since: started,
+        });
+        let mut plan = no_hook(&f);
+        plan.protect = Some(protect_for(&state, "h", Some("agent:h/s/retiring")));
+        let (outcome, clean) = guarded(&plan, f.wt(), None, WAIT).await.unwrap();
+        assert!(
+            matches!(outcome, Outcome::Refused(_)),
+            "a covered process refuses the retire: {outcome:?}"
+        );
+        assert!(clean.stopped.is_empty(), "{clean:?}");
+        assert!(
+            crate::scan::alive(stray),
+            "the other agent's covered process was never signalled"
+        );
+        // cleanup: the test's own leftover, no longer protected here.
+        unsafe { libc::kill(stray as i32, libc::SIGKILL) };
     }
 
     #[tokio::test]

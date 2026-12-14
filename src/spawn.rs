@@ -1866,7 +1866,7 @@ async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
 /// uncommitted changes. Err carries the reason — the changes and how to decide, or the script's
 /// own words: a refusal is a finding, not a retry. `agent` names the closed agent in that text.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_retire(
+pub(crate) async fn run_retire<'a>(
     checkout: &Path,
     worktree: &str,
     retire: &str,
@@ -1876,6 +1876,7 @@ pub(crate) async fn run_retire(
     extra: &[PathBuf],
     reviewer: bool,
     transcripts: &[PathBuf],
+    protect: Option<Box<crate::scan::Protect<'a>>>,
 ) -> Result<()> {
     let patches = PathBuf::new(); // unused: no decision is made on a close
     let cmd = format!("agent-fleet retire {}", short(agent));
@@ -1890,6 +1891,7 @@ pub(crate) async fn run_retire(
         merged: &crate::retire::none_merged,
         reviewer,
         transcripts,
+        protect,
     };
     match crate::retire::guarded(&plan, worktree, None, crate::retire::HOST_WAIT).await? {
         (crate::retire::Outcome::Refused(why), _) => bail!("{why}"),
@@ -1911,7 +1913,7 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
     match cfg.retire_script() {
         Some(r) => {
             // No view, no proof: the caches, extra trees and claude leftovers stay (doctor
-            // names them once the view is back).
+            // names them once the view is back), and no process stop is proved safe.
             let view = host.view().ok();
             let (cache, extra, reviewer) = match &view {
                 Some(v) => (
@@ -1930,13 +1932,16 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                 ),
                 None => (Vec::new(), Vec::new(), false),
             };
-            let transcripts = view.map_or_else(Vec::new, |v| {
+            let transcripts = view.as_ref().map_or_else(Vec::new, |v| {
                 crate::transcripts::for_agent_here(
                     &cfg,
                     find_spawn(&v.state, agent).map(|s| s.request.profile.as_str()),
                     worktree,
                 )
             });
+            let protect = view
+                .as_ref()
+                .map(|v| crate::retire::protect_for(&v.state, &host.cfg.host, None));
             run_retire(
                 &checkout,
                 worktree,
@@ -1947,6 +1952,7 @@ pub(crate) async fn retire_in(host: &Host, repo: &str, worktree: &str, agent: &s
                 &extra,
                 reviewer,
                 &transcripts,
+                protect,
             )
             .await
         }
@@ -6361,6 +6367,7 @@ profile = "devin"
             &[],
             false,
             &[],
+            None,
         )
         .await
         .unwrap();
@@ -6385,6 +6392,7 @@ profile = "devin"
             &[],
             false,
             &[],
+            None,
         )
         .await
         .unwrap_err()
@@ -6400,6 +6408,7 @@ profile = "devin"
             &[],
             false,
             &[],
+            None,
         )
         .await
         .unwrap_err()

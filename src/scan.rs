@@ -234,15 +234,15 @@ pub(crate) fn is_terminal(procs: &Procs, p: &Proc) -> bool {
 ///
 /// An orphan is a process whose cwd was deleted together with its worktree: the cwd is in no
 /// worktree that exists, it lies in a directory that holds linked worktrees, and the worktree
-/// directory it names is gone from disk (`exists`). Orphan groups never mix with a live
-/// worktree's processes. A process in a deleted subdirectory of a live worktree belongs to that
-/// worktree; it is not an orphan. A process a service manager owns is the manager's, never a
+/// directory it names is gone from disk (`exists`; an error is unknown, never gone). Orphan
+/// groups never mix with a live worktree's processes. A process in a deleted subdirectory
+/// of a live worktree belongs to that worktree; it is not an orphan. A process a service manager owns is the manager's, never a
 /// worktree's: it joins no group at all.
 pub fn by_worktree(
     procs: &Procs,
     exclude: &HashSet<u32>,
     worktrees: &[(String, bool)],
-    exists: impl Fn(&str) -> bool,
+    exists: impl Fn(&str) -> Option<bool>,
 ) -> BTreeMap<String, Group> {
     let inside = |cwd: &str, dir: &str| cwd == dir || cwd.starts_with(&format!("{dir}/"));
     let homes: BTreeSet<&str> = worktrees
@@ -279,7 +279,7 @@ pub fn by_worktree(
         // The worktree's own directory, one level under its home.
         let rest = &cwd[home.len() + 1..];
         let root = format!("{home}/{}", rest.split('/').next().unwrap_or(rest));
-        if exists(&root) || worktrees.iter().any(|(w, _)| inside(w, &root)) {
+        if exists(&root) != Some(false) || worktrees.iter().any(|(w, _)| inside(w, &root)) {
             continue;
         }
         let g = out.entry(root).or_default();
@@ -672,6 +672,17 @@ pub struct Hold {
     pub cwd: Option<String>,
     pub scope: Option<String>,
     pub since: DateTime<Utc>,
+}
+
+/// Whether `pid` in `table` is still the process attempt `pinned` names: the exact start,
+/// readable, and not a zombie. `kill` checks it before TERM and again before KILL.
+pub fn same_attempt(table: &Procs, pid: u32, pinned: Option<DateTime<Utc>>) -> bool {
+    pinned.is_some_and(|s| {
+        table
+            .0
+            .get(&pid)
+            .is_some_and(|p| !p.zombie && p.started == Some(s))
+    })
 }
 
 pub fn alive(pid: u32) -> bool {
@@ -1470,6 +1481,159 @@ pub fn inside(cwd: &str, dir: &str) -> bool {
     cwd == dir || cwd.starts_with(&format!("{dir}/"))
 }
 
+/// Whether a live keep covers `pid` in this process table: the pid itself, or a descendant
+/// of the still-running process the keep named, inside that keep's cwd tree and started at
+/// or after it. Callers about to signal use the live table so a keep written after the last
+/// scan still vetoes the signal.
+pub fn keep_covers(
+    state: &crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+) -> bool {
+    let Some(p) = procs.0.get(&pid) else {
+        return false;
+    };
+    state
+        .covering_keep(
+            host,
+            pid,
+            p.started,
+            p.cwd.as_deref(),
+            |k| {
+                procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
+                    && procs.under_any(pid, &HashSet::from([k.pid]))
+            },
+            now,
+        )
+        .is_some()
+}
+
+/// Whether `pid` may be a keep-covered descendant whose cover cannot be proved because its
+/// own cwd is unreadable. Only a live keep whose process still runs the named attempt and
+/// whose descendant `pid` is — inside the time bound the cover declares — makes this true;
+/// callers about to prove or signal it fail closed.
+pub fn keep_cover_unknown(
+    state: &crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+) -> bool {
+    !keeps_cover_unknown_if(state, procs, host, pid, |k| state.keep_live(k, now)).is_empty()
+}
+
+fn keeps_cover_unknown_if<'a>(
+    state: &'a crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    live: impl Fn(&crate::state::Kept) -> bool,
+) -> Vec<&'a crate::state::Kept> {
+    let Some(p) = procs.0.get(&pid) else {
+        return Vec::new();
+    };
+    if p.cwd.is_some() {
+        return Vec::new();
+    }
+    let Some(started) = p.started else {
+        return Vec::new();
+    };
+    state
+        .kepts()
+        .filter(|k| {
+            k.host == host
+                && k.pid != pid
+                && k.cwd.is_some()
+                && live(k)
+                && started >= k.started
+                && procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
+                && procs.under_any(pid, &HashSet::from([k.pid]))
+        })
+        .collect()
+}
+
+/// The keep covering `pid` under the automation rule: an `until`-less keep lapsed only
+/// because its owner is down still blocks automatic proof or stop.
+fn covering_keeps_for_automation<'a>(
+    state: &'a crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+) -> Vec<&'a crate::state::Kept> {
+    let Some(p) = procs.0.get(&pid) else {
+        return Vec::new();
+    };
+    state.covering_keeps_for_automation(
+        host,
+        pid,
+        p.started,
+        p.cwd.as_deref(),
+        |k| {
+            procs.0.get(&k.pid).and_then(|x| x.started) == Some(k.started)
+                && procs.under_any(pid, &HashSet::from([k.pid]))
+        },
+        now,
+    )
+}
+
+/// `keep_covers` with the automation rule: an `until`-less keep lapsed only because its
+/// owner is down still blocks automatic proof or stop.
+pub fn keep_covers_for_automation(
+    state: &crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+) -> bool {
+    !covering_keeps_for_automation(state, procs, host, pid, now).is_empty()
+}
+
+/// The keep that may cover `pid`, with the automation liveness rule, when its unreadable
+/// cwd cannot disprove the cover.
+fn covering_keeps_unknown_for_automation<'a>(
+    state: &'a crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+) -> Vec<&'a crate::state::Kept> {
+    keeps_cover_unknown_if(state, procs, host, pid, |k| {
+        k.until.is_none() || state.keep_live(k, now)
+    })
+}
+
+/// `keep_cover_unknown` with the automation liveness rule.
+pub fn keep_cover_unknown_for_automation(
+    state: &crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+) -> bool {
+    !covering_keeps_unknown_for_automation(state, procs, host, pid, now).is_empty()
+}
+
+/// Whether a stop that ends `retiring`'s own keeps must still spare `pid` for another
+/// agent's cover — proved, or undecidable from an unreadable cwd.
+pub fn keep_protected_except(
+    state: &crate::state::State,
+    procs: &Procs,
+    host: &str,
+    pid: u32,
+    now: DateTime<Utc>,
+    retiring: &str,
+) -> bool {
+    covering_keeps_for_automation(state, procs, host, pid, now)
+        .iter()
+        .any(|k| k.agent != retiring)
+        || covering_keeps_unknown_for_automation(state, procs, host, pid, now)
+            .iter()
+            .any(|k| k.agent != retiring)
+}
+
 /// `dir` with its symlinks resolved, as a process's cwd is reported (macOS's `/var` is
 /// `/private/var`); as given when it cannot be resolved.
 pub fn real(dir: &str) -> String {
@@ -1542,8 +1706,19 @@ pub async fn table_wait() -> Option<Procs> {
         .ok()?
 }
 
+/// Whether a process table is evidence enough for absence-based clears. An empty table is
+/// broken, not proof every process died; one with no working directories at all cannot
+/// re-prove cwd-backed scan state, so clearing from it would turn a failed `lsof` read into
+/// mass loss of proof.
+pub fn clear_safe(procs: &Procs) -> bool {
+    !procs.0.is_empty() && procs.0.values().any(|p| p.cwd.is_some())
+}
+
 /// Longest a blocking machine read (`lsof`, `du`) may take before the caller moves on without it.
 const BLOCK_MAX: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a stopper asks before signalling: whether outside proof protects this pid in this table.
+pub type Protect<'a> = dyn Fn(&Procs, u32) -> bool + Send + Sync + 'a;
 
 /// A process still rooted in a worktree that a retire or a clean stops.
 #[derive(Debug, Clone, PartialEq)]
@@ -1566,6 +1741,7 @@ fn sweep_group(
     them: &[&Leftover],
     extra: &mut Vec<Leftover>,
     signalled: &mut HashSet<u32>,
+    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
 ) {
     let guarded = fleet_pids(procs);
     let groups: HashSet<u32> = them
@@ -1583,6 +1759,7 @@ fn sweep_group(
             || p.pgid.is_none_or(|g| !groups.contains(&g))
             || guarded.contains(&pid)
             || procs.under_any(pid, &guarded)
+            || protected(procs, pid)
         {
             continue;
         }
@@ -1606,15 +1783,31 @@ fn sweep_group(
 /// is never signalled, as are the fleet's own pids and anything under them. The table is
 /// re-read before each signal, and a pid whose start time changed (reused) is never hit.
 /// `Err` when one survives: the worktree then stays.
+#[cfg(test)]
 pub async fn stop(
     them: &[Leftover],
     dir: &str,
     grace: std::time::Duration,
 ) -> Result<String, String> {
+    let no_protect = |_: &Procs, _: u32| false;
+    stop_guarded(them, dir, grace, &no_protect).await
+}
+
+/// `stop`, with `protected` naming a pid the proof outside this function may not signal (a
+/// live keep's cover, proved or undecidable). A protected named leftover refuses the whole
+/// stop before TERM; the group sweep honors it too.
+pub async fn stop_guarded(
+    them: &[Leftover],
+    dir: &str,
+    grace: std::time::Duration,
+    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
+) -> Result<String, String> {
     let dir = &real(dir);
     let still = |procs: &Procs, l: &Leftover| {
         procs.0.get(&l.pid).is_some_and(|p| {
-            p.started == l.started && p.cwd.as_deref().is_some_and(|c| inside(c, dir))
+            p.started.is_some()
+                && p.started == l.started
+                && p.cwd.as_deref().is_some_and(|c| inside(c, dir))
         })
     };
     // SAFETY: kill only sends a signal; every pid signalled just passed `still` — same
@@ -1627,7 +1820,7 @@ pub async fn stop(
     };
     // Identity for the children swept up below: cwd outside `dir` was never their proof, so
     // they are matched by pid + start alone. A zombie is already dead (an init late to reap
-    // is not "survived KILL"), and no start time means identity cannot be proved — no signal.
+    // is not "still runs"), and no start time means identity cannot be proved — no signal.
     let same = |procs: &Procs, l: &Leftover| {
         procs
             .0
@@ -1636,12 +1829,18 @@ pub async fn stop(
     };
     let now = read().await?;
     let them: Vec<&Leftover> = them.iter().filter(|l| still(&now, l)).collect();
+    if let Some(l) = them.iter().find(|l| protected(&now, l.pid)) {
+        return Err(format!(
+            "pid {} is covered by a keep; stopped nothing",
+            l.pid
+        ));
+    }
     let mut extra: Vec<Leftover> = Vec::new();
     let mut signalled: HashSet<u32> = HashSet::new();
     for l in &them {
         signal(l.pid, libc::SIGTERM);
     }
-    sweep_group(&now, &them, &mut extra, &mut signalled);
+    sweep_group(&now, &them, &mut extra, &mut signalled, protected);
     let deadline = std::time::Instant::now() + grace;
     let mut left = them.clone();
     let mut left_x = extra.clone();
@@ -1651,14 +1850,22 @@ pub async fn stop(
         left.retain(|l| still(&now, l));
         // A leftover still standing may have forked since the last read — its young are the
         // same leak; the one-shot snapshot that missed them is not a pardon.
-        sweep_group(&now, &left, &mut extra, &mut signalled);
+        sweep_group(&now, &left, &mut extra, &mut signalled, protected);
         left_x = extra.iter().filter(|l| same(&now, l)).cloned().collect();
     }
+    let now = read().await?;
+    let mut killed: HashSet<u32> = HashSet::new();
     for l in &left {
-        signal(l.pid, libc::SIGKILL);
+        if still(&now, l) && !protected(&now, l.pid) {
+            signal(l.pid, libc::SIGKILL);
+            killed.insert(l.pid);
+        }
     }
     for l in &left_x {
-        signal(l.pid, libc::SIGKILL);
+        if same(&now, l) && !protected(&now, l.pid) {
+            signal(l.pid, libc::SIGKILL);
+            killed.insert(l.pid);
+        }
     }
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     let now = read().await?;
@@ -1668,12 +1875,12 @@ pub async fn stop(
         .map(|l| l.pid)
         .or_else(|| left_x.iter().find(|l| same(&now, l)).map(|l| l.pid));
     if let Some(pid) = survived {
-        return Err(format!("pid {pid} survived KILL"));
+        return Err(format!("pid {pid} still runs"));
     }
     let said: Vec<String> = them
         .iter()
         .map(|l| {
-            if left.iter().any(|k| k.pid == l.pid) {
+            if killed.contains(&l.pid) {
                 return format!("{} KILL", l.pid);
             }
             // Same pid, same start, but no longer in `dir`: it left, no signal took it.
@@ -1682,7 +1889,7 @@ pub async fn stop(
             format!("{} {how}", l.pid)
         })
         .chain(extra.iter().map(|l| {
-            let how = if left_x.iter().any(|k| k.pid == l.pid) {
+            let how = if killed.contains(&l.pid) {
                 "KILL"
             } else {
                 "TERM"
@@ -1696,17 +1903,30 @@ pub async fn stop(
 /// Stop processes selected by a proof outside this function, identity-checked by pid and start
 /// time before every signal, plus the descendants still inside one's own process group. No
 /// start time or a zombie means no signal; one fleet-owned target means nothing is signalled.
+#[cfg(test)]
 pub async fn stop_identified(
     them: &[Leftover],
     grace: std::time::Duration,
+) -> Result<String, String> {
+    let no_protect = |_: &Procs, _: u32| false;
+    stop_identified_guarded(them, grace, &no_protect).await
+}
+
+/// `stop_identified`, with `protected` naming a pid the proof outside this function may not
+/// signal (a live keep's cover, proved or undecidable). Both the targets and the group
+/// members swept up with them honor it.
+pub async fn stop_identified_guarded(
+    them: &[Leftover],
+    grace: std::time::Duration,
+    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
 ) -> Result<String, String> {
     if them.is_empty() {
         return Err("no processes named".into());
     }
     let read = || async {
-        tokio::task::spawn_blocking(Procs::read)
+        table_wait()
             .await
-            .map_err(|e| format!("process table: {e}"))
+            .ok_or_else(|| "processes unknown: no cwd readable".to_string())
     };
     // Identity is pid + start time; a zombie has already exited and no start time proves nothing.
     let same = |procs: &Procs, l: &Leftover| {
@@ -1724,6 +1944,15 @@ pub async fn stop_identified(
             return Err(format!("pid {} is fleet-owned; stopped nothing", l.pid));
         }
     }
+    if let Some(l) = them
+        .iter()
+        .find(|l| same(&now, l) && protected(&now, l.pid))
+    {
+        return Err(format!(
+            "pid {} is covered by a keep; stopped nothing",
+            l.pid
+        ));
+    }
     let targets: Vec<Leftover> = them.iter().filter(|l| same(&now, l)).cloned().collect();
     if targets.is_empty() {
         return Err("no proved process remains".into());
@@ -1737,7 +1966,7 @@ pub async fn stop_identified(
     let mut extra: Vec<Leftover> = Vec::new();
     let mut signalled: HashSet<u32> = HashSet::new();
     let target_refs: Vec<&Leftover> = targets.iter().collect();
-    sweep_group(&now, &target_refs, &mut extra, &mut signalled);
+    sweep_group(&now, &target_refs, &mut extra, &mut signalled, protected);
     let deadline = std::time::Instant::now() + grace;
     let mut left = targets.clone();
     let mut left_x = extra.clone();
@@ -1748,26 +1977,28 @@ pub async fn stop_identified(
         // A target still standing may have forked since the last read — its young are the same
         // leak; the one-shot snapshot that missed them is not a pardon.
         let left_refs: Vec<&Leftover> = left.iter().collect();
-        sweep_group(&now, &left_refs, &mut extra, &mut signalled);
+        sweep_group(&now, &left_refs, &mut extra, &mut signalled, protected);
         left_x = extra.iter().filter(|l| same(&now, l)).cloned().collect();
     }
+    let mut killed: HashSet<u32> = HashSet::new();
     if !left.is_empty() || !left_x.is_empty() {
         let now = read().await?;
         for l in left.iter().chain(&left_x) {
-            if same(&now, l) {
+            if same(&now, l) && !protected(&now, l.pid) {
                 signal(l.pid, libc::SIGKILL);
+                killed.insert(l.pid);
             }
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         let now = read().await?;
         if let Some(l) = left.iter().chain(&left_x).find(|l| same(&now, l)) {
-            return Err(format!("pid {} survived KILL", l.pid));
+            return Err(format!("pid {} still runs", l.pid));
         }
     }
     let said: Vec<String> = targets
         .iter()
         .map(|l| {
-            let how = if left.iter().any(|x| x.pid == l.pid) {
+            let how = if killed.contains(&l.pid) {
                 "KILL"
             } else {
                 "TERM"
@@ -1775,7 +2006,7 @@ pub async fn stop_identified(
             format!("{} {how}", l.pid)
         })
         .chain(extra.iter().map(|l| {
-            let how = if left_x.iter().any(|x| x.pid == l.pid) {
+            let how = if killed.contains(&l.pid) {
                 "KILL"
             } else {
                 "TERM"
@@ -1940,6 +2171,15 @@ pub const ORPHAN_MIN: chrono::Duration = STRAY_LEADER_MIN;
 /// the repository's own worktree sweep does (`--proc-age-min 10`) before it is proved (#366).
 pub const UNHELD_MIN: chrono::Duration = chrono::Duration::minutes(10);
 
+/// Whether the same process attempt used no CPU between the two samples. A pid alone never
+/// carries evidence across an exec or reuse: the start instant is the attempt's identity.
+fn idle_same_attempt(before: &Procs, pid: u32, p: &Proc) -> bool {
+    before
+        .0
+        .get(&pid)
+        .is_some_and(|b| b.started.is_some() && b.started == p.started && b.cpu_ms == p.cpu_ms)
+}
+
 /// Where a leftover may prove an orphan, and where it may not. `retired` — linked worktrees
 /// on disk no up agent is assigned — and `gone` — recorded worktrees no longer on disk — are
 /// graves; `live` is every other known worktree (a live agent's, a main checkout, one no
@@ -1992,7 +2232,7 @@ pub fn worktree_orphans(
         } else {
             continue;
         };
-        let idle = before.0.get(&pid).is_some_and(|b| b.cpu_ms == p.cpu_ms);
+        let idle = idle_same_attempt(before, pid, p);
         let old = p.started.is_some_and(|s| now - s >= min);
         if idle || old {
             out.insert(pid, why);
@@ -2041,7 +2281,7 @@ fn strays_in(
         {
             continue;
         }
-        let idle = before.0.get(&pid).is_some_and(|b| b.cpu_ms == p.cpu_ms);
+        let idle = idle_same_attempt(before, pid, p);
         let old = p.started.is_some_and(|s| now - s >= min);
         if (idle_proves && idle) || old {
             out.insert(pid, why);
@@ -2679,7 +2919,7 @@ pub fn attributed_strays(
         if !attrib.known.contains(&owner) || up.contains(&owner) {
             continue;
         }
-        let idle = before.0.get(&pid).is_some_and(|b| b.cpu_ms == p.cpu_ms);
+        let idle = idle_same_attempt(before, pid, p);
         let old = p.started.is_some_and(|s| now - s >= min);
         if idle || old {
             out.insert(
@@ -2852,38 +3092,61 @@ pub fn attributed(
 /// pid + start + pgid pinned — since a live member keeps the group id from reuse, while
 /// signalling a group id a dead leader's reuse could give a stranger would hit somebody
 /// else's work.
+#[cfg(test)]
 pub async fn stop_group(
     pgid: u32,
     started: DateTime<Utc>,
     grace: std::time::Duration,
 ) -> Result<String, String> {
-    let leader_is = || {
-        Procs::read()
-            .0
-            .get(&pgid)
-            .is_some_and(|p| p.started == Some(started))
+    let no_protect = |_: &Procs, _: u32| false;
+    stop_group_guarded(pgid, started, grace, &no_protect).await
+}
+
+/// `stop_group`, with `protected` naming a member the proof outside this function may not
+/// signal. The group signal is indivisible, so one protected member refuses the whole group.
+pub async fn stop_group_guarded(
+    pgid: u32,
+    started: DateTime<Utc>,
+    grace: std::time::Duration,
+    protected: &(dyn Fn(&Procs, u32) -> bool + Send + Sync),
+) -> Result<String, String> {
+    let read = || async {
+        table_wait()
+            .await
+            .ok_or_else(|| "processes unknown: no cwd readable".to_string())
     };
-    if !leader_is() {
+    // The members standing at signal time, identity-pinned: while a member of a process
+    // group lives the group exists and no new group can take its id, so a surviving member
+    // — not the leader, which a TERM may take first — is what proves the group below. The
+    // table is cwd-aware too: a descendant keep's cover cannot be judged without one.
+    let first = read().await?;
+    if !first
+        .0
+        .get(&pgid)
+        .is_some_and(|p| p.started == Some(started))
+    {
         return Err(format!(
             "group {pgid}: its leader is gone or the pid was reused"
         ));
     }
-    // The members standing at signal time, identity-pinned: while a member of a process
-    // group lives the group exists and no new group can take its id, so a surviving member
-    // — not the leader, which a TERM may take first — is what proves the group below.
-    let members: Vec<(u32, DateTime<Utc>)> = Procs::read()
+    let members: Vec<(u32, DateTime<Utc>)> = first
         .0
         .iter()
         .filter(|(_, p)| p.pgid == Some(pgid) && !p.zombie)
         .filter_map(|(&pid, p)| p.started.map(|s| (pid, s)))
         .collect();
+    if let Some((pid, _)) = members.iter().find(|(pid, _)| protected(&first, *pid)) {
+        return Err(format!(
+            "group {pgid}: pid {pid} is covered by a keep; stopped nothing"
+        ));
+    }
     // SAFETY: kill only sends a signal; the negative pid is the group itself.
     unsafe { libc::kill(-(pgid as i32), libc::SIGTERM) };
     let deadline = tokio::time::Instant::now() + grace;
     let mut how = "TERM";
     loop {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let now = Procs::read();
+        let now = read().await?;
         if !now.0.values().any(|p| p.pgid == Some(pgid) && !p.zombie) {
             break;
         }
@@ -2897,6 +3160,16 @@ pub async fn stop_group(
                         .get(pid)
                         .is_some_and(|p| !p.zombie && p.started == Some(*s) && p.pgid == Some(pgid))
                 });
+            let exposed = now
+                .0
+                .iter()
+                .filter(|(_, p)| p.pgid == Some(pgid) && !p.zombie)
+                .any(|(pid, _)| protected(&now, *pid));
+            if exposed {
+                return Err(format!(
+                    "group {pgid}: a member is covered by a keep; KILL not sent"
+                ));
+            }
             if ours {
                 // SAFETY: as above — a pinned survivor keeps the group the recorded one.
                 unsafe { libc::kill(-(pgid as i32), libc::SIGKILL) };
@@ -3093,6 +3366,156 @@ mod tests {
         assert!(!t.under(11, "agent-fleet"));
         assert!(t.under(31, "agent-fleet"));
         assert!(!t.under(999, "herdr"));
+    }
+
+    #[test]
+    fn a_live_keep_covers_its_process_and_the_descendants_it_declares() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::minutes(5);
+        let mut t = procs(&[
+            (60, 1, 60, "server"),
+            (61, 60, 60, "worker"),
+            (62, 60, 60, "elsewhere"),
+        ]);
+        for (pid, cwd) in [(60, "/repo"), (61, "/repo/backend"), (62, "/elsewhere")] {
+            let p = t.0.get_mut(&pid).unwrap();
+            p.started = Some(started + chrono::Duration::minutes(1));
+            p.cwd = Some(cwd.into());
+        }
+        t.0.get_mut(&60).unwrap().started = Some(started);
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "review server".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started,
+            cwd: Some("/repo".into()),
+            since: started,
+        });
+        assert!(keep_covers(&s, &t, "h", 60, now));
+        assert!(keep_covers(&s, &t, "h", 61, now), "declared descendant");
+        assert!(
+            !keep_covers(&s, &t, "h", 62, now),
+            "outside the declared cwd tree"
+        );
+        t.0.get_mut(&60).unwrap().started = Some(now);
+        assert!(
+            !keep_covers(&s, &t, "h", 61, now),
+            "a reused keep pid covers nothing"
+        );
+    }
+
+    #[test]
+    fn a_failed_cwd_read_makes_no_process_table() {
+        assert!(with_cwds(procs(&[(60, 1, 60, "server")]), || None).is_none());
+        assert!(
+            with_cwds(procs(&[(60, 1, 60, "server")]), || Some(String::new())).is_none(),
+            "an empty lsof answer is a failed read, not proof every cwd is unknown"
+        );
+        let filled = with_cwds(procs(&[(60, 1, 60, "server")]), || {
+            Some("p60\nn/repo\n".into())
+        })
+        .unwrap();
+        assert_eq!(filled.0[&60].cwd.as_deref(), Some("/repo"));
+    }
+
+    #[test]
+    fn an_empty_or_cwdless_process_table_is_no_absence_proof() {
+        assert!(!clear_safe(&Procs::default()));
+        let mut t = procs(&[(60, 1, 60, "server")]);
+        assert!(
+            !clear_safe(&t),
+            "a table whose cwds all failed to read is broken evidence"
+        );
+        t.0.get_mut(&60).unwrap().cwd = Some("/repo".into());
+        assert!(clear_safe(&t));
+    }
+
+    #[test]
+    fn a_descendant_keep_cover_with_no_live_cwd_is_unknown_not_disproved() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::minutes(5);
+        let mut t = procs(&[(60, 1, 60, "server"), (61, 60, 60, "worker")]);
+        t.0.get_mut(&60).unwrap().started = Some(started);
+        t.0.get_mut(&60).unwrap().cwd = Some("/repo".into());
+        let child = t.0.get_mut(&61).unwrap();
+        child.started = Some(started + chrono::Duration::minutes(1));
+        child.cwd = None;
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 60,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "review server".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started,
+            cwd: Some("/repo".into()),
+            since: started,
+        });
+        assert!(
+            keep_cover_unknown(&s, &t, "h", 61, now),
+            "the unreadable cwd cannot disprove the declared descendant cover"
+        );
+        t.0.get_mut(&61).unwrap().cwd = Some("/elsewhere".into());
+        assert!(
+            !keep_cover_unknown(&s, &t, "h", 61, now),
+            "a readable cwd decides the cover instead"
+        );
+        t.0.get_mut(&61).unwrap().cwd = None;
+        t.0.get_mut(&61).unwrap().ppid = 1;
+        assert!(
+            !keep_cover_unknown(&s, &t, "h", 61, now),
+            "no descent from the kept process means no cover to doubt"
+        );
+    }
+
+    #[test]
+    fn a_stop_exempts_only_the_retiring_agents_own_cover() {
+        let now = Utc::now();
+        let started = now - chrono::Duration::minutes(5);
+        let mut t = procs(&[(60, 1, 60, "server"), (61, 60, 60, "worker")]);
+        t.0.get_mut(&60).unwrap().started = Some(started);
+        t.0.get_mut(&60).unwrap().cwd = Some("/repo".into());
+        let child_started = started + chrono::Duration::minutes(1);
+        let child = t.0.get_mut(&61).unwrap();
+        child.started = Some(child_started);
+        child.cwd = Some("/repo/backend".into());
+        let keep = |pid: u32, agent: &str, started| crate::state::Kept {
+            host: "h".into(),
+            pid,
+            agent: agent.into(),
+            by: agent.into(),
+            why: "review server".into(),
+            until: Some(now + chrono::Duration::hours(1)),
+            started,
+            cwd: Some("/repo".into()),
+            since: started,
+        };
+        let mut s = crate::state::State::default();
+        s.insert_test_keep(keep(60, "agent:h/s/other", started));
+        s.insert_test_keep(keep(61, "agent:h/s/retiring", child_started));
+        assert!(
+            keep_protected_except(&s, &t, "h", 61, now, "agent:h/s/retiring"),
+            "the other owner's ancestor cover still protects it"
+        );
+        assert!(
+            keep_protected_except(&s, &t, "h", 61, now, "agent:h/s/other"),
+            "the direct keep of the owner not retiring still protects it"
+        );
+        let mut own = crate::state::State::default();
+        own.insert_test_keep(keep(61, "agent:h/s/retiring", child_started));
+        assert!(
+            !keep_protected_except(&own, &t, "h", 61, now, "agent:h/s/retiring"),
+            "the retiring agent's own keep ends with its retire"
+        );
+        assert!(
+            keep_protected_except(&own, &t, "h", 61, now, ""),
+            "a tree cleanup that retires no agent honors the same keep"
+        );
     }
 
     #[test]
@@ -3586,6 +4009,40 @@ mod tests {
         }
     }
 
+    /// `kill` binds TERM and KILL to the attempt its first table read: a reused pid, a
+    /// zombie, an unreadable start or no pinned start at all is never signalled.
+    #[test]
+    fn a_kill_signals_only_the_pinned_process_attempt() {
+        let t0: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        let with = |started: Option<DateTime<Utc>>, zombie: bool| {
+            let mut p = proc(1, 0, "/w", false);
+            p.started = started;
+            p.zombie = zombie;
+            Procs(HashMap::from([(42, p)]))
+        };
+        assert!(same_attempt(&with(Some(t0), false), 42, Some(t0)));
+        let later = t0 + chrono::Duration::seconds(1);
+        assert!(
+            !same_attempt(&with(Some(later), false), 42, Some(t0)),
+            "reused pid"
+        );
+        let earlier = t0 - chrono::Duration::seconds(1);
+        assert!(
+            !same_attempt(&with(Some(earlier), false), 42, Some(t0)),
+            "another start"
+        );
+        assert!(!same_attempt(&with(Some(t0), true), 42, Some(t0)), "zombie");
+        assert!(
+            !same_attempt(&with(None, false), 42, Some(t0)),
+            "unreadable start"
+        );
+        assert!(
+            !same_attempt(&with(Some(t0), false), 42, None),
+            "nothing pinned"
+        );
+        assert!(!same_attempt(&with(Some(t0), false), 43, Some(t0)), "gone");
+    }
+
     #[test]
     fn linked_worktrees_under_finds_flat_and_nested_worktrees_but_no_main_checkout() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3637,7 +4094,7 @@ mod tests {
             ("/w/a".to_string(), true),
             ("/w/app/live".to_string(), true),
         ];
-        let g = by_worktree(&procs, &exclude, &wts, |_| false);
+        let g = by_worktree(&procs, &exclude, &wts, |_| Some(false));
         assert_eq!(
             g["/w/a"],
             Group {
@@ -3658,6 +4115,17 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_worktree_root_is_not_proof_it_is_gone() {
+        let procs = Procs(HashMap::from([(5, proc(0, 0, "/w/gone/x", true))]));
+        let wts = vec![("/w/a".to_string(), true)]; // makes /w a worktree home
+        let g = by_worktree(&procs, &HashSet::new(), &wts, |_| None);
+        assert!(
+            !g.contains_key("/w/gone"),
+            "a stat error is unknown, never evidence the worktree is gone"
+        );
+    }
+
+    #[test]
     fn a_deleted_subdirectory_of_a_live_checkout_is_not_an_orphan() {
         let mut herdr = proc(0, 0, "/r", false);
         herdr.name = "herdr".into();
@@ -3673,7 +4141,9 @@ mod tests {
             ("/home/p/app".to_string(), false),
             ("/home/p/app-wt".to_string(), true), // makes /home/p a worktree home
         ];
-        let g = by_worktree(&procs, &HashSet::new(), &wts, |d| d == "/home/p/still-here");
+        let g = by_worktree(&procs, &HashSet::new(), &wts, |d| {
+            Some(d == "/home/p/still-here")
+        });
         assert_eq!(
             g["/home/p/app"],
             Group {
@@ -4064,6 +4534,100 @@ mod tests {
     }
 
     #[test]
+    fn idle_evidence_dies_with_the_process_attempt_it_measured() {
+        let now = Utc::now();
+        let young = now - chrono::Duration::seconds(2);
+        let previous = now - chrono::Duration::seconds(30);
+        let fixture = |cwd: &str| {
+            let mut p = proc(1, 0, cwd, false);
+            p.pgid = Some(40);
+            p.started = Some(young);
+            p
+        };
+        let stale_before = |p: &Proc| {
+            let mut b = p.clone();
+            b.started = Some(previous);
+            Procs(HashMap::from([(40, b)]))
+        };
+
+        let p = fixture("/wt/gone/x");
+        let t = Procs(HashMap::from([(40, p.clone())]));
+        let retired = Vec::new();
+        let gone = vec!["/wt/gone".to_string()];
+        let in_deleted = HashSet::new();
+        let live = Vec::new();
+        let graves = Graves {
+            retired: &retired,
+            gone: &gone,
+            in_deleted: &in_deleted,
+            live: &live,
+        };
+        assert!(
+            worktree_orphans(
+                &t,
+                &stale_before(&p),
+                &graves,
+                &HashSet::new(),
+                now,
+                ORPHAN_MIN
+            )
+            .is_empty(),
+            "the earlier sample named another process attempt"
+        );
+        let same = Procs(HashMap::from([(40, p.clone())]));
+        assert_eq!(
+            worktree_orphans(&t, &same, &graves, &HashSet::new(), now, ORPHAN_MIN),
+            HashMap::from([(40, "worktree gone")]),
+            "the same attempt's unchanged cpu is idle evidence"
+        );
+
+        let p = fixture("/w/live/x");
+        let t = Procs(HashMap::from([(40, p.clone())]));
+        let trees = vec!["/w/live".to_string()];
+        assert!(
+            live_strays(
+                &t,
+                &stale_before(&p),
+                &trees,
+                &HashSet::new(),
+                now,
+                ORPHAN_MIN
+            )
+            .is_empty(),
+            "a live-tree stray likewise needs the same attempt's idle evidence"
+        );
+        let same = Procs(HashMap::from([(40, p.clone())]));
+        assert_eq!(
+            live_strays(&t, &same, &trees, &HashSet::new(), now, ORPHAN_MIN),
+            HashMap::from([(40, LIVE_WHY)])
+        );
+    }
+
+    #[test]
+    fn idle_evidence_needs_a_known_process_start() {
+        let now = Utc::now();
+        let mut p = proc(1, 0, "/wt/gone/x", false);
+        p.pgid = Some(40);
+        p.started = None;
+        let t = Procs(HashMap::from([(40, p.clone())]));
+        let before = Procs(HashMap::from([(40, p)]));
+        let retired = Vec::new();
+        let gone = vec!["/wt/gone".to_string()];
+        let in_deleted = HashSet::new();
+        let live = Vec::new();
+        let graves = Graves {
+            retired: &retired,
+            gone: &gone,
+            in_deleted: &in_deleted,
+            live: &live,
+        };
+        assert!(
+            worktree_orphans(&t, &before, &graves, &HashSet::new(), now, ORPHAN_MIN).is_empty(),
+            "two unknown starts are no proof of one process attempt"
+        );
+    }
+
+    #[test]
     fn unheld_strays_proves_a_reparented_stray_in_an_unheld_worktree() {
         let now = Utc::now();
         let at = |ppid: u32, pgid: u32, cwd: &str| {
@@ -4351,6 +4915,64 @@ mod tests {
         let found = attributed_strays(&t, &before, &attrib, &up, &HashSet::new(), now, ORPHAN_MIN);
         assert_eq!(
             found,
+            HashMap::from([(30, "its agent r-1 gone".to_string())])
+        );
+    }
+
+    #[test]
+    fn attributed_idle_evidence_dies_with_the_process_attempt_it_measured() {
+        let now = Utc::now();
+        let mut p = reparented(30, now);
+        p.started = Some(now - chrono::Duration::seconds(2));
+        p.cwd = Some("/repo/main".into());
+        let t = Procs(HashMap::from([(30, p.clone())]));
+        let mut old = p.clone();
+        old.started = Some(now - chrono::Duration::seconds(30));
+        let before = Procs(HashMap::from([(30, old)]));
+        let marks = HashMap::from([(
+            30,
+            Some(Marks {
+                agent: None,
+                pane: Some(("s".into(), "w:1".into())),
+            }),
+        )]);
+        let attrib = attrib_of(
+            Vec::new(),
+            vec![(
+                "s",
+                "w:1",
+                "agent:h/s/r-1",
+                now - chrono::Duration::hours(3),
+                None,
+            )],
+            Vec::new(),
+            vec![("/repo/main", "agent:h/s/r-1")],
+            marks,
+        );
+        assert!(
+            attributed_strays(
+                &t,
+                &before,
+                &attrib,
+                &HashSet::new(),
+                &HashSet::new(),
+                now,
+                ORPHAN_MIN
+            )
+            .is_empty(),
+            "a reused pid must not inherit the prior process's idle evidence"
+        );
+        let same = Procs(HashMap::from([(30, p)]));
+        assert_eq!(
+            attributed_strays(
+                &t,
+                &same,
+                &attrib,
+                &HashSet::new(),
+                &HashSet::new(),
+                now,
+                ORPHAN_MIN
+            ),
             HashMap::from([(30, "its agent r-1 gone".to_string())])
         );
     }
@@ -4755,10 +5377,8 @@ mod tests {
         let t5 = Procs(HashMap::from([(41, svc)]));
         assert!(!own(&t5, "agent:h/s/b-1", &[]), "a service manager's own");
         // A session no live process holds has ended: its host ends the record.
-        let mut st = crate::state::State {
-            job_sessions: sessions.clone(),
-            ..Default::default()
-        };
+        let mut st = crate::state::State::default();
+        st.job_sessions = sessions.clone();
         st.job_sessions.insert(
             "h:600".into(),
             crate::state::JobSession {
@@ -5502,6 +6122,33 @@ mod tests {
         assert!(err.contains("leader is gone"), "{err}");
     }
 
+    /// A protected member vetoes the indivisible group signal before anything is sent.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_group_guarded_refuses_a_protected_member() {
+        use std::os::unix::process::CommandExt;
+        let mut c = std::process::Command::new("sleep");
+        c.arg("30")
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut child = c.spawn().unwrap();
+        let pid = child.id();
+        let started = Procs::read().0.get(&pid).and_then(|p| p.started).unwrap();
+        let protect = |_: &Procs, p: u32| p == pid;
+        let err = stop_group_guarded(pid, started, std::time::Duration::from_secs(1), &protect)
+            .await
+            .unwrap_err();
+        assert!(err.contains("covered by a keep"), "{err}");
+        assert!(alive(pid), "the protected group was not signalled");
+        let line = stop_group(pid, started, std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(line, format!("stopped group {pid} TERM"));
+        let _ = child.wait();
+    }
+
     /// A member that ignores TERM keeps its group — and the group id — alive: the KILL
     /// still lands, pinned by the members the TERM saw, never by a leader already gone.
     #[cfg(unix)]
@@ -5609,6 +6256,99 @@ mod tests {
         .unwrap();
         assert!(got.contains(&format!("{pid} TERM")), "{got}");
         assert!(!alive(pid), "sleep was stopped before its thirty seconds");
+    }
+
+    #[tokio::test]
+    async fn stop_identified_guarded_refuses_a_protected_target() {
+        let out = std::process::Command::new("sh")
+            .args(["-c", "nohup sleep 30 >/dev/null 2>&1 & echo $!"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let started = Procs::read().0.get(&pid).and_then(|p| p.started);
+        let protect = |_: &Procs, p: u32| p == pid;
+        let err = stop_identified_guarded(
+            &[Leftover {
+                pid,
+                started,
+                command: "sleep".into(),
+            }],
+            std::time::Duration::from_secs(1),
+            &protect,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("covered by a keep"), "{err}");
+        assert!(alive(pid), "the protected target was not signalled");
+        let _ = stop_identified(
+            &[Leftover {
+                pid,
+                started,
+                command: "sleep".into(),
+            }],
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn stop_identified_guarded_never_signals_a_protected_group_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let child_file = dir.path().join("child");
+        let script = format!(
+            "nohup sh -c 'sleep 30 & echo $! > {}; exec sleep 30' >/dev/null 2>&1 & echo $!",
+            child_file.display()
+        );
+        let out = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let pid: u32 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+        let mut child = 0;
+        for _ in 0..20 {
+            if let Ok(n) = std::fs::read_to_string(&child_file) {
+                child = n.trim().parse().unwrap();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert_ne!(child, 0, "the group member announced itself");
+        let procs = Procs::read();
+        let started = procs.0.get(&pid).and_then(|p| p.started);
+        let protect = |_: &Procs, p: u32| p == child;
+        let line = stop_identified_guarded(
+            &[Leftover {
+                pid,
+                started,
+                command: "sh".into(),
+            }],
+            std::time::Duration::from_secs(2),
+            &protect,
+        )
+        .await
+        .unwrap();
+        let child_alive = alive(child);
+        // Clean the protected child up after observing the guard, whatever the assertions say.
+        let procs = Procs::read();
+        let child_started = procs.0.get(&child).and_then(|p| p.started);
+        let _ = stop_identified(
+            &[Leftover {
+                pid: child,
+                started: child_started,
+                command: "sleep".into(),
+            }],
+            std::time::Duration::from_secs(2),
+        )
+        .await;
+        assert!(line.contains(&format!("{pid} TERM")), "{line}");
+        assert!(!alive(pid));
+        assert!(
+            child_alive,
+            "a protected descendant inside the proved group is never signalled"
+        );
     }
 
     #[tokio::test]
@@ -5773,7 +6513,7 @@ mod tests {
             (6, srv),
         ]));
         let wts = vec![("/w/a".to_string(), true)]; // makes /w a worktree home
-        let g = by_worktree(&procs, &HashSet::new(), &wts, |_| false);
+        let g = by_worktree(&procs, &HashSet::new(), &wts, |_| Some(false));
         assert_eq!(
             g["/w/gone"].pids,
             vec![5],

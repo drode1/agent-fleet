@@ -1009,7 +1009,10 @@ pub fn verdict_of(
     if let Some(unit) = s.service_of(host, pid, started) {
         return ("kept", Some(format!("service {unit}")));
     }
-    if let Some(o) = s.orphans.get(&format!("{host}:{pid}")) {
+    if let Some(o) = s
+        .orphan(host, pid)
+        .filter(|o| crate::proof::same_start(o.started, started))
+    {
         return ("orphan", Some(o.why.clone()));
     }
     for r in s.resources.values().filter(|r| r.host == host) {
@@ -1650,6 +1653,16 @@ fn detached_seen(
     out
 }
 
+/// Whether a scan proof still names the live process attempt. A missing or zombie process —
+/// or one whose start differs — must not emit an orphan notice while the host scan's clear is
+/// still in flight.
+fn scan_proof_attempt_live(procs: &Procs, o: &crate::state::Orphan) -> bool {
+    procs
+        .0
+        .get(&o.pid)
+        .is_some_and(|p| !p.zombie && crate::proof::same_start(o.started, p.started))
+}
+
 async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
     let shells = host.pane_shells().await?;
     let procs = Procs::read();
@@ -1683,14 +1696,19 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         }
     }
     let kept_at = Utc::now();
-    for o in s.orphans.values().filter(|o| o.host == me) {
+    for o in s.orphans().filter(|o| o.host == me) {
+        // The record is proof of one process attempt only: a missing, zombie or reused
+        // pid is not reported from it while the host scan's clear is still in flight.
+        if !scan_proof_attempt_live(&procs, o) {
+            continue;
+        }
+        let p = procs.0.get(&o.pid);
         // A pid a live keep covers is no orphan: the kept process itself, or a descendant
         // inside its declared cwd tree that started at or after it.
-        let p = procs.0.get(&o.pid);
         if s.covering_keep(
             &me,
             o.pid,
-            p.and_then(|p| p.started).or(o.started),
+            p.and_then(|p| p.started).or(Some(o.started)),
             p.and_then(|p| p.cwd.as_deref()).or(o.cwd.as_deref()),
             // the kept pid must still run the process the keep named — a reused keep
             // pid covers nothing — and `o.pid` descend from it
@@ -1841,13 +1859,16 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             continue;
         };
         let key = format!("{me}:{top}");
-        let Some(o) = s.orphans.get(&key) else {
+        let Some(o) = s.orphan(&me, top) else {
             continue;
         };
         let (cmd, age) = up(top);
         // A stray in a live agent's tree is that agent's business: never a kill hint —
         // the notice asks its owner (#449). True orphans get the kill line.
-        let kill = if *why == crate::scan::LIVE_WHY {
+        let report_only = s
+            .proof(&me, top)
+            .is_some_and(crate::state::ProcProof::report_only);
+        let kill = if report_only {
             c.agent.as_deref().map_or_else(
                 || "a live agent's tree holds it".to_string(),
                 |a| format!("ask {}", crate::spawn::short(a)),
@@ -2227,6 +2248,37 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn an_orphan_notice_requires_the_same_live_process_attempt() {
+        let procs = table(&[(42, 1, "server", "server", 0, 5)]);
+        let started = procs.0[&42].started.unwrap();
+        let proof = |started| crate::state::Orphan {
+            host: "h".into(),
+            pid: 42,
+            cwd: Some("/w".into()),
+            why: "worktree gone".into(),
+            since: started,
+            started,
+        };
+        assert!(scan_proof_attempt_live(&procs, &proof(started)));
+        assert!(
+            !scan_proof_attempt_live(&procs, &proof(started + Duration::seconds(1))),
+            "a reused pid is not the proved attempt"
+        );
+        let mut gone = table(&[(42, 1, "server", "server", 0, 5)]);
+        gone.0.remove(&42);
+        assert!(
+            !scan_proof_attempt_live(&gone, &proof(started)),
+            "a missing process emits no notice"
+        );
+        let mut zombie = table(&[(42, 1, "server", "server", 0, 5)]);
+        zombie.0.get_mut(&42).unwrap().zombie = true;
+        assert!(
+            !scan_proof_attempt_live(&zombie, &proof(started)),
+            "a zombie emits no notice"
+        );
     }
 
     /// The pane shell (1) → the agent (10) → its tool shell (20) → `rest`.
@@ -4786,17 +4838,14 @@ mod tests {
     #[test]
     fn the_logged_orphan_and_wait_verdicts_read_back() {
         let mut s = State::default();
-        s.orphans.insert(
-            "h:70".into(),
-            crate::state::Orphan {
-                host: "h".into(),
-                pid: 70,
-                cwd: None,
-                why: "sim lock owner dead".into(),
-                since: at(0),
-                started: None,
-            },
-        );
+        s.insert_test_orphan(crate::state::Orphan {
+            host: "h".into(),
+            pid: 70,
+            cwd: None,
+            why: "sim lock owner dead".into(),
+            since: at(0),
+            started: at(0),
+        });
         s.resources.insert(
             "h:sim".into(),
             crate::state::Resource {
@@ -4812,8 +4861,18 @@ mod tests {
             },
         );
         assert_eq!(
-            verdict_of(&s, "h", 70, None, at(0)),
+            verdict_of(&s, "h", 70, Some(at(0)), at(0)),
             ("orphan", Some("sim lock owner dead".into()))
+        );
+        assert_eq!(
+            verdict_of(&s, "h", 70, Some(at(1)), at(0)).0,
+            "no report",
+            "a reused pid is not the proved attempt"
+        );
+        assert_eq!(
+            verdict_of(&s, "h", 70, None, at(0)).0,
+            "no report",
+            "an unknown live start proves nothing"
         );
         assert_eq!(verdict_of(&s, "h", 40, None, at(0)).0, "waiting");
         assert!(
@@ -4842,20 +4901,17 @@ mod tests {
                 usage: None,
             },
         );
-        s.kept.insert(
-            "h:55".into(),
-            crate::state::Kept {
-                host: "h".into(),
-                pid: 55,
-                agent: "agent:h/s/a".into(),
-                by: "agent:h/s/a".into(),
-                why: "serving the review build".into(),
-                until: None,
-                started: at(-5),
-                cwd: Some("/repo".into()),
-                since: at(-5),
-            },
-        );
+        s.insert_test_keep(crate::state::Kept {
+            host: "h".into(),
+            pid: 55,
+            agent: "agent:h/s/a".into(),
+            by: "agent:h/s/a".into(),
+            why: "serving the review build".into(),
+            until: None,
+            started: at(-5),
+            cwd: Some("/repo".into()),
+            since: at(-5),
+        });
         assert_eq!(
             verdict_of(&s, "h", 55, Some(at(-5)), at(0)),
             (
@@ -4865,72 +4921,48 @@ mod tests {
         );
         // the pid was reused: another process, no keep
         assert_eq!(verdict_of(&s, "h", 55, Some(at(-1)), at(0)).0, "no report");
-        // a stale orphan record under a live keep reads kept, until the scan clears it
-        s.orphans.insert(
-            "h:55".into(),
-            crate::state::Orphan {
-                host: "h".into(),
-                pid: 55,
-                cwd: None,
-                why: "stray in a live worktree".into(),
-                since: at(-4),
-                started: Some(at(-5)),
-            },
-        );
-        assert_eq!(verdict_of(&s, "h", 55, Some(at(-5)), at(0)).0, "kept");
-        assert_eq!(verdict_of(&s, "h", 55, Some(at(-1)), at(0)).0, "orphan");
         // a descendant's record reads orphan here — only the host's scan, with real
         // parentage, clears a covered descendant: the records alone prove nothing
-        s.orphans.insert(
-            "h:56".into(),
-            crate::state::Orphan {
-                host: "h".into(),
-                pid: 56,
-                cwd: Some("/repo/child".into()),
-                why: "group leader dead".into(),
-                since: at(-4),
-                started: Some(at(-4)),
-            },
-        );
+        s.insert_test_orphan(crate::state::Orphan {
+            host: "h".into(),
+            pid: 56,
+            cwd: Some("/repo/child".into()),
+            why: "group leader dead".into(),
+            since: at(-4),
+            started: at(-4),
+        });
         assert_eq!(verdict_of(&s, "h", 56, Some(at(-4)), at(0)).0, "orphan");
-        s.orphans.remove("h:56");
-        // past until it lapses
-        s.kept.get_mut("h:55").unwrap().until = Some(at(-1));
+        s.remove_test_proof("h", 56);
+        // past until it lapses; once the scan proves the process an orphan, that proof
+        // replaces the ended keep in the same one-state record
+        s.test_keep_mut("h", 55).unwrap().until = Some(at(-1));
+        s.insert_test_orphan(crate::state::Orphan {
+            host: "h".into(),
+            pid: 55,
+            cwd: None,
+            why: "stray in a live worktree".into(),
+            since: at(0),
+            started: at(-5),
+        });
         assert_eq!(verdict_of(&s, "h", 55, Some(at(-5)), at(0)).0, "orphan");
     }
 
     #[test]
     fn the_service_verdict_reads_kept_with_its_unit() {
         let mut s = State::default();
-        s.services.insert(
-            "h:77".into(),
-            crate::state::Service {
-                host: "h".into(),
-                pid: 77,
-                unit: "x.service".into(),
-                started: Some(at(-5)),
-                since: at(-5),
-            },
-        );
+        s.insert_test_service(crate::state::Service {
+            host: "h".into(),
+            pid: 77,
+            unit: "x.service".into(),
+            started: at(-5),
+            since: at(-5),
+        });
         assert_eq!(
             verdict_of(&s, "h", 77, Some(at(-5)), at(0)),
             ("kept", Some("service x.service".into()))
         );
         // the pid was reused: another process's start names no service
         assert_eq!(verdict_of(&s, "h", 77, Some(at(-1)), at(0)).0, "no report");
-        // a stale orphan record under a service report reads kept until the scan clears it
-        s.orphans.insert(
-            "h:77".into(),
-            crate::state::Orphan {
-                host: "h".into(),
-                pid: 77,
-                cwd: None,
-                why: "worktree retired".into(),
-                since: at(-4),
-                started: None,
-            },
-        );
-        assert_eq!(verdict_of(&s, "h", 77, Some(at(-5)), at(0)).0, "kept");
         assert_eq!(verdict_of(&s, "h", 78, None, at(0)).0, "no report");
     }
 

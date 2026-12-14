@@ -308,6 +308,8 @@ pub enum Known {
     ProcessService(ProcessService),
     #[serde(rename = "proc.kept")]
     ProcessKept(ProcessKept),
+    #[serde(rename = "proc.unkept")]
+    ProcessUnkept(ProcessUnkept),
     #[serde(rename = "proc.detached")]
     ProcessDetached(ProcessDetached),
     #[serde(rename = "proc.hog")]
@@ -671,6 +673,11 @@ pub struct WorktreeProcs {
     pub pids: Vec<u32>,
     /// The directory is gone: nothing that could stop these processes knows they are there.
     pub orphaned: bool,
+    /// When the scan's process table read began. The pid list is legacy evidence with no
+    /// per-pid start times; this conservative read time is its reuse bound. Absent only in
+    /// records written before the field existed, which fail closed as kill proof.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_at: Option<DateTime<Utc>>,
 }
 
 /// A process holds (`resource.taken`) or queues for (`resource.waiting`) a resource on its host:
@@ -983,8 +990,8 @@ pub struct ProcessHung {
 
 /// A process on the writer's host doctor proved an orphan: reparented to init with its
 /// device gone, a lock's recorded owner dead, or a reparented leftover of a retired,
-/// deleted or unheld worktree. `why`/`cwd`/`since` absent clears it — the process is gone
-/// or somebody's parent chain claimed it.
+/// deleted or unheld worktree. `why` absent clears it — the process is gone or somebody's
+/// parent chain claimed it. A positive proof without `started` folds nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessOrphaned {
@@ -1002,8 +1009,8 @@ pub struct ProcessOrphaned {
     /// When the proof first held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<DateTime<Utc>>,
-    /// The proved process's start time: a keep answers only the process it named, and a
-    /// descendant cover reads the start order from it.
+    /// The proved process's start time: the process-attempt id. A positive proof without it
+    /// folds nothing, and a kill matches the live process against it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started: Option<DateTime<Utc>>,
 }
@@ -1013,7 +1020,7 @@ pub struct ProcessOrphaned {
 /// or a job `launchctl list` names on macOS. Reported only for pids an orphan proof
 /// would otherwise hold. Service-managed is intentional: the watch never proves it an
 /// orphan and `proc`/`ps`/`doctor` show it kept. `unit` absent clears it — the process
-/// is gone or its cgroup moved.
+/// is gone or its cgroup moved. A positive report without `started` folds nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProcessService {
@@ -1028,8 +1035,8 @@ pub struct ProcessService {
 }
 
 /// An agent's declaration that a process on `host` it runs on purpose is not an orphan:
-/// the watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the pid
-/// is reused (`started` no longer matches), the owning `agent` retires, or — with no `until`
+/// the watch skips it and `proc`/`ps`/`doctor` show it kept, until `until` passes, the
+/// process exits (`proc.unkept`), the owning `agent` retires, or — with no `until`
 /// set — the owning agent stays down past a restart's length. A descendant inside the
 /// declared `cwd` tree, started at or after the kept process, shares the cover. Written by the owning agent or its lead — or,
 /// for a process no worktree owns, by the agent named in `--for` itself, a domain-lead or
@@ -1044,7 +1051,7 @@ pub struct ProcessKept {
     pub agent: String,
     /// Why it runs on purpose, e.g. `"serving the review build"`.
     pub why: String,
-    /// When the keep lapses on its own; absent means until retire or pid reuse.
+    /// When the keep lapses on its own; absent means until retire or the process exits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<DateTime<Utc>>,
     /// The process's start time: the keep dies with the process it named.
@@ -1053,6 +1060,18 @@ pub struct ProcessKept {
     /// after the kept process, is covered by the same keep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+}
+
+/// The host's scan ends a keep because the process attempt it names is gone or a zombie;
+/// another start on the pid is no end (a stepped clock moves a Linux start). Only the keep's own host writes it; a start that does not name the
+/// standing keep's attempt folds nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessUnkept {
+    pub host: String,
+    pub pid: u32,
+    /// The process start time of the attempt whose keep ends.
+    pub started: DateTime<Utc>,
 }
 
 /// A job `agent` started on `host` with `agent-fleet run --detach`: `pid` is the leader,
@@ -1595,6 +1614,7 @@ impl Known {
             Self::ProcessOrphaned(_) => "proc.orphaned",
             Self::ProcessService(_) => "proc.service",
             Self::ProcessKept(_) => "proc.kept",
+            Self::ProcessUnkept(_) => "proc.unkept",
             Self::ProcessDetached(_) => "proc.detached",
             Self::ProcessHog(_) => "proc.hog",
             Self::ProcessHung(_) => "proc.hung",
@@ -1635,6 +1655,7 @@ impl Known {
             | Self::AgentUnmanaged(_)
             | Self::ProcessOrphaned(_)
             | Self::ProcessService(_)
+            | Self::ProcessUnkept(_)
             | Self::ProcessHog(_)
             | Self::ProcessHung(_)
             | Self::AgentStuck(_) => &[Host],

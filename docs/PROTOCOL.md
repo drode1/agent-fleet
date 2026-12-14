@@ -83,7 +83,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `worktree.gone` | host, path (a `worktree.state` not newer than it does not bring the tree back) | | host |
 | | `worktree.retiring` | host, path, by, at, agent? (a retire owns the tree: until `worktree.retire_ended`, a successful `spawn.result` for a spawn that claims `path` or names `agent` is refused, and the host launches no spawn on it; written only by host `host`, which is `by`; `at` is the attempt) | | host |
 | | `worktree.retire_ended` | host, path, done (true: removed; false: kept), at (the `at` of the `worktree.retiring` it ends: an end of another attempt, or from another host, is refused) | | host |
-| | `worktree.procs` | host, path, procs, rss_kb, cpu_pct, names[], pids[], orphaned (each scan; `procs: 0` once when they end; Linux only — `ps` reports no working directory on macOS) | | host |
+| | `worktree.procs` | host, path, procs, rss_kb, cpu_pct, names[], pids[], orphaned, read_at? (each scan; `procs: 0` once when they end; on macOS the working directories come from the scan's `lsof` read) | | host |
 | | `agent.quota` | host, kind, windows[] ({name, used_pct, resets_at?}), plan?, exhausted, read_at (each minute, when anything but `read_at` changes) | | host |
 | resource | `resource.taken` | host, resource, pid, cwd?, scope?, since | | host |
 | | `resource.waiting` | host, resource, pid, cwd?, scope?, since | | host |
@@ -120,9 +120,10 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `review.verdict` | repo, pr, sha, verdict (`ready`, `changes`) — a verdict on the PR at that sha by `agent-fleet verdict`, which also posts the `VERDICT:` trail comment; `merge` reads the verdict in the PR lifecycle, never the comment. The lifecycle counts the verdict only when the writer is the reviewer it names for the PR at that sha whose spawn succeeded, a lead or root (the implementer's chain included), or the reviewer spawned for it by a lead or root under the legacy `reviewer` profile rule; the PR's own implementer's is refused — the implementer being the first worker whose READY tell named the PR (leads, roots and the reviewer never bind), moving with the work through a handoff, with each replaced predecessor still an implementer of that same work — kept with why only while nothing accepted stands, so `merge` can name its writer. A `changes` verdict is a veto and is never refused on writer grounds. An accepted verdict at the current READY head is not displaced by a newer verdict for another sha. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane `agent-fleet verdict` pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `review.posted` | repo, pr, sha, findings — the independent reviewer's durable report evidence, written by `agent-fleet review-posted` after its PR comment and before its task closes. The PR lifecycle counts it only from the reviewer it names for the PR at that sha, and only once that reviewer spawn has answered ok; because replica order is not causal, the fold keeps a post that arrives before that proof and promotes it when the proof lands; `review-posted` then says the post is pending until the spawn result lands and exits 0, and exits non-zero only when the post does not count. A fresh READY starts a new attempt, which a prior attempt's post cannot satisfy. The comment remains the human-readable trail. The writer is whoever the hub token authenticates — the hub does not authenticate per agent, so in a herdr pane the command pins the pane's agent and refuses a disagreeing `--as` | | agent |
 | | `agent.unmanaged` | host, pid, program?, cwd?, since? — no `program` clears the report; only `host:<host>` may write or clear it | | host |
-| | `proc.orphaned` | host, pid, cwd?, why?, since?, started? — no `why` clears the report; only `host:<host>` may write or clear it. `kill` accepts the proof only while the live process's start time is the recorded `started` (to 1 s) | | host |
-| | `proc.service` | host, pid, unit?, started? — a process a service manager runs, reported only for pids an orphan proof would otherwise hold: a systemd `*.service` cgroup member (a `*.scope` — a login session, a pane — a slice or the root is never one, and whatever the scan's own unit is exempts nothing), or a `launchctl list` job (not `application.*`, not `agent-fleet.*`); service-managed is intentional, never an orphan; no `unit` clears the record; folded only from the host actor it names (`host:<host>`) | | host |
-| | `proc.kept` | host, pid, agent, why, until?, started, cwd? — the owning agent (or its lead, via `agent-fleet keep`) declares the process intentional; `cwd` is where it ran, so a descendant inside that tree started after it is covered too. For a process no worktree owns, `agent` is `--for` or the caller, written by the named agent itself, a domain-lead or the root-coordinator. Folded from an agent actor of that host, or from one of another host (a job it started there over ssh, #328) only while the owner is up and the writer is the owner, in its lead chain, a domain-lead or the root-coordinator. A re-keep replaces, and an `until` already past folds nothing | | agent |
+| | `proc.orphaned` | host, pid, cwd?, why?, since?, started? — one proof state keyed `<host>:<pid>`, with `started` the process-attempt id and `since` that attempt's first proof. A positive proof without `started` folds nothing; `stray in a live worktree` is the report-only state, every other proof the killable `Orphan` state. No `why` is the scan's clear: it touches no keep, nor the service state of its own attempt, and, for this or a newer attempt, leaves an `Unproved` tombstone even with no record yet, so a proof it superseded, folded late, is refused. While a keep stands, a proof of any attempt of that pid is refused. Only `host:<host>` may write or clear it. A write of an older process attempt, or a stale write of the same attempt, is refused. `kill` accepts the proof only from the `Orphan` state and only while the live process's start time is the recorded `started` exactly | | host |
+| | `proc.service` | host, pid, unit?, started? — a process a service manager runs, reported only for pids an orphan proof would otherwise hold: a systemd `*.service` cgroup member (a `*.scope` — a login session, a pane — a slice or the root is never one, and whatever the scan's own unit is exempts nothing), or a `launchctl list` job (not `application.*`, not `agent-fleet.*`); service-managed is intentional, never an orphan. It is another state of the same `<host>:<pid>` proof record; a positive report without `started` folds nothing. No `unit` clears the service state; folded only from the host actor it names (`host:<host>`) | | host |
+| | `proc.kept` | host, pid, agent, why, until?, started, cwd? — the owning agent (or its lead, via `agent-fleet keep`) declares the process intentional, another state of the same `<host>:<pid>` proof record; `cwd` is where it ran, so a descendant inside that tree started after it is covered too. For a process no worktree owns, `agent` is `--for` or the caller, written by the named agent itself, a domain-lead or the root-coordinator. Wherever the writer's pane is, the fold accepts it only while writer and owner are agents the hub knows up and the writer is the owner, in its lead chain, a domain-lead or the root-coordinator. A re-keep replaces, and an `until` already past folds nothing. A keep is never refused as stale against a scan written on the host's clock | | agent |
+| | `proc.unkept` | host, pid, started — the host's scan ends the keep of that process attempt because the process is gone or a zombie. Another start on the kept pid is no end (a stepped wall clock moves a Linux start): a reused pid stays kept, failing closed, until its process exits too. Only `host:<host>` may write it, and a start that does not name the standing keep's attempt folds nothing | | host |
 | | `proc.hog` | host, pgid, procs, pids[]? (first members, at most 1024), cpu_pct?, chain[], started?, since?, stopped?, stopped_at? — a process group at or over 50% CPU for three scans and at least 15 min, owned by no agent pane or held lock; no `cpu_pct` and no `stopped` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.hung` | host, pid, pids[]?, agent?, command?, started?, evidence?, since?, checked? — the topmost hung process an agent started and the hung ones under it (the watch tick, every 2 min); no `evidence` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.detached` | host, pid, agent, cmd?, started?, sid? (the job's own session, Linux: `run --detach` starts it with `setsid`, so sid == pid; kept in `State.job_sessions` past the record's clear, until the agent's `agent.down` or the host's clear with `sid`, sent once no live process holds that session and its number may be reused, or its pid already leads a process newer than the job; neither clear judges a job started after the host's process-table read; a clear with `sid` ends the session and leaves the group records alone; the same agent's later leader record, `sid == pid` and started after the session's job, takes its reused session over; another agent's record never moves a session, as its `started` is its own claim: only the host's end clear does, handing the session to the group record at that pid when it started after the ended session, #477) — a `run --detach` process group: `pid` is the leader's, which is also the group id, `agent` the owner its retire stops, `started` pins the leader against pid reuse; folded only from the agent it names, with `started`; no `started` clears the record, only from the host actor it names (`host:<host>`) — the leader is gone or its pid was reused | | agent, host |
@@ -407,8 +408,11 @@ attribution uses after the full spawn record prunes), `updates` (who asked, each
 kept for 24 h — `disk_sweeps` (who asked, the one host it asks, each host's `sweep.result`) keyed
 by `sweep.requested` id, kept for 24 h — `quotas` (windows, plan, exhausted, read_at, exhausted_since — when the reports
 first showed the account out) keyed by `<host>:<kind>`, `hogs` (the hot process-group report and
-when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `kept` (agent, by, why,
-until?, started, cwd?, since — a `proc.kept` while it holds) keyed by `<host>:<pid>`,
+when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `proofs` (one
+process-attempt state — killable or report-only scan proof, keep or service claim, or the
+unproved tombstone; every scan or claim state carries the attempt's mandatory `started`, and
+a tombstone prunes 24 h after its last accepted write so cleared pids do not accumulate forever)
+keyed by `<host>:<pid>`,
 `tasks` (`phase` — queued; owned with owner/assignment/assigned_at/sub-state; orphaned with
 last owner/assignment/sub-state; or finished with outcome/by/terminal plus the assignment and
 last owner it had, when it had them — plus since, lead, expect?, blocked_by, handoffs; each task
@@ -739,7 +743,12 @@ Every 5 minutes the host agent scans its machine. It writes facts, never verdict
   databases, test suites. Processes whose working directory is in a worktree, outside every
   agent's tree, are grouped per worktree (`worktree.procs`). A process still running in a
   *deleted* directory beside the worktrees is an orphan: nothing that could stop it knows it is
-  there. An ssh ControlMaster (argv retitled `ssh: <ControlPath> [mux]`, under init because
+  there. A deleted-directory group also drops any pid a live keep covers (the live parentage
+  walk proves the cover), or may cover while the pid's own cwd is unreadable, so the record's
+  kill line never contradicts the keep. An empty process table, or one with no working
+  directories at all, is no evidence: the scan stops rather than clearing proofs, keeps,
+  detached-job records or sessions from it. An ssh
+  ControlMaster (argv retitled `ssh: <ControlPath> [mux]`, under init because
   ControlPersist backgrounds it; or an `ssh -M`) and what runs under it are never orphans:
   every later ssh/git call rides its socket. Nor is a crashpad handler (Chrome's or an Electron
   app's `chrome_crashpad_handler`), which detaches to init on purpose, while the browser it was
@@ -771,7 +780,7 @@ how many worktrees may hold any of a set of resources at once.
 | `duplicate` | two agents in one worktree, or two agents' worktrees changing the same files (lockfiles aside) |
 | `forgotten` | a worktree herdr made (`herdr`; spawn makes its worktrees through herdr) that no agent works in, with unsaved work for an hour, or clean and 3 days untouched, or clean with processes still running 10 min after it last changed; running processes are named, dirty files that are only moved submodule pointers say so, and `agent-fleet kill` accepts them unless the worktree is a main checkout |
 | `unpushed` | an agent's worktree holding commits no remote has for an hour |
-| `orphan` | processes running in a deleted, retired or unheld worktree, with their pids; a `stray in a live worktree` is reported the same way but carries no kill hint (the fleet never proves it, the tree's agent can kill it itself). A proof a still-live `proc.kept` on the same pid answers is no finding and no killable pid — a covered descendant's record stands until the host's scan clears it |
+| `orphan` | processes running in a deleted, retired or unheld worktree, with their pids; a `stray in a live worktree` is reported the same way but carries no kill hint (the fleet never proves it, the tree's agent can kill it itself). A keep or service claim is a different state of the same proof record, never a second record beside it; a covered descendant's scan record stands until the host's scan clears it |
 | `kept` | a `proc.kept` still holding (an `until` keep to its deadline, an `until`-less one while its owner is up or only briefly down), with the pid, its `why`, the owner — and the writer when it was the owner's lead or the lead naming an owner for an unowned pid — and `until` when set; or a `proc.service` ownership, shown `service <unit>`; either carries no kill hint |
 | `hog` | a process group no agent pane or held lock owned stayed at or over 50% CPU for three scans and at least 15 minutes, with its parent chain; while every member is a proved orphan and no member is named by a `proc.kept` record — one lapsed only by its owner being down never licences a stop — it carries the kill command, and once the host stopped one it stays visible for an hour |
 | `breach` | more worktrees hold a rule's resources than its `max`, while the rule lasts |
@@ -1334,7 +1343,17 @@ refuses, killing nothing, when any pid is:
 
 It kills the caller's own processes (its agent's tree) and orphans `doctor` proved: processes in
 a deleted, retired or unheld worktree or a `forgotten` linked worktree (never a repository's
-main checkout) (on Linux, still in that directory). It kills an orphan (parent pid 1,
+main checkout), still in that directory where the proof is cwd-backed; a cwd that cannot
+be re-read disproves nothing and refuses. The worktree group's pid list is legacy
+cwd-backed proof bounded by its `read_at`, the scan's conservative process-table read time —
+a process started after it may be a reuse, not the process the scan grouped; where the same `<host>:<pid>` has an explicit proof record,
+that record's state wins: report-only, a keep that still holds, service or unproved refuses,
+and an orphan proof must also match the live process start. A live keep covering the pid in the process
+table `kill` just read refuses either proof, even in the scan-latency window before the host
+clears it; while a cwd-declared keep stands, an unreadable process table or target cwd refuses
+too, because the missing cwd cannot disprove the cover. The identity the checks read is bound
+by pid and exact start time: a process that is gone, a zombie or whose pid was reused takes
+neither TERM nor the later KILL. It kills an orphan (parent pid 1,
 `systemd` or `launchd`) whose working directory is inside the caller's worktree, and every
 descendant of that orphan with it, unless the orphan's path is also inside a worktree
 recorded for another agent. The caller's worktree is the one from its most recent `spawn.result`
@@ -1595,13 +1614,17 @@ login shell or a `tmux`/`screen` server. Everything else attribution names is sp
 only. The marks make `kill` work the same way: a process
 marked for the caller — its own detached job, or a leftover of a tree it runs from — is
 killable by it wherever the mark places no recorded worktree (#224, #143).
-A process a `proc.kept` still covers — the pid's start time still the one it declared, and
-the keep holding — carries no proof at all: the scan reports nothing for it, a stale
-record clears, and no hot group can stop through it. A descendant of the kept process,
-inside its declared `cwd` tree and started at or after it, is covered the same — only the
-scan, walking real parentage, clears its record; where only the records are read —
-`doctor`'s findings, `proc`'s verdict — a keep answers for the pid it names alone, so a
-reparented stray that shares the tree but not the parentage keeps proving. Nor does a process with a live
+A process a `proc.kept` covers — the pid's start time still the one it declared — carries
+no scan proof at all. Proof, report-only visibility, keep and service ownership are states of
+one record keyed `<host>:<pid>`; `started` is the attempt id. A scan proof without it folds
+nothing, a live claim wins over a scan proof of the same attempt, a proof of a newer attempt
+is a new process rather than a write against the old one, and an older attempt's late event
+is refused. A scan clear ends only a scan-proof state, a keep's end only the keep state, and
+a service clear only the service state. A descendant of the kept process, inside its declared
+`cwd` tree and started at or after it, is covered the same — only the scan, walking real
+parentage, clears its record; where only the records are read — `doctor`'s findings,
+`proc`'s verdict — a keep answers for the pid it names alone, so a reparented stray that
+shares the tree but not the parentage keeps proving. Nor does a process with a live
 `agent-fleet` process at or under it, or anything under such a process: a shell backgrounded
 around `agent-fleet merge … | tail` waits on it; once that child exits, the other proofs apply
 again (#377). `agent-fleet keep <pid> --why
@@ -1611,11 +1634,14 @@ process runs in, or its lead (for a process no worktree owns: the caller itself,
 agents the hub knows up, on any host: an agent whose pane is on another host keeps, on this
 one, the job it started here over ssh. An id the hub does not know is refused. The write uses
 this host's token: a host-scoped token (`agent:<host>`) posts only as this host's agents, so a
-keep for an agent of another host needs a token that may post as it. The keep ends when `until` passes, when the pid is reused,
-or when the owning agent retires, and one without an `until` also lapses once the owning
+keep for an agent of another host needs a token that may post as it. The keep ends when `until` passes, when the owning agent retires, or when the host's scan
+finds the process gone or a zombie (`proc.unkept`; a process started after the scan's table
+read is not judged gone; another start on the pid is not an end, so a reused pid stays kept
+until its process exits), and one without an `until` also lapses once the owning
 agent has been down for `KEEP_DOWN_GRACE` — a little over two scans, so a restart or a
-reboot gap is no proof — holding again if the agent comes back — and `ps`, `doctor` (a `kept` finding) and `agent-fleet
-proc` show it while it holds.
+reboot gap is no proof — holding again if the agent comes back. That lapse is not an end:
+the record still blocks scan proof and any automatic stop, because the owner may return.
+`ps`, `doctor` (a `kept` finding) and `agent-fleet proc` show it while it holds.
 
 `agent-fleet run --detach <cmd>…` is how an agent starts a job that must outlive its shell
 (a build that runs for hours). The job is spawned in its own session, so its own process group, with
@@ -1740,9 +1766,7 @@ dead lock owner also lists the simulators booted on the host, which may keep its
 with the `xcrun simctl shutdown` that releases them. Doctor shows `proc.hung` as `hung` findings
 (subject `<host>:<pid>`), `agent-fleet kill` accepts its pids as above, and `agent-fleet proc
 <pid>` prints what the log says of a pid on this host: `hung`, `kept` (a `proc.kept` on
-the pid itself still holding — a stale orphan record under it reads `kept` until the
-scan clears it —
-or a `proc.service` ownership, shown `service <unit>`),
+the pid itself still holding, or a `proc.service` ownership, shown `service <unit>`),
 `orphan`, `waiting`, `no report` or `gone`. Apart from a hog group whose every member is a proved orphan and none still named by a `proc.kept` record, nothing is killed
 automatically.
 
@@ -1783,7 +1807,11 @@ daemon keeps the tree as its cwd but is never a leftover, and the panes it holds
 swept), an ssh ControlMaster or its ProxyCommand (a `git push` in the tree can leave one
 there), a live browser's crashpad handler, under a live parent the fleet cannot name (an ssh shell, an editor), in another
 agent's tree or the caller's own is never stopped, and a descendant that left the leftover's
-group — a setsid'd daemon — is a tree of its own. With no `retire` hook to judge it a tree
+group — a setsid'd daemon — is a tree of its own. Nor is a process another agent's keep
+covers under the automatic-stop rule, proved or undecidable from an unreadable cwd; because a
+detached job's group signal is indivisible, one covered member refuses the whole group. Only
+the retire of the owning agent itself exempts that agent's keeps, which the successful retire
+ends; a tree cleanup retires no agent and honors them. With no `retire` hook to judge it a tree
 still held by one of these is refused as before.
 A hook or command that outlives its time limit (the `ready` and `retire` scripts, the sweep,
 a tool call the host checks) is killed with its whole process group — its grandchildren go

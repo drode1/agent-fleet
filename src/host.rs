@@ -2891,6 +2891,7 @@ impl Host {
             merged: &merged,
             reviewer,
             transcripts: &transcripts,
+            protect: Some(crate::retire::protect_for(cx.state, &self.cfg.host, None)),
         };
         // Nothing is resolved or closed unless the read itself says the retire goes.
         match crate::retire::assess(&plan, t, Some(crate::retire::Decide::Stash)) {
@@ -4156,6 +4157,18 @@ impl Host {
         }
     }
 
+    /// The `since` a scan proof keeps on republish: only the same process attempt's first
+    /// proof. A reused pid's proof starts its own evidence window.
+    fn orphan_since(
+        known: Option<&crate::state::Orphan>,
+        started: Option<chrono::DateTime<chrono::Utc>>,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> chrono::DateTime<chrono::Utc> {
+        known
+            .filter(|o| Some(o.started) == started)
+            .map_or(now, |o| o.since)
+    }
+
     async fn scan_once(
         self: &Arc<Self>,
         prev: &mut HashMap<String, (u64, Instant)>,
@@ -4174,9 +4187,15 @@ impl Host {
             Instant::now(),
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
-        // What started after this is not in the table yet: no clear below may judge it gone.
+        // A process started after the table read begins may be missing from it: no clear
+        // below may judge it gone, and legacy proof cannot name it the scan's process.
         let read_at = Utc::now();
         let procs = scan::table_wait().await.unwrap_or_else(scan::Procs::read);
+        if !scan::clear_safe(&procs) {
+            anyhow::bail!(
+                "process table empty or without working directories: no scan fact is safe to clear"
+            );
+        }
         let gap = t0.elapsed().as_millis() as u64;
         let mut repos: BTreeSet<String> = self.cfg.repos.iter().cloned().collect();
         match self.cfg.checkouts_now() {
@@ -4333,7 +4352,9 @@ impl Host {
                 }
             }
         }
-        let mut groups = scan::by_worktree(&procs, &agent_pids, &all, |d| Path::new(d).exists());
+        let mut groups = scan::by_worktree(&procs, &agent_pids, &all, |d| {
+            Path::new(d).try_exists().ok()
+        });
         // Agent programs outside every herdr pane tree: every agent runs in herdr. Managed =
         // any ancestor is `herdr`; the host's own tree (its `devin auth status` refresh) is
         // out, and so is a program's own infrastructure — an `app-server`/`daemon`
@@ -4567,6 +4588,22 @@ impl Host {
         // `still_orphaned` proof) reads it as "the pids the fleet may act on". A pid
         // attribution still gives to a live agent — its own detached job, however it
         // leaked into a deleted worktree — is nobody's to signal (#449).
+        let group_now = chrono::Utc::now();
+        // A keep's cover is kill evidence too: in a deleted-worktree group, a descendant
+        // inside its tree never joins the kill line merely because the keep was written
+        // after the group's scan proof. An unreadable cwd cannot disprove that cover.
+        for g in groups.values_mut().filter(|g| g.orphaned) {
+            g.pids.retain(|pid| {
+                !scan::keep_covers_for_automation(state, &procs, &self.cfg.host, *pid, group_now)
+                    && !scan::keep_cover_unknown_for_automation(
+                        state,
+                        &procs,
+                        &self.cfg.host,
+                        *pid,
+                        group_now,
+                    )
+            });
+        }
         scan::drop_live_owned(&mut groups, &procs, &attrib, &up, &held);
         for (path, g) in &groups {
             let (rss_kb, _) = procs.sum(&g.pids);
@@ -4584,6 +4621,7 @@ impl Host {
                 names: names.into_iter().take(8).map(str::to_string).collect(),
                 pids: g.pids.iter().take(20).copied().collect(),
                 orphaned: g.orphaned,
+                read_at: Some(read_at),
             })))
             .await;
         }
@@ -4675,29 +4713,32 @@ impl Host {
         // A service manager's own process is intentional however it reparents: it
         // carries no orphan proof, and `proc.service` names its unit for the views.
         let serviced = scan::spare_services(&procs, &mut proved);
-        // A zombie has exited: nothing to prove orphaned or to kill.
-        proved.retain(|p, _| procs.0.get(p).is_none_or(|x| !x.zombie));
+        // A zombie has exited: nothing to prove orphaned or to kill. No live start, no
+        // proof: the scan cannot name the process attempt a later kill would have to match.
+        proved.retain(|p, _| {
+            procs
+                .0
+                .get(p)
+                .is_some_and(|x| !x.zombie && x.started.is_some())
+        });
         let now = chrono::Utc::now();
-        // What a live keep covers is no orphan — the kept pid, or a descendant inside its
-        // declared cwd tree that started at or after it: it carries no proof, so the
+        // What a live keep covers — or may cover while its cwd is unreadable — is no orphan:
+        // the kept pid, or a descendant inside its declared cwd tree that started at or
+        // after it. It carries no proof, so the
         // reports skip it, no hot-group stop can prove it killable, and a stale record
         // clears below.
         proved.retain(|pid, _| {
-            state
-                .covering_keep(
+            // A standing keep record refuses any proof of its pid; publishing one each scan
+            // would only be refused again.
+            state.keep(&self.cfg.host, *pid).is_none()
+                && !scan::keep_covers_for_automation(state, &procs, &self.cfg.host, *pid, now)
+                && !scan::keep_cover_unknown_for_automation(
+                    state,
+                    &procs,
                     &self.cfg.host,
                     *pid,
-                    procs.0.get(pid).and_then(|p| p.started),
-                    procs.0.get(pid).and_then(|p| p.cwd.as_deref()),
-                    // the kept pid must still run the process the keep named — a reused
-                    // keep pid covers nothing — and `pid` descend from it
-                    |k| {
-                        procs.0.get(&k.pid).and_then(|p| p.started) == Some(k.started)
-                            && procs.under_any(*pid, &HashSet::from([k.pid]))
-                    },
                     now,
                 )
-                .is_none()
         });
         // A live agent's own — by env marker, `run --detach` group, or a cwd inside its
         // tree, its own or any attributed ancestor's — is never an orphan, whatever the
@@ -4708,21 +4749,22 @@ impl Host {
             let cwd = procs.0.get(&pid).and_then(|p| p.cwd.clone());
             let started = procs.0.get(&pid).and_then(|p| p.started);
             seen_strays.insert(pid);
-            let key = format!("{}:{pid}", self.cfg.host);
-            let known = state.orphans.get(&key);
-            if known.is_none_or(|o| o.why != why.as_str() || o.cwd != cwd || o.started != started) {
+            let known = state.orphan(&self.cfg.host, pid);
+            if known
+                .is_none_or(|o| o.why != why.as_str() || o.cwd != cwd || Some(o.started) != started)
+            {
                 self.publish(self.presence(Known::ProcessOrphaned(ProcessOrphaned {
                     host: self.cfg.host.clone(),
                     pid,
                     cwd,
                     why: Some(why.clone()),
-                    since: Some(known.map_or(now, |o| o.since)),
+                    since: Some(Self::orphan_since(known, started, now)),
                     started,
                 })))
                 .await;
             }
         }
-        for o in state.orphans.values() {
+        for o in state.orphans() {
             if o.host == self.cfg.host && !seen_strays.contains(&o.pid) {
                 self.publish(self.presence(Known::ProcessOrphaned(ProcessOrphaned {
                     host: self.cfg.host.clone(),
@@ -4730,20 +4772,22 @@ impl Host {
                     cwd: None,
                     why: None,
                     since: None,
-                    started: None,
+                    started: Some(o.started),
                 })))
                 .await;
             }
         }
         let mut seen_services = HashSet::new();
         for (&pid, unit) in &serviced {
-            seen_services.insert(pid);
-            let key = format!("{}:{pid}", self.cfg.host);
             let started = procs.0.get(&pid).and_then(|p| p.started);
+            seen_services.insert(pid);
+            // A standing keep refuses a service report of its pid: it would be refused again.
+            if started.is_none() || state.keep(&self.cfg.host, pid).is_some() {
+                continue;
+            }
             if state
-                .services
-                .get(&key)
-                .is_none_or(|s| s.unit != *unit || s.started != started)
+                .service(&self.cfg.host, pid)
+                .is_none_or(|s| s.unit != *unit || Some(s.started) != started)
             {
                 self.publish(self.presence(Known::ProcessService(ProcessService {
                     host: self.cfg.host.clone(),
@@ -4754,13 +4798,29 @@ impl Host {
                 .await;
             }
         }
-        for s in state.services.values() {
+        for s in state.services() {
             if s.host == self.cfg.host && !seen_services.contains(&s.pid) {
                 self.publish(self.presence(Known::ProcessService(ProcessService {
                     host: self.cfg.host.clone(),
                     pid: s.pid,
                     unit: None,
-                    started: None,
+                    started: Some(s.started),
+                })))
+                .await;
+            }
+        }
+        // A keep ends when its process is gone or a zombie. Another start on its pid is
+        // not proof of an end: on Linux the start is boot time plus ticks, and a stepped
+        // wall clock moves boot time, so the kept process itself reads another start. A
+        // reused pid stays kept (fail closed) until that process exits too. A keep written
+        // just after this table was read is not judged gone.
+        for k in state.kepts().filter(|k| k.host == self.cfg.host) {
+            let ended = procs.0.get(&k.pid).is_none_or(|p| p.zombie);
+            if ended && !scan::after_read(k.started, read_at) {
+                self.publish(self.presence(Known::ProcessUnkept(ProcessUnkept {
+                    host: self.cfg.host.clone(),
+                    pid: k.pid,
+                    started: k.started,
                 })))
                 .await;
             }
@@ -4827,10 +4887,11 @@ impl Host {
             // lapsed only by its owner going down — the owner may return — is no
             // license to kill what it covered.
             if !crate::hog::orphan_group(&hog, &proved)
-                || hog
-                    .pids
-                    .iter()
-                    .any(|pid| state.kept.contains_key(&format!("{}:{pid}", self.cfg.host)))
+                || hog.pids.iter().any(|pid| {
+                    state
+                        .kepts()
+                        .any(|k| k.host == self.cfg.host && k.pid == *pid)
+                })
             {
                 continue;
             }
@@ -4848,7 +4909,13 @@ impl Host {
             if targets.len() != hog.pids.len() {
                 continue;
             }
-            match scan::stop_identified(&targets, scan::GRACE).await {
+            let host = self.cfg.host.clone();
+            let protect = |table: &scan::Procs, pid: u32| {
+                let at = Utc::now();
+                scan::keep_covers_for_automation(state, table, &host, pid, at)
+                    || scan::keep_cover_unknown_for_automation(state, table, &host, pid, at)
+            };
+            match scan::stop_identified_guarded(&targets, scan::GRACE, &protect).await {
                 Ok(how) => {
                     self.publish(self.presence(Known::ProcessHog(ProcessHog {
                         host: self.cfg.host.clone(),
@@ -6561,6 +6628,29 @@ pub(crate) mod tests {
             },
         )]);
         assert_eq!(kill_ground(&dead), ["/w/a"], "control: the dead tree is");
+    }
+
+    #[test]
+    fn an_orphan_since_belongs_to_its_process_attempt() {
+        let t0 = "2026-01-01T00:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .unwrap();
+        let first = crate::state::Orphan {
+            host: "h".into(),
+            pid: 42,
+            cwd: None,
+            why: "worktree gone".into(),
+            since: t0,
+            started: t0,
+        };
+        let now = t0 + chrono::Duration::minutes(10);
+        assert_eq!(Host::orphan_since(Some(&first), Some(t0), now), t0);
+        assert_eq!(
+            Host::orphan_since(Some(&first), Some(t0 + chrono::Duration::minutes(1)), now),
+            now,
+            "a reused pid starts a new evidence window"
+        );
+        assert_eq!(Host::orphan_since(Some(&first), None, now), now);
     }
 
     #[test]

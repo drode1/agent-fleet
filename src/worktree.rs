@@ -180,7 +180,14 @@ fn leftovers(
         {
             continue;
         }
-        if fleet.contains(&pid) || procs.under_any(pid, &fleet) || mine.contains(&pid) {
+        if p.zombie {
+            continue;
+        }
+        if p.service.is_some()
+            || fleet.contains(&pid)
+            || procs.under_any(pid, &fleet)
+            || mine.contains(&pid)
+        {
             guarded.insert(p.name.clone());
         } else {
             stop.push(crate::scan::Leftover {
@@ -502,7 +509,14 @@ pub async fn run(
                 }
             }
             if !r.stops.is_empty() {
-                match crate::scan::stop(&r.stops, &r.path, crate::scan::GRACE).await {
+                let protect = |table: &crate::scan::Procs, pid: u32| {
+                    let at = chrono::Utc::now();
+                    crate::scan::keep_covers_for_automation(s, table, &host, pid, at)
+                        || crate::scan::keep_cover_unknown_for_automation(s, table, &host, pid, at)
+                };
+                match crate::scan::stop_guarded(&r.stops, &r.path, crate::scan::GRACE, &protect)
+                    .await
+                {
                     Ok(line) => out += &format!("  {line}\n"),
                     Err(e) => {
                         out += &format!("  could not stop all in {}: {e}; kept\n", r.path);
@@ -836,6 +850,25 @@ mod tests {
             blocked(false, false, None, &dead(), 0, &guarded[1..2]).unwrap(),
             "cargo runs in it (an agent's or yours)"
         );
+    }
+
+    #[test]
+    fn leftovers_never_stop_a_service_or_a_zombie() {
+        let mut service = proc(1, "fileserver", "/w/done/srv");
+        service.service = Some("files.service".into());
+        let mut zombie = proc(1, "old-worker", "/w/done");
+        zombie.zombie = true;
+        let procs = Procs(std::collections::HashMap::from([
+            (1, proc(0, "init", "/")),
+            (10, service),
+            (11, zombie),
+        ]));
+        let (stop, guarded) = leftovers(&procs, "/w/done", &HashSet::new());
+        assert!(
+            stop.is_empty(),
+            "service-owned and dead processes are not leftovers"
+        );
+        assert_eq!(guarded, ["fileserver"]);
     }
 
     #[tokio::test]
