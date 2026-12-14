@@ -1813,6 +1813,35 @@ async fn reclaim(host: &Host, checkout: &Path, branch: &str, state: &State) -> b
 
 /// `ready` runs inside a NEW worktree with its path as $1, before the agent starts. The script
 /// is the host checkout's copy — the worktree the request made is not a config source.
+/// A repository's own ready hook, run when its fleet.toml names no `ready` (#590).
+pub(crate) const REPO_READY: &str = ".agent-fleet/ready.sh";
+
+/// Whether the new worktree's own `REPO_READY` runs: only the copy committed on the default
+/// branch (`origin/HEAD`), as for a repo's `[sweep] clean`, so neither an edit nor a branch of
+/// the host's clone becomes code the host runs. The tree's copy, not the host clone's: the tree
+/// was just made from `base`, while the clone's HEAD may be days old. A copy on disk that does
+/// not qualify is logged and skipped.
+async fn repo_ready(wt: &Path) -> bool {
+    if !wt.join(REPO_READY).is_file() {
+        return false;
+    }
+    let key = format!("origin/HEAD:{REPO_READY}");
+    let checked = match crate::sweep::git(wt, &["cat-file", "-e", &key]).await {
+        Err(e) => Err(format!("not committed on origin/HEAD ({e})")),
+        Ok(_) => crate::sweep::git(wt, &["diff", "--quiet", "origin/HEAD", "--", REPO_READY])
+            .await
+            .map_err(|_| "differs from origin/HEAD".to_string()),
+    };
+    if let Err(why) = &checked {
+        eprintln!(
+            "agent-fleet host: {} not run in {}: {why}",
+            REPO_READY,
+            wt.display()
+        );
+    }
+    checked.is_ok()
+}
+
 async fn run_ready(checkout: &Path, worktree: &str, ready: &str) -> Result<()> {
     let script = checkout.join(ready);
     if !script.is_file() {
@@ -2891,10 +2920,14 @@ async fn run_spawn(
     {
         let _ = std::fs::write(gd.join(crate::scan::SPAWN_MARK), &r.agent);
     }
-    if made.fresh
-        && let Some(ready) = &cfg.ready
-    {
-        run_ready(&checkout, &wt, ready).await?;
+    if made.fresh {
+        match &cfg.ready {
+            Some(r) => run_ready(&checkout, &wt, r).await?,
+            None if repo_ready(Path::new(&wt)).await => {
+                run_ready(Path::new(&wt), &wt, REPO_READY).await?
+            }
+            None => {}
+        }
     }
     pane_ready(
         &host.cfg.herdr_socket,
@@ -4295,7 +4328,94 @@ mod tests {
 
     use super::*;
 
-    /// #455: an `agent.seen` already `working` is a sighting of `working` too.
+    /// A clone of a new bare origin whose default branch commits `REPO_READY` (`origin/HEAD`
+    /// set, as a fleet checkout has it). Returns the clone.
+    fn clone_with_ready(t: &Path) -> PathBuf {
+        let git = |dir: &Path, args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .args(["-c", "user.email=t@t", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(dir)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?}");
+        };
+        let (origin, seed, wt) = (t.join("o.git"), t.join("seed"), t.join("wt"));
+        git(
+            t,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                origin.to_str().unwrap(),
+            ],
+        );
+        git(
+            t,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                seed.to_str().unwrap(),
+            ],
+        );
+        std::fs::create_dir(seed.join(".agent-fleet")).unwrap();
+        std::fs::write(seed.join(REPO_READY), "#!/bin/sh\ntouch \"$1/ready-ran\"\n").unwrap();
+        git(&seed, &["add", "--chmod=+x", REPO_READY]);
+        git(&seed, &["commit", "-qm", "ready"]);
+        git(&seed, &["push", "-q", "origin", "HEAD:main"]);
+        git(
+            t,
+            &[
+                "clone",
+                "-q",
+                origin.to_str().unwrap(),
+                wt.to_str().unwrap(),
+            ],
+        );
+        wt
+    }
+
+    /// #590: a tree's `.agent-fleet/ready.sh` runs only as committed on origin/HEAD.
+    #[tokio::test]
+    async fn only_the_ready_sh_committed_on_the_default_branch_runs() {
+        let t = tempfile::tempdir().unwrap();
+        let wt = clone_with_ready(t.path());
+        assert!(repo_ready(&wt).await);
+        let script = wt.join(REPO_READY);
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        assert!(!repo_ready(&wt).await, "edited in the tree");
+        let st = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-qam",
+                "x",
+            ])
+            .current_dir(&wt)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(
+            !repo_ready(&wt).await,
+            "committed on a branch, not on origin/HEAD"
+        );
+        std::fs::remove_file(&script).unwrap();
+        assert!(!repo_ready(&wt).await, "none");
+        let bare = t.path().join("plain");
+        std::fs::create_dir_all(bare.join(".agent-fleet")).unwrap();
+        std::fs::write(bare.join(REPO_READY), "#!/bin/sh\n").unwrap();
+        assert!(!repo_ready(&bare).await, "not a repository");
+    }
+
     #[test]
     fn an_agent_seen_working_counts_as_reaching_working() {
         let since = Utc::now();
@@ -10965,6 +11085,33 @@ profile = "devin"
         .await;
         assert!(result(&host).unwrap().ok);
         assert!(wt.join("ready-ran").exists(), "the checkout's ready ran");
+    }
+
+    /// #590: with no `ready` in fleet.toml, the new tree's `.agent-fleet/ready.sh`, as committed
+    /// on origin/HEAD, runs in it.
+    #[tokio::test]
+    async fn with_no_ready_key_the_tree_s_committed_ready_sh_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        checkout(dir.path());
+        let wt = clone_with_ready(dir.path());
+        let (host, _stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        execute(
+            &host,
+            "req1",
+            &spawn_of(req(None)),
+            &State::default(),
+            busy(&host),
+        )
+        .await;
+        assert!(result(&host).unwrap().ok);
+        assert!(
+            wt.join("ready-ran").exists(),
+            "the tree's committed ready.sh ran"
+        );
     }
 
     fn retire_cfg(co: &Path, script: &str) {

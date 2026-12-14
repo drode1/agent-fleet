@@ -4345,6 +4345,23 @@ fn review_post_outcome(
 mod tests {
     use super::*;
 
+    /// #590: worktrees that share one cargo target dir share one test binary, judged fresh by
+    /// source mtimes, so `cargo test` in one tree can run a binary another tree built and
+    /// report its green. cargo runs unit tests in the package root; a binary built elsewhere
+    /// carries that other root.
+    #[test]
+    fn this_test_binary_was_built_from_this_tree() {
+        // The tree that built it may be gone: keep its path, so the message below still prints.
+        let built = std::fs::canonicalize(env!("CARGO_MANIFEST_DIR"))
+            .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+        let here = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(
+            built, here,
+            "this test binary was built from another checkout: give each worktree its own cargo \
+             target dir (#590)"
+        );
+    }
+
     #[test]
     fn task_add_reclaims_a_finished_task_by_naming_its_terminal_state() {
         let a = "agent:h/s/a";

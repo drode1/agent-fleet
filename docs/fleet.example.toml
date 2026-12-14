@@ -19,6 +19,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
                                  # SLUG, ISSUE, TITLE, BRANCH, SCOPE, HOST, LEVEL, LEAD, HANDOFF, REF, TASK,
                                  # each [vars] key and each `spawn --set KEY=VALUE`
 # ready = "scripts/worktree-ready.sh"   # run inside a NEW worktree with its path as $1, before the agent starts
+#                                       # absent: the new tree's .agent-fleet/ready.sh, as committed on origin/HEAD
 # retire = "scripts/worktree-retire.sh" # run with a closed agent's worktree as $1, under the retire locks;
 #                                       # `--decide=delete` follows when uncommitted changes were accepted,
 #                                       # and AGENT_FLEET_RETIRE_LOCK_FD names the repo lock it may re-enter;

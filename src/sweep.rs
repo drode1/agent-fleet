@@ -450,7 +450,7 @@ impl Report {
 
 /// `git -C dir`, pinned like retire's: no fsmonitor command, no hooks, no inherited index —
 /// a checkout's config is not trusted input.
-async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
+pub(crate) async fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = tokio::process::Command::new("git")
         .args([
             "-c",

@@ -25,6 +25,15 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+Each worktree builds into its own `target/` (cargo's default; retire removes it with the tree).
+Never point two worktrees at one target dir (`build.target-dir`, `CARGO_TARGET_DIR`): the test
+binary's name does not depend on the checkout and cargo judges it fresh by source mtimes, so
+one tree's `cargo test` or clippy can run on another tree's build and report its result (#590).
+A full `cargo test` then fails in `this_test_binary_was_built_from_this_tree`; a filtered run, a
+`--test` target and clippy are not caught, so the rule is the fix and the test only a tripwire.
+A fleet spawn gets this from `.agent-fleet/ready.sh` (`target-dir = "target"` in the tree's
+`.cargo/config.toml`, which also keeps it small); `CARGO_TARGET_DIR` in the environment still wins.
+
 Try a change against a throwaway fleet, never against one you depend on. `./dev` gives each
 worktree its own, from `.agent-fleet/dev.toml` (details in [docs/DEV.md](docs/DEV.md#this-repositorys-own-devtoml)):
 
