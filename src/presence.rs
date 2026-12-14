@@ -8,7 +8,53 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::event::AgentState;
-use crate::state::{Agent, Usage};
+use crate::state::{Agent, State, Usage};
+
+/// How long an agent is down before it counts as gone: until then it may be back (a herdr
+/// restart, a pane at its shell).
+const DOWN_FOR: chrono::Duration = chrono::Duration::hours(1);
+
+/// Where an agent is in its life, judged against its latest spawn. Derived here and only here:
+/// callers match on it (#502).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Life {
+    Unknown,
+    /// Not up, and a spawn under its id is not answered yet.
+    Requested { at: DateTime<Utc> },
+    Up,
+    /// Down under `DOWN_FOR`: it may return.
+    Down,
+    Gone,
+    /// Retired since its latest spawn.
+    Retired,
+}
+
+impl State {
+    pub fn life(&self, agent: &str, now: DateTime<Utc>) -> Life {
+        if self.agents.contains_key(agent) {
+            return Life::Up;
+        }
+        let spawn = crate::spawn::find_spawn(self, agent);
+        if let Some(sp) = spawn
+            && crate::cache::respawning(self, agent)
+        {
+            return Life::Requested { at: sp.since };
+        }
+        let retired = self.retires.values().any(|r| {
+            r.request.agent == agent
+                && r.result.as_ref().is_some_and(|x| x.ok)
+                && spawn.is_none_or(|sp| r.since >= sp.since)
+        });
+        if retired {
+            return Life::Retired;
+        }
+        match self.agents.away_since(agent) {
+            Some(at) if now - at >= DOWN_FOR => Life::Gone,
+            Some(_) => Life::Down,
+            None => Life::Unknown,
+        }
+    }
+}
 
 /// How long an away agent is remembered.
 const AWAY_KEPT: chrono::Duration = chrono::Duration::hours(24);
@@ -363,6 +409,32 @@ mod tests {
 
     fn t(s: i64) -> DateTime<Utc> {
         DateTime::from_timestamp(1_000_000 + s, 0).unwrap()
+    }
+
+    #[test]
+    fn a_respawn_is_requested_not_dead_and_an_old_retire_is_not_this_lifes() {
+        let now = t(100_000);
+        let a = "agent:h/s/a";
+        let mut s = State::default();
+        let spawn = |since, result: Option<serde_json::Value>| {
+            serde_json::from_value::<crate::state::Spawn>(serde_json::json!({
+                "request": {
+                    "name": "a", "agent": a, "host": "h", "session": "s", "repo": "r",
+                    "branch": "b", "profile": "p", "brief": "x", "why": "t"
+                },
+                "by": "human:x", "project": "p", "since": since, "result": result
+            }))
+            .unwrap()
+        };
+        assert_eq!(s.life(a, now), Life::Unknown);
+        s.agents.insert_away(a.into(), now - chrono::Duration::minutes(5));
+        assert_eq!(s.life(a, now), Life::Down);
+        s.agents.insert_away(a.into(), now - DOWN_FOR);
+        assert_eq!(s.life(a, now), Life::Gone);
+        s.spawns.insert("sp".into(), spawn(t(50), None));
+        assert_eq!(s.life(a, now), Life::Requested { at: t(50) });
+        assert_eq!(crate::sweep::dead_for(&s, a, now), None);
+        assert_eq!(crate::doctor::escalate(&s, a), None);
     }
 
     fn up(session: &str) -> Move<'_> {

@@ -2614,8 +2614,12 @@ impl Host {
                 .as_deref()
                 .is_some_and(|w| scan::real(w) == t)
                 || claim.marked.as_deref() == Some(s.request.agent.as_str());
-            let stale = crate::sweep::dead_for(cx.state, &s.request.agent, cx.now)
-                .is_some_and(|d| d >= claim.after);
+            // An unanswered spawn ages from its request: that is what this answers.
+            let age = match cx.state.life(&s.request.agent, cx.now) {
+                crate::presence::Life::Requested { at } => (cx.now - at).to_std().ok(),
+                _ => crate::sweep::dead_for(cx.state, &s.request.agent, cx.now),
+            };
+            let stale = age.is_some_and(|d| d >= claim.after);
             if claims && stale {
                 self.publish(
                     self.presence(Known::SpawnResult(SpawnResult {

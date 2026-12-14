@@ -356,6 +356,18 @@ pub fn live_branches(s: &crate::state::State) -> (BTreeSet<String>, bool) {
             None => unknown = true,
         }
     }
+    // An agent down under an hour may be back: its spawn's branch is still its own.
+    let now = chrono::Utc::now();
+    for sp in s.spawns.values() {
+        if s.life(&sp.request.agent, now) != crate::presence::Life::Down {
+            continue;
+        }
+        let Some(tree) = sp.result.as_ref().and_then(|r| r.worktree.as_deref()) else {
+            continue;
+        };
+        let key = crate::state::worktree_key(&sp.request.host, tree);
+        set.extend(s.worktrees.get(&key).and_then(|w| w.state.branch.clone()));
+    }
     (set, unknown)
 }
 

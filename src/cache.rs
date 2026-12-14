@@ -304,7 +304,10 @@ fn claims_of<'a>(claims: &mut BTreeMap<&'a str, BTreeSet<&'a str>>, id: &'a str)
 /// Whether `agent` is up or a spawn under its id is still in flight: its caches are in use,
 /// or about to be reused by the respawn.
 pub fn in_use(s: &State, agent: &str) -> bool {
-    s.agents.contains_key(agent) || respawning(s, agent)
+    matches!(
+        s.life(agent, chrono::Utc::now()),
+        crate::presence::Life::Up | crate::presence::Life::Requested { .. }
+    )
 }
 
 pub fn respawning(s: &State, agent: &str) -> bool {

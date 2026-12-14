@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::time::{Duration, SystemTime};
 
 use crate::scan::Probe;
+use crate::presence::Life;
 use crate::state::State;
 
 const FILE: &str = "agent-trees.json";
@@ -130,7 +131,8 @@ fn up_since(
                         .or(sp.result.as_ref().filter(|r| r.ok).map(|_| sp.since))
                 })
                 .max()?;
-            (up, s.agents.away_since(agent).unwrap_or(now))
+            // No down on record (forgotten, or lost): nothing bounds the stretch.
+            (up, s.agents.away_since(agent)?)
         }
     };
     (up <= down).then_some((up, down))
@@ -241,10 +243,6 @@ pub async fn linked_trees(repo: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// How long an agent must be down before its answered spawn counts as closed: a pane that
-/// left and is about to come back (`agent.down` for a shell, a herdr restart) is not retired.
-const DOWN_FOR: chrono::Duration = chrono::Duration::hours(1);
-
 /// An agent that is gone for good: not up, no spawn in flight, and either a successful retire
 /// newer than its latest spawn, or it has been down for an hour with its spawn answered.
 pub fn retired(s: &State, agent: &str) -> bool {
@@ -252,17 +250,11 @@ pub fn retired(s: &State, agent: &str) -> bool {
 }
 
 fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
-    if crate::cache::in_use(s, agent) {
-        return false;
+    match s.life(agent, now) {
+        Life::Retired => true,
+        Life::Gone => crate::spawn::find_spawn(s, agent).is_some_and(|sp| sp.result.is_some()),
+        Life::Unknown | Life::Requested { .. } | Life::Up | Life::Down => false,
     }
-    let spawn = crate::spawn::find_spawn(s, agent);
-    let since = spawn.map(|sp| sp.since);
-    s.retires.values().any(|r| {
-        r.request.agent == agent
-            && r.result.as_ref().is_some_and(|x| x.ok)
-            && since.is_none_or(|t| r.since >= t)
-    }) || (spawn.is_some_and(|sp| sp.result.is_some())
-        && s.agents.away_since(agent).is_some_and(|t| now - t >= DOWN_FOR))
 }
 
 const LAST: &str = "sweep-last.json";
@@ -1474,7 +1466,7 @@ async fn uv_prune(rep: &mut Report) {
 /// requested is not dead. `None` while it is up, or nothing remembers a down: an owner a
 /// marker names with no record and no `gone` is unproven, not dead-forever.
 pub fn dead_for(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
-    if s.agents.contains_key(agent) {
+    if matches!(s.life(agent, now), Life::Up | Life::Requested { .. }) {
         return None;
     }
     let spawn = crate::spawn::find_spawn(s, agent);
@@ -3614,19 +3606,24 @@ mod tests {
         let a = "agent:h/s/x";
         // Nothing remembers it: unproven, not dead.
         assert_eq!(dead_for(&s, a, now), None);
-        // An agent never up but spawned long ago: its request's ts is the proof.
+        // A request nobody answered is not dead, however old (#502).
         s.spawns
             .insert("e0".into(), spawn_of(a, now - chrono::Duration::hours(7)));
+        assert_eq!(dead_for(&s, a, now), None);
+        // Answered and never up: the answer is the proof.
+        let sp = s.spawns.get_mut("e0").unwrap();
+        sp.answered = Some(sp.since);
+        sp.result = Some(serde_json::from_value(serde_json::json!({"agent": a, "ok": false})).unwrap());
         assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 7 * 3600);
         // A later activity — a `gone` more recent than the request — is what counts.
         s.agents.insert_away(a.into(), now - chrono::Duration::hours(2));
         assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 2 * 3600);
-        // A respawn already requested: it may come back, it is not dead-yet.
+        // A respawn already requested: it may come up, it is not dead.
         s.spawns.insert(
             "e1".into(),
             spawn_of(a, now - chrono::Duration::minutes(30)),
         );
-        assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 30 * 60);
+        assert_eq!(dead_for(&s, a, now), None);
         // Up is never dead.
         s.agents.insert(
             a.into(),

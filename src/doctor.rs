@@ -6,6 +6,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
 
 use crate::event::{AgentState, Level};
+use crate::presence::Life;
 use crate::state::{Agent, Hold, State, Worktree};
 use crate::ui::{ago, at, dur, hold};
 use crate::update::short;
@@ -681,12 +682,12 @@ pub fn hung(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<String
 pub fn escalate<'a>(s: &'a State, id: &str) -> Option<&'a str> {
     // A lead that went down or was retired passes the notice up its own chain (#268); one the
     // log never saw up is still addressed, so its tells wait for it.
+    let now = chrono::Utc::now();
     let dead = |l: &str| {
-        !s.agents.contains_key(l)
-            && (s.agents.away_since(l).is_some()
-                || s.retires
-                    .values()
-                    .any(|r| r.request.agent == l && r.result.as_ref().is_some_and(|x| x.ok)))
+        matches!(
+            s.life(l, now),
+            Life::Down | Life::Gone | Life::Retired
+        )
     };
     let mut seen: Vec<&str> = vec![id];
     let first = s.roles.get(id).and_then(|r| r.lead.as_deref());
