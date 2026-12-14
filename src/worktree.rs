@@ -52,13 +52,49 @@ pub fn stale(
     }
 }
 
+/// The tree at `path`, as the ownership table sees it (`tree.rs`): held while a worker is in it;
+/// else read from the spawn records that name it and the persisted retirement state, so a tree
+/// a spawn claims or boots, or a retire owns, is not dead however empty its worker list is. A
+/// tree no spawn names is the user's own: dead as of now (a branch finished by hand has no
+/// death time to wait for).
+fn tree_at(
+    s: &State,
+    host: &str,
+    path: &str,
+    agents: &[String],
+    now: chrono::DateTime<chrono::Utc>,
+) -> crate::tree::Tree {
+    use crate::tree::Tree;
+    if !agents.is_empty() {
+        return Tree::Held {
+            owners: agents.iter().cloned().collect(),
+        };
+    }
+    let mut owners: Vec<String> = Vec::new();
+    for sp in s.spawns.values().filter(|sp| sp.request.host == host) {
+        let named = |w: Option<&str>| w.is_some_and(|w| crate::scan::real(w) == path);
+        if (named(sp.request.worktree.as_deref())
+            || named(sp.result.as_ref().and_then(|r| r.worktree.as_deref())))
+            && !owners.contains(&sp.request.agent)
+        {
+            owners.push(sp.request.agent.clone());
+        }
+    }
+    let derived = if owners.is_empty() {
+        Tree::Dead { since: now }
+    } else {
+        crate::tree::tree_of(s, &owners, now)
+    };
+    crate::tree::owned(s, host, path, derived)
+}
+
 /// Why the worktree at `path` must stay even when its branch is finished; `None` when it may go.
 /// `lock` is already said (`lock_note`); `guarded` are processes clean must not stop.
 fn blocked(
     main: bool,
     here: bool,
     lock: Option<String>,
-    agents: &[String],
+    tree: &crate::tree::Tree,
     dirty: usize,
     guarded: &[String],
 ) -> Option<String> {
@@ -68,9 +104,18 @@ fn blocked(
         lock
     } else if here {
         Some("you are in it".into())
-    } else if !agents.is_empty() {
-        let names: Vec<&str> = agents.iter().map(|a| crate::host::short(a)).collect();
-        Some(format!("{} works in it", names.join(", ")))
+    } else if !crate::tree::may_retire(tree, chrono::Utc::now(), chrono::Duration::zero()) {
+        Some(match tree {
+            crate::tree::Tree::Held { owners } => {
+                let names: Vec<&str> = owners.iter().map(|a| crate::host::short(a)).collect();
+                format!("{} works in it", names.join(", "))
+            }
+            crate::tree::Tree::Claimed { .. } | crate::tree::Tree::Booting { .. } => {
+                "a spawn claims it".into()
+            }
+            crate::tree::Tree::Retiring { .. } => "a retire owns it".into(),
+            _ => "its owner is not proven dead".into(),
+        })
     } else if dirty > 0 {
         Some(format!("{dirty} uncommitted files"))
     } else if !guarded.is_empty() {
@@ -287,11 +332,12 @@ fn scan(
         let agents = workers.get(&key).cloned().unwrap_or_default();
         let dirty =
             git(Path::new(&path), &["status", "--porcelain"]).map_or(0, |o| o.lines().count());
+        let tree = tree_at(s, host, &path, &agents, chrono::Utc::now());
         let block = blocked(
             i == 0,
             here.starts_with(&path),
             lock,
-            &agents,
+            &tree,
             dirty,
             &guarded,
         );
@@ -506,6 +552,162 @@ mod tests {
         }
     }
 
+    fn dead() -> crate::tree::Tree {
+        crate::tree::Tree::Dead {
+            since: Utc::now() - chrono::Duration::hours(2),
+        }
+    }
+
+    fn folded(bodies: Vec<crate::event::Known>) -> State {
+        use crate::event::{Actor, ActorKind, Envelope};
+        let evs: Vec<crate::event::Event> = bodies
+            .into_iter()
+            .map(|b| {
+                Envelope::new(
+                    Actor {
+                        kind: ActorKind::Host,
+                        id: "host:h".into(),
+                    },
+                    "p",
+                    b,
+                )
+                .into_event()
+            })
+            .collect();
+        State::fold(&evs)
+    }
+
+    #[test]
+    fn a_tree_a_spawn_or_a_retire_owns_is_not_removable_by_clean() {
+        use crate::event::{Known, SpawnRequested, WorktreeRetiring};
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t", "worktree": "/w/a"
+        }))
+        .unwrap();
+        let ask = Known::SpawnRequested(Box::new(req));
+        let removable = |s: &State, path: &str| {
+            let tree = tree_at(s, "h", path, &[], Utc::now());
+            blocked(false, false, None, &tree, 0, &[])
+        };
+        let s = folded(vec![]);
+        assert_eq!(removable(&s, "/w/a"), None, "control: nobody's tree");
+        let s = folded(vec![ask.clone()]);
+        assert_eq!(removable(&s, "/w/a").unwrap(), "a spawn claims it");
+        assert_eq!(removable(&s, "/w/other"), None, "another path");
+        let retire = Known::WorktreeRetiring(WorktreeRetiring {
+            host: "h".into(),
+            path: "/w/b".into(),
+            by: "h".into(),
+            at: Utc::now(),
+            agent: None,
+        });
+        let s = folded(vec![retire]);
+        assert_eq!(removable(&s, "/w/b").unwrap(), "a retire owns it");
+    }
+
+    /// `agent:h/s/a`'s spawn asked into `asked`, answered ok into `landed`, then `after`.
+    fn spawned(asked: Option<&str>, landed: &str, after: Vec<crate::event::Known>) -> State {
+        use crate::event::{Actor, ActorKind, Envelope, Known, SpawnRequested, SpawnResult};
+        let mut req = serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t"
+        });
+        if let Some(w) = asked {
+            req["worktree"] = w.into();
+        }
+        let req: SpawnRequested = serde_json::from_value(req).unwrap();
+        let host = |b: Known| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                b,
+            )
+        };
+        let request = host(Known::SpawnRequested(Box::new(req)));
+        let result = host(Known::SpawnResult(SpawnResult {
+            agent: "agent:h/s/a".into(),
+            ok: true,
+            pane: Some("p".into()),
+            worktree: Some(landed.into()),
+            error: None,
+        }))
+        .re(&request.id);
+        let mut evs = vec![request, result];
+        evs.extend(after.into_iter().map(host));
+        let evs: Vec<crate::event::Event> = evs.into_iter().map(Envelope::into_event).collect();
+        State::fold(&evs)
+    }
+
+    fn removable_at(s: &State, path: &str, now: chrono::DateTime<Utc>) -> Option<String> {
+        blocked(false, false, None, &tree_at(s, "h", path, &[], now), 0, &[])
+    }
+
+    #[test]
+    fn a_booting_tree_is_not_removable_by_clean() {
+        let s = spawned(Some("/w/a"), "/w/a", vec![]);
+        assert!(matches!(
+            tree_at(&s, "h", "/w/a", &[], Utc::now()),
+            crate::tree::Tree::Booting { .. }
+        ));
+        assert_eq!(
+            removable_at(&s, "/w/a", Utc::now()).unwrap(),
+            "a spawn claims it"
+        );
+    }
+
+    #[test]
+    fn a_spawn_named_only_in_its_result_blocks_its_tree() {
+        let s = spawned(None, "/w/c", vec![]);
+        assert_eq!(
+            removable_at(&s, "/w/c", Utc::now()).unwrap(),
+            "a spawn claims it"
+        );
+    }
+
+    #[test]
+    fn a_tree_whose_owner_is_dead_past_dead_after_is_removable() {
+        use crate::event::{AgentDown, AgentUp, Known};
+        let later = Utc::now() + crate::tree::DEAD_AFTER + chrono::Duration::minutes(1);
+        let up = Known::AgentUp(AgentUp {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            kind: None,
+            state: AgentState::Working,
+            pane: None,
+        });
+        let down = Known::AgentDown(AgentDown {
+            agent: "agent:h/s/a".into(),
+            reason: None,
+            session: None,
+        });
+        let went = spawned(Some("/w/a"), "/w/a", vec![up, down]);
+        assert_eq!(
+            removable_at(&went, "/w/a", later),
+            None,
+            "its agent went down"
+        );
+        // A claim nobody answered for DEAD_AFTER is dead too, read at the time asked.
+        let ask: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t", "worktree": "/w/a"
+        }))
+        .unwrap();
+        let s = folded(vec![Known::SpawnRequested(Box::new(ask))]);
+        assert_eq!(
+            removable_at(&s, "/w/a", Utc::now()).unwrap(),
+            "a spawn claims it"
+        );
+        assert_eq!(
+            removable_at(&s, "/w/a", later),
+            None,
+            "a stale claim holds nothing"
+        );
+    }
+
     #[test]
     fn the_rules() {
         let prs = [
@@ -544,28 +746,28 @@ mod tests {
     #[test]
     fn what_keeps_a_worktree() {
         let none: [String; 0] = [];
-        assert_eq!(blocked(false, false, None, &none, 0, &none), None);
+        assert_eq!(blocked(false, false, None, &dead(), 0, &none), None);
         assert_eq!(
-            blocked(true, false, None, &none, 0, &none).unwrap(),
+            blocked(true, false, None, &dead(), 0, &none).unwrap(),
             "main checkout"
         );
         assert_eq!(
-            blocked(false, true, None, &none, 0, &none).unwrap(),
+            blocked(false, true, None, &dead(), 0, &none).unwrap(),
             "you are in it"
         );
         assert_eq!(
-            blocked(false, false, None, &none, 2, &none).unwrap(),
+            blocked(false, false, None, &dead(), 2, &none).unwrap(),
             "2 uncommitted files"
         );
         let lock = Some("locked".to_string());
         assert_eq!(
-            blocked(false, true, lock, &none, 2, &none).unwrap(),
+            blocked(false, true, lock, &dead(), 2, &none).unwrap(),
             "locked",
             "lock first"
         );
         let bun = ["bun".to_string()];
         assert_eq!(
-            blocked(false, false, None, &none, 0, &bun).unwrap(),
+            blocked(false, false, None, &dead(), 0, &bun).unwrap(),
             "bun runs in it (an agent's or yours)"
         );
     }
@@ -630,9 +832,8 @@ mod tests {
         assert_eq!(pids, [10]);
         assert_eq!(stop[0].command, "bun --flag");
         assert_eq!(guarded, ["agent-fleet", "cargo", "herdr", "sh", "zsh"]);
-        let none: [String; 0] = [];
         assert_eq!(
-            blocked(false, false, None, &none, 0, &guarded[1..2]).unwrap(),
+            blocked(false, false, None, &dead(), 0, &guarded[1..2]).unwrap(),
             "cargo runs in it (an agent's or yours)"
         );
     }
@@ -805,7 +1006,17 @@ mod tests {
             .remove(&worktree_key("h", "/w/c-1"))
             .unwrap();
         assert_eq!(
-            blocked(false, false, None, &agents, 0, &[]).unwrap(),
+            blocked(
+                false,
+                false,
+                None,
+                &crate::tree::Tree::Held {
+                    owners: agents.iter().cloned().collect()
+                },
+                0,
+                &[]
+            )
+            .unwrap(),
             "c-1 works in it"
         );
         let s = state_with("/w/c-1", "/elsewhere");

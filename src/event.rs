@@ -224,6 +224,10 @@ pub enum Known {
     WorktreeState(WorktreeState),
     #[serde(rename = "worktree.gone")]
     WorktreeGone(WorktreeGone),
+    #[serde(rename = "worktree.retiring")]
+    WorktreeRetiring(WorktreeRetiring),
+    #[serde(rename = "worktree.retire_ended")]
+    WorktreeRetireEnded(WorktreeRetireEnded),
     #[serde(rename = "worktree.procs")]
     WorktreeProcs(WorktreeProcs),
     #[serde(rename = "resource.taken")]
@@ -699,6 +703,34 @@ pub struct PaneRefused {
 pub struct WorktreeGone {
     pub host: String,
     pub path: String,
+}
+
+/// A retire owns the tree (`tree::Tree::Retiring`): until `worktree.retire_ended`, no
+/// `spawn.result` for a spawn that claims it is taken (#505).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeRetiring {
+    pub host: String,
+    pub path: String,
+    /// The host that runs the retire.
+    pub by: String,
+    pub at: DateTime<Utc>,
+    /// The agent whose spawn claims the tree, when the tree is marked with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+}
+
+/// The retire of the tree ended: done or refused, the tree is no longer owned by it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreeRetireEnded {
+    pub host: String,
+    pub path: String,
+    /// True: removed (`RetireDone`). False: kept (`RetireRefused`).
+    pub done: bool,
+    /// The `at` of the `worktree.retiring` this ends: the attempt. An end of any other attempt
+    /// is refused (#505).
+    pub at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1420,6 +1452,8 @@ impl Known {
             Self::AgentQuota(_) => "agent.quota",
             Self::WorktreeState(_) => "worktree.state",
             Self::WorktreeGone(_) => "worktree.gone",
+            Self::WorktreeRetiring(_) => "worktree.retiring",
+            Self::WorktreeRetireEnded(_) => "worktree.retire_ended",
             Self::WorktreeProcs(_) => "worktree.procs",
             Self::ResourceTaken(_) => "resource.taken",
             Self::ResourceWaiting(_) => "resource.waiting",
@@ -1487,6 +1521,8 @@ impl Known {
             | Self::AgentUsage(_)
             | Self::WorktreeState(_)
             | Self::WorktreeGone(_)
+            | Self::WorktreeRetiring(_)
+            | Self::WorktreeRetireEnded(_)
             | Self::WorktreeProcs(_)
             | Self::ResourceTaken(_)
             | Self::ResourceWaiting(_)

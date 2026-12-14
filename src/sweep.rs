@@ -243,7 +243,7 @@ pub async fn linked_trees(repo: &str) -> Vec<PathBuf> {
 
 /// How long an agent must be down before its answered spawn counts as closed: a pane that
 /// left and is about to come back (`agent.down` for a shell, a herdr restart) is not retired.
-const DOWN_FOR: chrono::Duration = chrono::Duration::hours(1);
+const DOWN_FOR: chrono::Duration = crate::tree::DEAD_AFTER;
 
 /// An agent that is gone for good: not up, no spawn in flight, and either a successful retire
 /// newer than its latest spawn, or it has been down for an hour with its spawn answered.
@@ -262,9 +262,12 @@ fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> boo
             && r.result.as_ref().is_some_and(|x| x.ok)
             && since.is_none_or(|t| r.since >= t)
     }) || (spawn.is_some_and(|sp| sp.result.is_some())
-        && s.agents
-            .away_since(agent)
-            .is_some_and(|t| now - t >= DOWN_FOR))
+        && s.agents.away_since(agent).is_some()
+        && crate::tree::may_retire(
+            &crate::tree::tree_of(s, &[agent.to_string()], now),
+            now,
+            DOWN_FOR,
+        ))
 }
 
 const LAST: &str = "sweep-last.json";
@@ -1472,34 +1475,24 @@ async fn uv_prune(rep: &mut Report) {
 }
 
 /// How long `agent` has been dead at `now` (#438): its `agent.down` (`gone`), or — never
-/// up — its latest spawn record's activity, whichever is later, so a respawn already
-/// requested is not dead. `None` while it is up, or nothing remembers a down: an owner a
-/// marker names with no record and no `gone` is unproven, not dead-forever.
+/// up — its latest spawn record's activity, whichever is later. `None` while it is up, a
+/// respawn is under an hour old, or nothing remembers a down: an owner a marker names with
+/// no record and no `gone` is unproven, not dead-forever.
 pub fn dead_for(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
-    if s.agents.contains_key(agent) {
-        return None;
-    }
-    let spawn = crate::spawn::find_spawn(s, agent);
-    let last = [
-        s.agents.away_since(agent),
-        spawn
-            .and_then(|sp| sp.answered)
-            .or(spawn.map(|sp| sp.since)),
-    ]
-    .into_iter()
-    .flatten()
-    .max()?;
-    (now - last).to_std().ok()
+    owners_down(s, &[agent.to_string()], now)
 }
 
 /// The shortest stretch every one of `owners` has been dead at `now`; `None` while one is
-/// up or its death is unproven.
+/// up, claiming or booting, or its death is unproven: the `Dead` state of `tree::tree_of`.
 pub fn owners_down(
     s: &State,
     owners: &[String],
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<Duration> {
-    owners.iter().map(|a| dead_for(s, a, now)).min().flatten()
+    match crate::tree::tree_of(s, owners, now) {
+        crate::tree::Tree::Dead { since } => (now - since).to_std().ok(),
+        _ => None,
+    }
 }
 
 /// The shell names an idle restored pane's root may be: argv[0] `-<shell>`.
@@ -1547,9 +1540,9 @@ pub fn commits_safe(
 
 /// What the sweep read of one dead candidate's tree (#438); every field a proof point.
 pub struct Dead<'a> {
-    /// `owners_down`'s: how long every owner has been down, `None` while one is up or its
-    /// death is unproven.
-    pub down: Option<Duration>,
+    /// `tree::tree_of`'s: only a `Dead` tree may be retired.
+    pub tree: &'a crate::tree::Tree,
+    pub now: chrono::DateTime<chrono::Utc>,
     /// Its branch, `None` detached.
     pub branch: Option<&'a str>,
     /// Its HEAD.
@@ -1591,12 +1584,18 @@ pub fn unseen_after(
 /// Whether the tree `d` describes may be retired now (#438); `Err(why)` keeps it. `down`
 /// must reach `after`; everything unproven keeps it.
 pub fn dead_tree(d: &Dead<'_>, procs: &crate::scan::Procs, after: Duration) -> Result<(), String> {
-    let down = d.down.ok_or("its agent is up or unproven")?;
-    if down < after {
-        return Err(format!(
-            "down only {}",
-            crate::ui::dur(down.as_millis() as u64)
-        ));
+    if !crate::tree::may_retire(
+        d.tree,
+        d.now,
+        chrono::Duration::from_std(after).unwrap_or(chrono::Duration::MAX),
+    ) {
+        return Err(match d.tree {
+            crate::tree::Tree::Dead { since } => format!(
+                "down only {}",
+                crate::ui::dur((d.now - *since).num_milliseconds().max(0) as u64)
+            ),
+            _ => "its agent is up or unproven".into(),
+        });
     }
     if !commits_safe(d.branch, d.tip, d.prs, d.ahead) {
         return Err(if d.branch.is_none() {
@@ -3631,7 +3630,7 @@ mod tests {
             "e1".into(),
             spawn_of(a, now - chrono::Duration::minutes(30)),
         );
-        assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 30 * 60);
+        assert_eq!(dead_for(&s, a, now), None);
         // Up is never dead.
         s.agents.insert(
             a.into(),
@@ -3674,6 +3673,7 @@ mod tests {
             }]
         };
         let (open, merged, closed) = (prs("OPEN"), prs("MERGED"), prs("CLOSED"));
+        let now = chrono::Utc::now();
         let v = |down: Option<Duration>,
                  branch: Option<&'static str>,
                  tip: &'static str,
@@ -3683,7 +3683,10 @@ mod tests {
                  unseen: usize| {
             dead_tree(
                 &Dead {
-                    down,
+                    tree: &down.map_or(crate::tree::Tree::Foreign, |d| crate::tree::Tree::Dead {
+                        since: now - chrono::Duration::from_std(d).unwrap(),
+                    }),
+                    now,
                     branch,
                     tip,
                     prs,

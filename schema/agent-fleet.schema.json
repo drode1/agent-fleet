@@ -2349,6 +2349,68 @@
           ],
           "type": "object"
         },
+        "WorktreeRetireEnded": {
+          "additionalProperties": false,
+          "description": "The retire of the tree ended: done or refused, the tree is no longer owned by it.",
+          "properties": {
+            "at": {
+              "description": "The `at` of the `worktree.retiring` this ends: the attempt. An end of any other attempt\nis refused (#505).",
+              "format": "date-time",
+              "type": "string"
+            },
+            "done": {
+              "description": "True: removed (`RetireDone`). False: kept (`RetireRefused`).",
+              "type": "boolean"
+            },
+            "host": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "path",
+            "done",
+            "at"
+          ],
+          "type": "object"
+        },
+        "WorktreeRetiring": {
+          "additionalProperties": false,
+          "description": "A retire owns the tree (`tree::Tree::Retiring`): until `worktree.retire_ended`, no\n`spawn.result` for a spawn that claims it is taken (#505).",
+          "properties": {
+            "agent": {
+              "description": "The agent whose spawn claims the tree, when the tree is marked with one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "description": "The host that runs the retire.",
+              "type": "string"
+            },
+            "host": {
+              "type": "string"
+            },
+            "path": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "host",
+            "path",
+            "by",
+            "at"
+          ],
+          "type": "object"
+        },
         "WorktreeState": {
           "additionalProperties": false,
           "description": "A git worktree on a host, as its last scan found it. Sent when it changes.",
@@ -2609,6 +2671,38 @@
             },
             "type": {
               "const": "worktree.gone",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/WorktreeRetiring"
+            },
+            "type": {
+              "const": "worktree.retiring",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/WorktreeRetireEnded"
+            },
+            "type": {
+              "const": "worktree.retire_ended",
               "type": "string"
             }
           },
@@ -5028,6 +5122,28 @@
           ],
           "type": "object"
         },
+        "RetiringTree": {
+          "properties": {
+            "agent": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "by": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "at"
+          ],
+          "type": "object"
+        },
         "Role": {
           "description": "An agent's declared level and the lead it reports to; `by` and `since` record the\n`agent.role` event that set it.",
           "properties": {
@@ -6168,6 +6284,15 @@
           "description": "When each agent that is not up went down (`agent.down`), kept 24 h: a tell to it goes to\nthe coordinator `GONE_AFTER` later, never on a listing flap.",
           "type": "object"
         },
+        "gone_trees": {
+          "additionalProperties": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "default": {},
+          "description": "When each tree was last reported gone (`worktree.gone`), by `<host>:<path>`: a\n`worktree.state` observed before it does not bring the tree back (the table's `Gone`\nrefuses a revival).",
+          "type": "object"
+        },
         "held_streak": {
           "additionalProperties": {
             "maxItems": 2,
@@ -6361,6 +6486,14 @@
           },
           "default": {},
           "description": "Retire requests by their `retire.requested` id, kept for 24 h.",
+          "type": "object"
+        },
+        "retiring": {
+          "additionalProperties": {
+            "$ref": "#/$defs/RetiringTree"
+          },
+          "default": {},
+          "description": "Trees a retire owns now (`worktree.retiring`, until `worktree.retire_ended`), by\n`<host>:<path>` (#505).",
           "type": "object"
         },
         "roles": {

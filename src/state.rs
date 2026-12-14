@@ -84,6 +84,15 @@ pub struct State {
     pub worktrees: BTreeMap<String, Worktree>,
     /// Processes running in worktrees (or orphaned beside them) by `<host>:<path>`.
     pub worktree_procs: BTreeMap<String, Procs>,
+    /// Trees a retire owns now (`worktree.retiring`, until `worktree.retire_ended`), by
+    /// `<host>:<path>` (#505).
+    #[serde(default)]
+    pub retiring: BTreeMap<String, RetiringTree>,
+    /// When each tree was last reported gone (`worktree.gone`), by `<host>:<path>`: a
+    /// `worktree.state` observed before it does not bring the tree back (the table's `Gone`
+    /// refuses a revival).
+    #[serde(default)]
+    pub gone_trees: BTreeMap<String, DateTime<Utc>>,
     /// Held or queued-for resources by `<host>:<resource>`.
     #[serde(default)]
     pub resources: BTreeMap<String, Resource>,
@@ -426,6 +435,27 @@ pub struct Usage {
     pub procs: Option<u32>,
     pub cwd: Option<String>,
     pub ts: DateTime<Utc>,
+}
+
+/// Whether a retire owns the tree this spawn claims: by its worktree path, or by the agent
+/// the retire marked the tree with. A success for it is refused (#505); a failure launches
+/// nothing and is taken, so the claim can be resolved while the retire runs.
+pub fn retire_owns(retiring: &BTreeMap<String, RetiringTree>, r: &SpawnRequested) -> bool {
+    match r.worktree.as_deref() {
+        // A spawn that names its tree is owned by that tree's retire only, never by an
+        // agent-marked retire of another path.
+        Some(w) => retiring.contains_key(&worktree_key(&r.host, w)),
+        None => retiring.iter().any(|(k, t)| {
+            k.starts_with(&format!("{}:", r.host)) && t.agent.as_deref() == Some(&r.agent)
+        }),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RetiringTree {
+    pub by: String,
+    pub at: DateTime<Utc>,
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -2154,8 +2184,15 @@ impl State {
                     }
                 }
             }
-            Known::WorktreeState(d) => {
+            // An observation not newer than the tree's `worktree.gone` is a late one: refused.
+            Known::WorktreeState(d)
+                if !self
+                    .gone_trees
+                    .get(&worktree_key(&d.host, &d.path))
+                    .is_some_and(|g| ts <= *g) =>
+            {
                 let key = worktree_key(&d.host, &d.path);
+                self.gone_trees.remove(&key);
                 let orphaned = self.worktrees.get(&key).and_then(|w| w.orphaned);
                 self.worktrees.insert(
                     key,
@@ -2166,6 +2203,7 @@ impl State {
                     },
                 );
             }
+            Known::WorktreeState(_) => {}
             Known::WorktreeProcs(d) => {
                 let key = worktree_key(&d.host, &d.path);
                 if d.procs == 0 {
@@ -2237,8 +2275,32 @@ impl State {
                 self.refused_panes.drain(..over);
             }
             Known::WorktreeGone(d) => {
-                self.worktrees.remove(&worktree_key(&d.host, &d.path));
+                let key = worktree_key(&d.host, &d.path);
+                self.worktrees.remove(&key);
+                let at = self.gone_trees.entry(key).or_insert(ts);
+                *at = (*at).max(ts);
             }
+            // A retire owns the tree until it ends; the first one to start keeps it (#505).
+            // Only the host it names writes either: a scoped host cannot alter another's (#505).
+            Known::WorktreeRetiring(d)
+                if e.actor.id == format!("host:{}", d.host) && d.by == d.host =>
+            {
+                self.retiring
+                    .entry(worktree_key(&d.host, &d.path))
+                    .or_insert_with(|| RetiringTree {
+                        by: d.by.clone(),
+                        at: d.at,
+                        agent: d.agent.clone(),
+                    });
+            }
+            // Only the attempt that is current ends: an older end is late.
+            Known::WorktreeRetireEnded(d) if e.actor.id == format!("host:{}", d.host) => {
+                let key = worktree_key(&d.host, &d.path);
+                if self.retiring.get(&key).is_some_and(|r| r.at == d.at) {
+                    self.retiring.remove(&key);
+                }
+            }
+            Known::WorktreeRetiring(_) | Known::WorktreeRetireEnded(_) => {}
             // Only the session it names, when it names one (#455).
             Known::AgentState(d) => {
                 self.agent_state(&d.agent, d.session.as_deref(), d.state, ts);
@@ -3108,6 +3170,7 @@ impl State {
                     })
                     && spawn_next(self.spawn_phase(re), step).is_some()
                     && let Some(s) = self.spawns.get_mut(re)
+                    && !(d.ok && retire_owns(&self.retiring, &s.request))
                 {
                     if d.ok {
                         self.spawned.insert(s.request.agent.clone());
@@ -3304,6 +3367,7 @@ impl State {
         self.answers
             .retain(|_, a| e.ts - a.acked.unwrap_or(a.at) <= ANSWER_KEPT);
         self.withdrawn.retain(|_, w| e.ts - w.at <= ANSWER_KEPT);
+        self.gone_trees.retain(|_, at| e.ts - *at <= UPDATE_KEPT);
         self.mail
             .retain(|_, m| m.ended().is_none_or(|at| e.ts - at <= READ_KEPT));
         let mail = &self.mail;
@@ -9956,5 +10020,313 @@ mod tests {
             .into_event(),
         );
         assert!(s.verdicts.is_empty() && s.pr_implementers.is_empty());
+    }
+
+    #[test]
+    fn a_spawn_result_for_a_tree_a_retire_owns_is_refused_until_the_retire_ends() {
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t", "worktree": "/w/a"
+        }))
+        .unwrap();
+        let request = ev(ActorKind::Agent, Known::SpawnRequested(Box::new(req)));
+        let id = request.id.clone();
+        let result = || {
+            ev(
+                ActorKind::Host,
+                Known::SpawnResult(SpawnResult {
+                    agent: "agent:h/s/a".into(),
+                    ok: true,
+                    pane: Some("p".into()),
+                    worktree: Some("/w/a".into()),
+                    error: None,
+                }),
+            )
+            .re(&id)
+        };
+        let failure = || {
+            ev(
+                ActorKind::Host,
+                Known::SpawnResult(SpawnResult {
+                    agent: "agent:h/s/a".into(),
+                    ok: false,
+                    pane: None,
+                    worktree: None,
+                    error: Some("stale".into()),
+                }),
+            )
+            .re(&id)
+        };
+        let t0 = Utc::now();
+        let retiring = |path: &str| {
+            ev(
+                ActorKind::Host,
+                Known::WorktreeRetiring(crate::event::WorktreeRetiring {
+                    host: "h".into(),
+                    path: path.into(),
+                    by: "h".into(),
+                    at: t0,
+                    agent: None,
+                }),
+            )
+        };
+        let ended = |done| {
+            ev(
+                ActorKind::Host,
+                Known::WorktreeRetireEnded(crate::event::WorktreeRetireEnded {
+                    host: "h".into(),
+                    path: "/w/a".into(),
+                    done,
+                    at: t0,
+                }),
+            )
+        };
+        let answered = |evs: Vec<Envelope<Known>>| {
+            let evs: Vec<Event> = evs.into_iter().map(Envelope::into_event).collect();
+            State::fold(&evs).spawns[&id].result.is_some()
+        };
+        assert!(
+            answered(vec![request.clone(), result()]),
+            "control: it answers"
+        );
+        assert!(!answered(vec![request.clone(), retiring("/w/a"), result()]));
+        assert!(
+            answered(vec![request.clone(), retiring("/w/a"), failure()]),
+            "a failure launches nothing: the claim can be resolved while the retire runs"
+        );
+        assert!(answered(vec![
+            request.clone(),
+            retiring("/w/other"),
+            result()
+        ]));
+        for done in [true, false] {
+            assert!(answered(vec![
+                request.clone(),
+                retiring("/w/a"),
+                ended(done),
+                result()
+            ]));
+        }
+    }
+    fn retire_ev(
+        host: &str,
+        by: &str,
+        path: &str,
+        agent: Option<&str>,
+        at: DateTime<Utc>,
+    ) -> Envelope<Known> {
+        Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: format!("host:{host}"),
+            },
+            "p",
+            Known::WorktreeRetiring(crate::event::WorktreeRetiring {
+                host: host.into(),
+                path: path.into(),
+                by: by.into(),
+                at,
+                agent: agent.map(Into::into),
+            }),
+        )
+    }
+
+    #[test]
+    fn the_first_retire_to_start_keeps_the_tree() {
+        let t0 = Utc::now();
+        let s = fold_all(vec![
+            retire_ev("h", "h", "/w/a", None, t0),
+            retire_ev("h", "h", "/w/a", None, t0 + chrono::Duration::minutes(1)),
+        ]);
+        assert_eq!(s.retiring[&worktree_key("h", "/w/a")].at, t0);
+    }
+
+    #[test]
+    fn a_retire_started_by_another_than_the_host_is_refused() {
+        let s = fold_all(vec![retire_ev("h", "other", "/w/a", None, Utc::now())]);
+        assert!(s.retiring.is_empty());
+    }
+
+    fn spawn_ask(worktree: Option<&str>) -> Envelope<Known> {
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "r",
+            "branch": "b", "profile": "p", "brief": "x", "why": "t", "worktree": worktree
+        }))
+        .unwrap();
+        ev(ActorKind::Agent, Known::SpawnRequested(Box::new(req)))
+    }
+
+    fn ok_answer(id: &str) -> Envelope<Known> {
+        ev(
+            ActorKind::Host,
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/a".into(),
+                ok: true,
+                pane: Some("p".into()),
+                worktree: Some("/w/new".into()),
+                error: None,
+            }),
+        )
+        .re(id)
+    }
+
+    fn answered_after(retire: Envelope<Known>, worktree: Option<&str>) -> bool {
+        let ask = spawn_ask(worktree);
+        let id = ask.id.clone();
+        fold_all(vec![ask, retire, ok_answer(&id)]).spawns[&id]
+            .result
+            .is_some()
+    }
+
+    #[test]
+    fn a_retire_marked_with_the_agent_owns_the_spawn_that_names_no_path() {
+        let marked = |path| retire_ev("h", "h", path, Some("agent:h/s/a"), Utc::now());
+        assert!(!answered_after(marked("/w/other"), None));
+        // A request that names its own path is judged by that path alone.
+        assert!(answered_after(marked("/w/other"), Some("/w/a")));
+        assert!(!answered_after(marked("/w/a"), Some("/w/a")));
+        // Another agent's marker owns nothing of this one's.
+        let other = retire_ev("h", "h", "/w/x", Some("agent:h/s/b"), Utc::now());
+        assert!(answered_after(other, None));
+    }
+
+    type Mk = fn(&str, &str, DateTime<Utc>) -> Envelope<Known>;
+    fn retire_fixture() -> (Mk, Mk) {
+        let start = |actor: &str, host: &str, at: DateTime<Utc>| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: format!("host:{actor}"),
+                },
+                "p",
+                Known::WorktreeRetiring(crate::event::WorktreeRetiring {
+                    host: host.into(),
+                    path: "/w/a".into(),
+                    by: host.into(),
+                    at,
+                    agent: None,
+                }),
+            )
+        };
+        let end = |actor: &str, host: &str, at: DateTime<Utc>| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: format!("host:{actor}"),
+                },
+                "p",
+                Known::WorktreeRetireEnded(crate::event::WorktreeRetireEnded {
+                    host: host.into(),
+                    path: "/w/a".into(),
+                    done: false,
+                    at,
+                }),
+            )
+        };
+        (start, end)
+    }
+
+    fn fold_all(evs: Vec<Envelope<Known>>) -> State {
+        let evs: Vec<Event> = evs.into_iter().map(Envelope::into_event).collect();
+        State::fold(&evs)
+    }
+
+    #[test]
+    fn a_retire_event_from_another_host_is_refused() {
+        let (start, end) = retire_fixture();
+        let t0 = Utc::now();
+        let key = worktree_key("a", "/w/a");
+        assert!(
+            fold_all(vec![start("a", "a", t0)])
+                .retiring
+                .contains_key(&key),
+            "control: the owning host starts it"
+        );
+        assert!(
+            fold_all(vec![start("b", "a", t0)]).retiring.is_empty(),
+            "host b cannot start host a's retire"
+        );
+        assert!(
+            fold_all(vec![start("a", "a", t0), end("b", "a", t0)])
+                .retiring
+                .contains_key(&key),
+            "host b cannot end host a's retire"
+        );
+        assert!(
+            fold_all(vec![start("a", "a", t0), end("a", "a", t0)])
+                .retiring
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn an_end_of_an_older_attempt_does_not_clear_the_newer_one() {
+        let (start, end) = retire_fixture();
+        let (t0, t1) = (Utc::now(), Utc::now() + chrono::Duration::minutes(5));
+        let key = worktree_key("a", "/w/a");
+        // Attempt 0 ends, attempt 1 starts, then attempt 0's end arrives again, late.
+        let s = fold_all(vec![
+            start("a", "a", t0),
+            end("a", "a", t0),
+            start("a", "a", t1),
+            end("a", "a", t0),
+        ]);
+        assert_eq!(
+            s.retiring[&key].at, t1,
+            "the late end of attempt 0 is refused"
+        );
+        let s = fold_all(vec![start("a", "a", t1), end("a", "a", t1)]);
+        assert!(s.retiring.is_empty(), "control: its own end clears it");
+    }
+
+    #[test]
+    fn a_worktree_state_observed_before_gone_does_not_bring_the_tree_back() {
+        let state = |ts: DateTime<Utc>| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::WorktreeState(WorktreeState {
+                    host: "h".into(),
+                    path: "/w/a".into(),
+                    repo: "/r".into(),
+                    branch: None,
+                    head: "abc".into(),
+                    unpushed: 0,
+                    dirty: 0,
+                    dirty_submodules: 0,
+                    files: vec![],
+                    last_commit: ts,
+                    in_main: false,
+                    herdr: false,
+                }),
+            );
+            e.ts = ts;
+            e
+        };
+        let mut gone = ev(
+            ActorKind::Host,
+            Known::WorktreeGone(crate::event::WorktreeGone {
+                host: "h".into(),
+                path: "/w/a".into(),
+            }),
+        );
+        let t = Utc::now();
+        gone.ts = t;
+        let key = worktree_key("h", "/w/a");
+        let before = state(t - chrono::Duration::minutes(1));
+        let after = state(t + chrono::Duration::minutes(1));
+        assert!(
+            fold_all(vec![before.clone()]).worktrees.contains_key(&key),
+            "control"
+        );
+        assert!(
+            !fold_all(vec![gone.clone(), before])
+                .worktrees
+                .contains_key(&key),
+            "a delayed observation is refused"
+        );
+        assert!(
+            fold_all(vec![gone, after]).worktrees.contains_key(&key),
+            "a newer one is a new tree"
+        );
     }
 }
