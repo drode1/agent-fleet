@@ -6500,7 +6500,7 @@ profile = "agy"
         assert!(host.is_busy());
         drop(b);
         assert!(!host.is_busy());
-        host.drain();
+        host.drain("test".into(), tokio::time::Instant::now());
         assert!(host.is_draining());
         assert!(
             host.busy_guard("c").is_none(),
@@ -9715,7 +9715,7 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         let host = host_at(dir.path(), dir.path().join("herdr.sock"), false);
         let id = asked(&host, &req(None));
-        host.drain();
+        host.drain("test".into(), tokio::time::Instant::now());
         let mut seen = HashSet::from([id.clone()]);
         start_and_run(
             &host,

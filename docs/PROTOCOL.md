@@ -134,8 +134,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `proc.detached` | host, pid, agent, cmd?, started?, sid? (the job's own session, Linux: `run --detach` starts it with `setsid`, so sid == pid; kept in `State.job_sessions` past the record's clear, until the agent's `agent.down` or the host's clear with `sid`, sent once no live process holds that session and its number may be reused, or its pid already leads a process newer than the job; neither clear judges a job started after the host's process-table read; a clear with `sid` ends the session and leaves the group records alone; the same agent's later leader record, `sid == pid` and started after the session's job, takes its reused session over; another agent's record never moves a session, as its `started` is its own claim: only the host's end clear does, handing the session to the group record at that pid when it started after the ended session, #477) — a `run --detach` process group: `pid` is the leader's, which is also the group id, `agent` the owner its retire stops, `started` pins the leader against pid reuse; folded only from the agent it names, with `started`; no `started` clears the record, only from the host actor it names (`host:<host>`) — the leader is gone or its pid was reused | | agent, host |
 | | `agent.stuck` | agent, cause?, detail, until?, session? — no `cause` clears the record; one for an agent that is not up, or naming another session than the agent's current one (#477), is dropped, and an `agent.up` in another pane or of another program clears the record and the agent's hook signal (a host restart's re-up of the same program keeps both) | | host |
 | | `agent.signal` | agent, program, signal, detail? — `prompt`/`turn_end` clear the agent's stored signal; a signal of an agent that is not up is dropped | | agent, host |
-| update | `update.requested` | host? — every host (or only `host`) pulls, then rebuilds and restarts when the pulled commits change the binary; written by `agent-fleet self-update` as `host:<this machine>`, and by a host's own timer for itself | | host |
-| | `update.result` | host, ok, commit?, error? — folded only from the host actor it names, first answer per host | re = the request | host |
+| update | `update.requested` | host?, target? (read only, no release writes it yet) — every host (or only `host`) pulls, then rebuilds and restarts when the pulled commits change the binary; written by `agent-fleet self-update` as `host:<this machine>`, and by a host's own timer for itself | | host |
+| | `update.result` | host, ok, commit?, error? (`{host, outcome}` with `current`, `skipped`, `replaced` or `failed` is also read, for the next release to write) — folded only from the host actor it names, only for a host the request asks (any host when it names none), first answer per host | re = the request | host |
 | sweep | `sweep.requested` | host? — every host (or only `host`) runs its disk sweep now, with the same proofs, past its timers and pressure triggers, stale target caches going however much room the disk has (Docker prune and the repos' `[sweep] clean` keep their own free-space gates); written by `agent-fleet sweep`; only a host acts on it, for itself, at most an hour after it | | agent, host, human |
 | | `sweep.result` | host, report (freed space per filesystem, what was removed and kept, and why) — folded only from the host actor it names, first answer per host | re = the request | host |
 | rotate | `rotate.nudged` | agent, session, why — the host asked the root coordinator `agent` to rotate the `agent.up` incarnation `session`; the fold takes it only from that agent host's actor and only while `agent` holds the root-coordinator role, into `State.rotations` | | host |
@@ -421,8 +421,11 @@ keyed by agent id, `spawns` (the request, who asked, the result and answer time)
 is still up — `early_spawn_results` (answers whose request has not folded yet, kept the same 24 h)
 — `spawned` (every agent a spawn answered `ok`, the compact indefinite proof cache
 attribution uses after the full spawn record prunes), `updates` (who asked, each host's
-`update.result`) keyed by `update.requested` id,
-kept for 24 h — `disk_sweeps` (who asked, the one host it asks, each host's `sweep.result`) keyed
+`update.result` as one explicit state per host — `asked` (no answer yet), `updated`
+or `failed` with the commit each names, and the error on a failure; a terminal state refuses a
+second answer; `/state` carries each as `{host, ok, commit?, error?}`) keyed by
+`update.requested` id,
+kept for 24 h — unless a host still runs the commit its failed answer reports — `disk_sweeps` (who asked, the one host it asks, each host's `sweep.result`) keyed
 by `sweep.requested` id, kept for 24 h — `quotas` (windows, plan, exhausted, read_at, exhausted_since — when the reports
 first showed the account out) keyed by `<host>:<kind>` (for a separate claude account, the `claude@<configured value, with non-path characters percent-encoded>` kind), `hogs` (the hot process-group report and
 when it was last refreshed) keyed by `<host>:<pgid>` and kept for 24 h, `proofs` (one
@@ -2336,7 +2339,8 @@ one that does not name the pulled head (the old binary stays, the answer is not 
 the build over its binary — never overwriting it in place, which kills a running binary on
 macOS. A skipped update answers `update.result` and keeps running. Otherwise the host answers
 `update.result` (ok, the commit it will run, or on failure the commit it still runs, and the
-error), then exits with status 75 so its supervisor (systemd `Restart=on-failure` or launchd
+error). When it replaced its binary it then exits with status 75 so its supervisor (systemd
+`Restart=on-failure` or launchd
 `KeepAlive`) starts the new binary. The CLI waits (20 min) until each host that sent
 `host.health` in the last 3 min has refused, or reports in `host.health` the commit it named,
 and prints each one's commit. Then it walks its own `PATH` (as the shell that ran it sees it)
@@ -2364,9 +2368,13 @@ elsewhere) or unknown. From the first fetch that finds it behind until one finds
 The update is hardened:
 
 - **Work in flight.** A spawn execution or handoff running when the build finishes would be cut
-  off by the exit, not run again: a spawn is answered `host restarted`; a re-request starts fresh. The host answers `update.result`, then stops
-  handing out guards for new spawns and handoffs (a request that arrives later is run by the
-  new process), waits until the running ones end, then exits. It waits at most 10 minutes (under the
+  off by the exit, not run again: a spawn is answered `host restarted`; a re-request starts fresh. The host answers `update.result`, then moves
+  its run mode from `serving` to `draining` — one explicit state behind the one lock the work
+  list lives in, so a guard's registration and the mode change cannot slip apart. No new guard
+  is handed out: not to a spawn or handoff, not to a removal task (a worktree retire, the disk
+  sweep, the repos' cleans) or a doorbell typing, The restarted process's sweep and
+  delivery loop take these up again; a retire refused here waits for its dead-tree sweep. The host waits until the running ones end, then moves to
+  `exiting` and exits. It waits at most 10 minutes (under the
   15 at which a spawn request is answered `expired`, so one that arrived as the drain began is
   still fresh for the new process), then tells the root coordinator what was cut off and exits
   anyway, so a hung one cannot keep the old binary running. If the answer could not be

@@ -1258,16 +1258,15 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             let r = u.results.get(host);
             // A host that has not reported for a day is gone, not failing.
             let still_failed = now - h.ts < UPDATE_HOST_RECENT
-                && r.is_some_and(|r| !r.ok && r.commit.is_some() && r.commit == h.commit);
+                && r.is_some_and(|r| {
+                    r.failed_on().is_some() && r.failed_on() == h.commit.as_deref()
+                });
             if age >= UPDATE_FAILED && !still_failed {
                 break;
             }
             let why = match r {
-                Some(r) if !r.ok => {
-                    format!(
-                        "failed: {}",
-                        r.error.as_deref().unwrap_or("no error reported")
-                    )
+                Some(r) if !r.ok() => {
+                    format!("failed: {}", r.error().unwrap_or("no error reported"))
                 }
                 None if age >= UPDATE_UNANSWERED => "not answered".to_string(),
                 None => continue,
@@ -2189,19 +2188,31 @@ mod tests {
 
     #[test]
     fn a_failed_or_unanswered_update_is_a_finding_until_a_later_one_succeeds() {
-        use crate::event::UpdateResult;
+        use crate::state::HostUpdate;
         let now = Utc::now();
-        let ans = |ok: bool, error: Option<&str>| UpdateResult {
-            host: "mac".into(),
-            ok,
-            commit: None,
-            error: error.map(String::from),
+        let ans = |ok: bool, error: Option<&str>| {
+            let r = if ok {
+                HostUpdate::Updated {
+                    commit: Some("abc1234".into()),
+                }
+            } else {
+                HostUpdate::Failed {
+                    commit: None,
+                    error: Some(error.unwrap_or("no").to_string()),
+                }
+            };
+            ("mac".to_string(), r)
         };
-        let up = |mins: i64, host: Option<&str>, results: Vec<UpdateResult>| crate::state::Update {
-            by: "host:ops".into(),
-            since: now - Duration::minutes(mins),
-            host: host.map(String::from),
-            results: results.into_iter().map(|r| (r.host.clone(), r)).collect(),
+        let up = |mins: i64,
+                  host: Option<&str>,
+                  results: Vec<(String, HostUpdate)>|
+         -> crate::state::Update {
+            crate::state::Update {
+                by: "host:ops".into(),
+                since: now - Duration::minutes(mins),
+                host: host.map(String::from),
+                results: results.into_iter().collect(),
+            }
         };
         let mut s = State::default();
         s.hosts.insert(
@@ -2255,7 +2266,7 @@ mod tests {
 
     #[test]
     fn a_young_request_does_not_hide_an_older_failure_and_a_quiet_host_is_not_blamed() {
-        use crate::event::UpdateResult;
+        use crate::state::HostUpdate;
         let now = Utc::now();
         let host = |ago_min: i64| crate::state::Host {
             disk_free: 50_000_000_000,
@@ -2270,29 +2281,26 @@ mod tests {
             ts: now - Duration::minutes(ago_min),
             started: None,
         };
-        let up = |mins: i64, results: Vec<UpdateResult>| crate::state::Update {
+        let up = |mins: i64, results: Vec<(String, HostUpdate)>| crate::state::Update {
             by: "host:ops".into(),
             since: now - Duration::minutes(mins),
             host: None,
-            results: results.into_iter().map(|r| (r.host.clone(), r)).collect(),
+            results: results.into_iter().collect(),
         };
-        let failed = UpdateResult {
-            host: "mac".into(),
-            ok: false,
+        let failed = HostUpdate::Failed {
             commit: None,
-            error: None,
+            error: Some("boom".into()),
         };
         let mut s = State::default();
         s.hosts.insert("mac".into(), host(0));
-        s.updates.insert("old".into(), up(30, vec![failed.clone()]));
+        s.updates.insert(
+            "old".into(),
+            up(30, vec![("mac".to_string(), failed.clone())]),
+        );
         s.updates.insert("new".into(), up(2, vec![]));
         let f = findings(&s, now);
         assert_eq!(kinds(&f), vec![("update", "host:mac")], "{f:#?}");
-        assert!(
-            f[0].detail.contains("failed: no error reported"),
-            "{}",
-            f[0].detail
-        );
+        assert!(f[0].detail.contains("failed: boom"), "{}", f[0].detail);
         // A host quiet for 10 min is down, not ignoring the request.
         s.updates.insert("new".into(), up(45, vec![]));
         s.hosts.insert("mac".into(), host(10));
@@ -2305,7 +2313,15 @@ mod tests {
         // A success with nothing before it.
         s.updates.insert(
             "ok".into(),
-            up(5, vec![UpdateResult { ok: true, ..failed }]),
+            up(
+                5,
+                vec![(
+                    "mac".to_string(),
+                    HostUpdate::Updated {
+                        commit: Some("abc1234".into()),
+                    },
+                )],
+            ),
         );
         assert!(findings(&s, now).is_empty());
     }
@@ -2319,7 +2335,7 @@ mod tests {
 
     #[test]
     fn a_failure_stays_a_finding_while_the_host_runs_the_commit_it_failed_on() {
-        use crate::event::UpdateResult;
+        use crate::state::HostUpdate;
         let now = Utc::now();
         let mut s = State::default();
         let host = |commit: &str| crate::state::Host {
@@ -2335,9 +2351,7 @@ mod tests {
             ts: now,
             started: None,
         };
-        let failed = UpdateResult {
-            host: "mac".into(),
-            ok: false,
+        let failed = HostUpdate::Failed {
             commit: Some("aaa".into()),
             error: Some("cargo install: boom".into()),
         };
@@ -2361,14 +2375,20 @@ mod tests {
         // An older host's failure names no commit: the time limit applies.
         s.hosts.insert("mac".into(), host("aaa"));
         let mut old = up;
-        old.results.get_mut("mac").unwrap().commit = None;
+        old.results.insert(
+            "mac".to_string(),
+            HostUpdate::Failed {
+                commit: None,
+                error: Some("cargo install: boom".into()),
+            },
+        );
         s.updates.insert("a".into(), old);
         assert!(findings(&s, now).is_empty());
     }
 
     #[test]
     fn a_later_success_clears_a_retained_failure_and_the_unanswered_limit_has_its_edges() {
-        use crate::event::UpdateResult;
+        use crate::state::HostUpdate;
         let now = Utc::now();
         let mut s = State::default();
         s.hosts.insert(
@@ -2387,17 +2407,24 @@ mod tests {
                 started: Some(now - Duration::minutes(5)),
             },
         );
-        let result = |ok: bool, commit: &str| UpdateResult {
-            host: "mac".into(),
-            ok,
-            commit: Some(commit.into()),
-            error: None,
+        let result = |ok: bool, commit: &str| {
+            let r = if ok {
+                HostUpdate::Updated {
+                    commit: Some(commit.into()),
+                }
+            } else {
+                HostUpdate::Failed {
+                    commit: Some(commit.into()),
+                    error: Some("no".into()),
+                }
+            };
+            ("mac".to_string(), r)
         };
-        let up = |mins: i64, results: Vec<UpdateResult>| crate::state::Update {
+        let up = |mins: i64, results: Vec<(String, HostUpdate)>| crate::state::Update {
             by: "host:ops".into(),
             since: now - Duration::minutes(mins),
             host: None,
-            results: results.into_iter().map(|r| (r.host.clone(), r)).collect(),
+            results: results.into_iter().collect(),
         };
         s.updates
             .insert("old".into(), up(500, vec![result(false, "aaa")]));
@@ -2435,7 +2462,7 @@ mod tests {
 
     #[test]
     fn a_retained_failure_ends_when_its_host_has_not_reported_for_a_day() {
-        use crate::event::UpdateResult;
+        use crate::state::HostUpdate;
         let now = Utc::now();
         let mut s = State::default();
         let host = |reported_ago: Duration| crate::state::Host {
@@ -2459,9 +2486,7 @@ mod tests {
                 host: None,
                 results: [(
                     "mac".to_string(),
-                    UpdateResult {
-                        host: "mac".into(),
-                        ok: false,
+                    HostUpdate::Failed {
                         commit: Some("aaa".into()),
                         error: Some("boom".into()),
                     },

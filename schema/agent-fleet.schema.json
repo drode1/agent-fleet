@@ -2428,13 +2428,20 @@
                 "string",
                 "null"
               ]
+            },
+            "target": {
+              "description": "The `origin/main` commit the requester saw. Read only: no release writes it yet, as an\nolder hub refuses the unknown field.",
+              "type": [
+                "string",
+                "null"
+              ]
             }
           },
           "type": "object"
         },
         "UpdateResult": {
           "additionalProperties": false,
-          "description": "One host's answer to the `update.requested` named by `re`.",
+          "description": "One host's answer to the `update.requested` named by `re`.\n\nWritten in the shape every running binary reads (`deny_unknown_fields`, required `ok`). Also\nread in the `{host, outcome}` shape a later release will write (two-phase wire change).\nA legacy answer with no commit or no error still folds.",
           "properties": {
             "commit": {
               "description": "The commit the host runs once restarted (the one it runs now when nothing changed); on\nfailure, the one it still runs.",
@@ -3906,6 +3913,33 @@
             "unknown"
           ],
           "type": "string"
+        },
+        "Answer": {
+          "properties": {
+            "commit": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "error": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "host": {
+              "type": "string"
+            },
+            "ok": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "host",
+            "ok"
+          ],
+          "type": "object"
         },
         "Answered": {
           "description": "An ask the operator answered on the board, and how far the answer got.",
@@ -7382,9 +7416,9 @@
             },
             "results": {
               "additionalProperties": {
-                "$ref": "#/$defs/UpdateResult"
+                "$ref": "#/$defs/Answer"
               },
-              "description": "Each host's answer, by host name.",
+              "description": "Each host's answer, by host name. A missing entry is `HostUpdate::Asked`.",
               "type": "object"
             },
             "since": {
@@ -7397,36 +7431,6 @@
             "by",
             "since",
             "results"
-          ],
-          "type": "object"
-        },
-        "UpdateResult": {
-          "additionalProperties": false,
-          "description": "One host's answer to the `update.requested` named by `re`.",
-          "properties": {
-            "commit": {
-              "description": "The commit the host runs once restarted (the one it runs now when nothing changed); on\nfailure, the one it still runs.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "error": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "host": {
-              "type": "string"
-            },
-            "ok": {
-              "type": "boolean"
-            }
-          },
-          "required": [
-            "host",
-            "ok"
           ],
           "type": "object"
         },

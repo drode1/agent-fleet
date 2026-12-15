@@ -395,27 +395,22 @@ pub(crate) struct Host {
     seen: Notify,
     started: Instant,
     n: Counters,
-    /// Spawn executions and handoffs in flight, by id and what they are; a self-update restart
-    /// waits for none.
-    busy: Mutex<Vec<(u64, String)>>,
-    busy_ids: AtomicU64,
-    /// A self-update restart is waiting: no new spawn or handoff gets a guard.
-    draining: AtomicBool,
-    /// Since when the self-update timer has seen `origin/main` ahead of this binary.
-    pub(crate) behind_since: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    /// The run mode (serving, draining for a replaced binary, exiting) with the work in flight
+    /// behind its one lock, so a mode change and a guard's registration cannot slip apart.
+    run: Mutex<crate::run_mode::Run>,
     /// The rotation attempt whose dead-child incarnation wait was already logged.
     rotation_wait_logged: Mutex<Option<u32>>,
 }
 
 /// Held while the host does work a restart would cut short.
 pub(crate) struct Busy<'a> {
-    work: &'a Mutex<Vec<(u64, String)>>,
+    run: &'a Mutex<crate::run_mode::Run>,
     id: u64,
 }
 
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
-        self.work.lock().unwrap().retain(|(i, _)| *i != self.id);
+        self.run.lock().unwrap().unguard(self.id);
     }
 }
 
@@ -1371,25 +1366,18 @@ impl Host {
             seen: Notify::new(),
             started: Instant::now(),
             n: Counters::default(),
-            busy: Mutex::default(),
-            busy_ids: AtomicU64::new(0),
-            draining: AtomicBool::new(false),
-            behind_since: Mutex::default(),
+            run: Mutex::default(),
             rotation_wait_logged: Mutex::default(),
         }
     }
 
-    /// A guard for work a restart would cut short (`what` names it), or `None` once a restart is
-    /// waiting: the work is registered before the flag is read, so it either holds the guard the
-    /// restart waits for or never starts.
+    /// A guard for work a restart would cut short (`what` names it), or `None` once the host
+    /// left `Serving`: the mode check and the registration are one locked write, so the work
+    /// either holds the guard the drain waits for or never starts.
     pub(crate) fn busy_guard(&self, what: impl Into<String>) -> Option<Busy<'_>> {
-        let id = self.busy_ids.fetch_add(1, Ordering::SeqCst);
-        self.busy.lock().unwrap().push((id, what.into()));
-        let guard = Busy {
-            work: &self.busy,
-            id,
-        };
-        (!self.is_draining()).then_some(guard)
+        let mut run = self.run.lock().unwrap();
+        let id = run.guard(what.into())?;
+        Some(Busy { run: &self.run, id })
     }
 
     /// Counts a failed herdr call, reported in `host.health`.
@@ -1398,25 +1386,50 @@ impl Host {
     }
 
     pub(crate) fn is_busy(&self) -> bool {
-        !self.busy.lock().unwrap().is_empty()
+        self.run.lock().unwrap().busy()
     }
 
     /// What is in flight.
     pub(crate) fn busy_work(&self) -> Vec<String> {
-        self.busy
+        self.run.lock().unwrap().busy_work()
+    }
+
+    /// `Replaced` moves `Serving` to `Draining`; a second drain or one after exit is refused.
+    pub(crate) fn drain(&self, for_commit: String, deadline: tokio::time::Instant) -> bool {
+        self.run
             .lock()
             .unwrap()
-            .iter()
-            .map(|(_, w)| w.clone())
-            .collect()
+            .apply(crate::run_mode::ModeEvent::Replaced {
+                at: Utc::now(),
+                deadline,
+                for_commit,
+            })
     }
 
-    pub(crate) fn drain(&self) {
-        self.draining.store(true, Ordering::SeqCst);
+    /// `BusyEmpty` or `Deadline` closes the drain. The update loop calls this only in `Draining`.
+    pub(crate) fn finish_draining(&self) -> bool {
+        self.run
+            .lock()
+            .unwrap()
+            .finish_drain(tokio::time::Instant::now())
     }
 
+    /// No new work once serving stops: both `Draining` and `Exiting` count.
     pub(crate) fn is_draining(&self) -> bool {
-        self.draining.load(Ordering::SeqCst)
+        !self.run.lock().unwrap().serving()
+    }
+
+    /// Record what the self-update timer last saw of `origin/main`; refused once draining.
+    pub(crate) fn set_behind(&self, since: Option<chrono::DateTime<chrono::Utc>>) {
+        let event = match since {
+            Some(at) => crate::run_mode::ModeEvent::Ahead { at },
+            None => crate::run_mode::ModeEvent::CaughtUp,
+        };
+        self.run.lock().unwrap().apply(event);
+    }
+
+    pub(crate) fn behind_since(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.run.lock().unwrap().behind_since()
     }
 
     /// The session (the `agent.up` id) the replica holds for `agent`: what its `agent.down` and
@@ -2165,6 +2178,13 @@ impl Host {
     ) {
         let host = self.clone();
         tokio::spawn(async move {
+            // A restart that cuts the retire short leaves a half-removed tree. Refused in
+            // `Draining`: the pane is not closed again, so the tree waits for the restarted
+            // host's dead-tree sweep.
+            let Some(_busy) = host.busy_guard(format!("retire of {wt}")) else {
+                eprintln!("agent-fleet host: draining: retire of {wt} left for the restarted host");
+                return;
+            };
             // The tree is claimed before the retire runs it (#536): the `worktree.retiring`
             // claim refuses a spawn's success on the path while the locks and checks take
             // their minutes, and `claim_tree` itself refuses when the log holds a live claim —
@@ -2480,6 +2500,11 @@ impl Host {
             .ok()
             .and_then(|c| c.every().ok())
             .unwrap_or(crate::sweep::DAILY);
+        // `due` and `clean_due` save their claims: a claim for a job the drain refuses would
+        // make the restarted host wait out the interval.
+        if self.is_draining() {
+            return;
+        }
         let why = sw.schedule.due(
             disk,
             retired,
@@ -2509,9 +2534,15 @@ impl Host {
         if clean && let Some(w) = why {
             let dirs = checkouts.clone();
             let host = self.clone();
-            sw.clean_job = Some(tokio::spawn(
-                async move { host.run_repo_cleans(dirs, w).await },
-            ));
+            sw.clean_job = Some(tokio::spawn(async move {
+                let Some(_busy) = host.busy_guard("repo cleans") else {
+                    eprintln!(
+                        "agent-fleet host: draining: repo cleans left for the restarted host"
+                    );
+                    return None;
+                };
+                host.run_repo_cleans(dirs, w).await
+            }));
         }
         // SAFETY: getuid only reads the process's real user id.
         let scratch = PathBuf::from(format!("/tmp/claude-{}", unsafe { libc::getuid() }));
@@ -2604,7 +2635,13 @@ impl Host {
                 .collect(),
         };
         let host = self.clone();
-        sw.job = Some(tokio::spawn(async move { host.run_sweep(job).await }));
+        sw.job = Some(tokio::spawn(async move {
+            let Some(_busy) = host.busy_guard("disk sweep") else {
+                eprintln!("agent-fleet host: draining: the sweep is left for the restarted host");
+                return SweepDone::default();
+            };
+            host.run_sweep(job).await
+        }));
     }
 
     /// The removals (see `sweep_once`): reap each retired agent, then sweep orphans when due.
@@ -4141,7 +4178,7 @@ impl Host {
             };
             let cached = breakdown.lock().unwrap().clone();
             let agents = self.panes.read().agents().count() as u32;
-            let behind_since = *self.behind_since.lock().unwrap();
+            let behind_since = self.behind_since();
             let checkouts = self.cfg.checkouts_now().unwrap_or_default();
             let repos = checkouts.keys().cloned().collect();
             let claude_untrusted = directories::BaseDirs::new().map(|b| {
@@ -6002,6 +6039,11 @@ impl Host {
                     ring.tried = None;
                     continue;
                 }
+                // The type and its record are work a restart would cut short; in `Draining`
+                // the new process rings it again, as no `msg.delivered` was written.
+                let Some(_busy) = self.busy_guard(format!("doorbell {id}")) else {
+                    continue;
+                };
                 ring.attempts += 1;
                 let attempt = ring.attempts;
                 bump(&self.n.rings);
@@ -13409,6 +13451,17 @@ profile = "work"
             .zip([&co1, &_co2, &_co3, &co4, &_co5])
             .map(|(w, c)| (w.clone(), c.to_string_lossy().into_owned()))
             .collect();
+        // A close that lands during a drain retires nothing; the dead-tree sweep below takes
+        // the tree, as the restarted host's would.
+        host.drain("test".into(), tokio::time::Instant::now());
+        host.retire_closed(
+            "agent:h/s/dv".into(),
+            "o/r".into(),
+            wt1.to_string_lossy().into_owned(),
+            Some(1),
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(wt1.exists(), "refused while draining");
         let mut by_lead = BTreeMap::new();
         host.retire_dead(&mut by_lead, &made, Duration::from_secs(3600), false)
             .await;
@@ -13481,6 +13534,20 @@ profile = "work"
 
     /// #226: a `sweep.requested` for this host runs a sweep at once, past the interval, and the
     /// finished sweep answers it with its report and the free space per filesystem, once.
+    #[tokio::test]
+    async fn a_draining_host_claims_no_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        host.drain("test".into(), tokio::time::Instant::now());
+        let mut sw = Sweeps::load(dir.path());
+        let none = BTreeMap::new();
+        let state = crate::state::State::default();
+        host.sweep_once(&mut sw, &none, &[], &BTreeMap::new(), &state)
+            .await;
+        assert!(sw.job.is_none() && sw.clean_job.is_none());
+        assert!(!dir.path().join("sweep-last.json").exists(), "no claim");
+    }
+
     #[tokio::test]
     async fn an_asked_sweep_runs_at_once_and_answers_the_ask_once() {
         let dir = tempfile::tempdir().unwrap();

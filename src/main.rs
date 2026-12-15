@@ -26,6 +26,7 @@ mod retire;
 mod retire_state;
 mod review;
 mod rotate;
+mod run_mode;
 mod scan;
 mod scorecard;
 mod setup;

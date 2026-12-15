@@ -325,6 +325,118 @@ impl Default for Limits {
     }
 }
 
+/// What one host's answer to an update request means in the fold. `Asked` is the input state:
+/// an all-host request cannot enumerate its future hosts, so a missing map entry means `Asked`;
+/// it is never written down as an answer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostUpdate {
+    Asked,
+    Updated {
+        commit: Option<String>,
+    },
+    Failed {
+        commit: Option<String>,
+        error: Option<String>,
+    },
+}
+
+impl HostUpdate {
+    /// The one transition table: `Asked` accepts the first result; every terminal state refuses
+    /// a second or late one. The caller owns the actor and target-host checks.
+    fn next(&self, r: &UpdateResult) -> Option<Self> {
+        match self {
+            Self::Asked if r.ok => Some(Self::Updated {
+                commit: r.commit.clone(),
+            }),
+            Self::Asked => Some(Self::Failed {
+                commit: r.commit.clone(),
+                error: r.error.clone(),
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn commit(&self) -> Option<&str> {
+        match self {
+            Self::Updated { commit } => commit.as_deref(),
+            Self::Asked | Self::Failed { .. } => None,
+        }
+    }
+
+    pub fn failed_on(&self) -> Option<&str> {
+        match self {
+            Self::Failed { commit, .. } => commit.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Failed { error, .. } => error.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn ok(&self) -> bool {
+        matches!(self, Self::Updated { .. })
+    }
+}
+
+/// `Update.results` in `/state`, kept in the shape old binaries read (they refuse an unknown key),
+/// so a hub and hosts on different builds still read each other's state.
+mod results_wire {
+    use std::collections::BTreeMap;
+
+    use schemars::JsonSchema;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    use super::HostUpdate;
+
+    #[derive(Serialize, Deserialize, JsonSchema)]
+    pub(super) struct Answer {
+        host: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        results: &BTreeMap<String, HostUpdate>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        s.collect_map(results.iter().map(|(host, r)| {
+            let answer = Answer {
+                host: host.clone(),
+                ok: r.ok(),
+                commit: r.commit().or(r.failed_on()).map(String::from),
+                error: r.error().map(String::from),
+            };
+            (host, answer)
+        }))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<BTreeMap<String, HostUpdate>, D::Error> {
+        Ok(BTreeMap::<String, Answer>::deserialize(d)?
+            .into_iter()
+            .map(|(host, a)| {
+                let r = if a.ok {
+                    HostUpdate::Updated { commit: a.commit }
+                } else {
+                    HostUpdate::Failed {
+                        commit: a.commit,
+                        error: a.error,
+                    }
+                };
+                (host, r)
+            })
+            .collect())
+    }
+}
+
 /// An `update.requested` and each host's `update.result`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Update {
@@ -336,8 +448,10 @@ pub struct Update {
     /// The one host it asks, or every host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    /// Each host's answer, by host name.
-    pub results: BTreeMap<String, UpdateResult>,
+    /// Each host's answer, by host name. A missing entry is `HostUpdate::Asked`.
+    #[serde(with = "results_wire")]
+    #[schemars(with = "BTreeMap<String, results_wire::Answer>")]
+    pub results: BTreeMap<String, HostUpdate>,
 }
 
 /// A `sweep.requested`, with each host's answer.
@@ -5432,8 +5546,12 @@ impl State {
                 if e.actor.id == format!("host:{}", d.host)
                     && let Some(re) = &e.re
                     && let Some(u) = self.updates.get_mut(re)
+                    && u.host.as_deref().is_none_or(|asked| asked == d.host)
                 {
-                    u.results.entry(d.host.clone()).or_insert_with(|| d.clone());
+                    let from = u.results.get(&d.host).cloned().unwrap_or(HostUpdate::Asked);
+                    if let Some(to) = from.next(d) {
+                        u.results.insert(d.host.clone(), to);
+                    }
                 }
             }
             Known::SweepRequested(d) => {
@@ -5525,7 +5643,7 @@ impl State {
         // that host again until `origin/main` moves, and `doctor` reports it until then. That is
         // the newest update the host answered, and only if that answer failed: a later success
         // (even "already current") clears it, as in `doctor`.
-        let mut newest: BTreeMap<&str, (DateTime<Utc>, &str, &UpdateResult)> = BTreeMap::new();
+        let mut newest: BTreeMap<&str, (DateTime<Utc>, &str, &HostUpdate)> = BTreeMap::new();
         for (id, u) in &self.updates {
             for (h, r) in &u.results {
                 if newest.get(h.as_str()).is_none_or(|(t, _, _)| u.since > *t) {
@@ -5536,9 +5654,11 @@ impl State {
         let keep: HashSet<String> = newest
             .iter()
             .filter(|(h, (_, _, r))| {
-                !r.ok
-                    && r.commit.is_some()
-                    && self.hosts.get(**h).is_some_and(|x| x.commit == r.commit)
+                r.failed_on().is_some()
+                    && self
+                        .hosts
+                        .get(**h)
+                        .is_some_and(|x| x.commit.as_deref() == r.failed_on())
             })
             .map(|(_, (_, id, _))| id.to_string())
             .collect();
@@ -15437,6 +15557,7 @@ mod tests {
                 ActorKind::Host,
                 Known::UpdateRequested(UpdateRequested {
                     host: host.map(String::from),
+                    target: None,
                 }),
             )
             .into_event()
@@ -15470,7 +15591,7 @@ mod tests {
         let got: Vec<_> = s.updates[&id]
             .results
             .iter()
-            .map(|(h, r)| (h.as_str(), r.commit.as_deref().unwrap()))
+            .map(|(h, r)| (h.as_str(), r.commit().unwrap()))
             .collect();
         assert_eq!(
             got,
@@ -15481,6 +15602,79 @@ mod tests {
         late.ts += UPDATE_KEPT + chrono::Duration::seconds(1);
         s.apply(&late.into_event());
         assert!(s.updates.is_empty(), "pruned a day after the request");
+    }
+
+    #[test]
+    fn an_old_shape_request_and_answer_parse_strictly_and_fold() {
+        let req = by(
+            "host:h",
+            Known::UpdateRequested(UpdateRequested {
+                host: Some("h".into()),
+                target: None,
+            }),
+        );
+        let id = req.id.clone();
+        let mut wire =
+            serde_json::to_value(by("host:h", update_result("h", "abc")).re(&id)).unwrap();
+        // The literal old writer's data, and the combination its reader also took.
+        for (data, want) in [
+            (
+                serde_json::json!({"host": "h", "ok": true, "commit": "abc"}),
+                Some("abc"),
+            ),
+            (serde_json::json!({"host": "h", "ok": true}), None),
+        ] {
+            wire["data"] = data;
+            let mut s = State::default();
+            s.apply(&req.clone().into_event());
+            s.apply(&crate::event::parse_strict(&wire).unwrap().into_event());
+            let got = &s.updates[&id].results["h"];
+            assert!(got.ok());
+            assert_eq!(got.commit(), want);
+        }
+    }
+
+    #[test]
+    fn update_answers_in_state_keep_the_shape_old_binaries_read() {
+        let u = Update {
+            by: "host:h".into(),
+            since: Utc::now(),
+            host: None,
+            results: [(
+                "h".to_string(),
+                HostUpdate::Failed {
+                    commit: Some("aaa".into()),
+                    error: Some("boom".into()),
+                },
+            )]
+            .into(),
+        };
+        let wire = serde_json::to_value(&u).unwrap();
+        assert_eq!(
+            wire["results"]["h"],
+            serde_json::json!({"host": "h", "ok": false, "commit": "aaa", "error": "boom"})
+        );
+        assert_eq!(serde_json::from_value::<Update>(wire).unwrap(), u);
+    }
+
+    #[test]
+    fn an_update_request_for_one_host_refuses_another_hosts_answer() {
+        let req = by(
+            "host:h",
+            Known::UpdateRequested(UpdateRequested {
+                host: Some("h".into()),
+                target: None,
+            }),
+        );
+        let id = req.id.clone();
+        let mut s = State::default();
+        s.apply(&req.into_event());
+        let answer = by("host:other", update_result("other", "abc")).re(&id);
+        s.apply(&answer.into_event());
+        assert!(
+            s.updates[&id].results.is_empty(),
+            "a request for h does not take other's answer"
+        );
     }
 
     #[test]
@@ -15605,7 +15799,7 @@ mod tests {
                     host: "h".into(),
                     ok: false,
                     commit: Some("aaa".into()),
-                    error: None,
+                    error: Some("no".into()),
                 }),
             )
             .re(&ids[ids.len() - 1]);
@@ -15657,17 +15851,19 @@ mod tests {
             started: None,
         };
         let res = |h: &str, ok: bool, commit: Option<&str>| {
-            (
-                h.to_string(),
-                UpdateResult {
-                    host: h.into(),
-                    ok,
+            let r = if ok {
+                HostUpdate::Updated {
+                    commit: Some(commit.unwrap_or("abc1234").to_string()),
+                }
+            } else {
+                HostUpdate::Failed {
                     commit: commit.map(String::from),
-                    error: None,
-                },
-            )
+                    error: Some("no".to_string()),
+                }
+            };
+            (h.to_string(), r)
         };
-        let up = |hours: i64, results: Vec<(String, UpdateResult)>| Update {
+        let up = |hours: i64, results: Vec<(String, HostUpdate)>| Update {
             by: "host:x".into(),
             since: now - chrono::Duration::hours(hours),
             host: None,
@@ -15734,11 +15930,15 @@ mod tests {
             host: None,
             results: [(
                 "a".to_string(),
-                UpdateResult {
-                    host: "a".into(),
-                    ok,
-                    commit: Some("aaa".into()),
-                    error: None,
+                if ok {
+                    HostUpdate::Updated {
+                        commit: Some("aaa".to_string()),
+                    }
+                } else {
+                    HostUpdate::Failed {
+                        commit: Some("aaa".to_string()),
+                        error: Some("no".to_string()),
+                    }
                 },
             )]
             .into(),
