@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::{Duration, SystemTime};
 
+use crate::presence::Life;
 use crate::scan::Probe;
 use crate::state::State;
 
@@ -111,8 +112,8 @@ pub fn made_at(tree: &str) -> Option<SystemTime> {
 }
 
 /// The stretch `agent` was last up: `agents.since`..`now` while it is, else its latest answered
-/// spawn's landing..its `gone` (`now` when a host restart lost that record). `None` while
-/// nothing proves it was ever up.
+/// spawn's landing..its `gone`. `None` while nothing proves it was ever up, or with no down
+/// on record.
 fn up_since(
     s: &State,
     agent: &str,
@@ -130,7 +131,9 @@ fn up_since(
                         .or(sp.result().filter(|r| r.ok).map(|_| sp.since))
                 })
                 .max()?;
-            (up, s.agents.away_since(agent).unwrap_or(now))
+            // No down on record (forgotten, or a host restart lost it): nothing bounds the
+            // stretch, so nothing proves it (#502).
+            (up, s.agents.away_since(agent)?)
         }
     };
     (up <= down).then_some((up, down))
@@ -241,32 +244,28 @@ pub async fn linked_trees(repo: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// How long an agent must be down before its answered spawn counts as closed: a pane that
-/// left and is about to come back (`agent.down` for a shell, a herdr restart) is not retired.
-const DOWN_FOR: chrono::Duration = crate::tree::DEAD_AFTER;
-
 /// An agent that is gone for good: not up, no spawn in flight, and either a successful retire
-/// newer than its latest spawn, or it has been down for an hour with its spawn answered.
+/// newer than its latest spawn, or it has a down on record, is `Life::Gone` and its spawn is
+/// answered.
 pub fn retired(s: &State, agent: &str) -> bool {
     retired_at(s, agent, chrono::Utc::now())
 }
 
 fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    // Any request still open under the id, not only the latest, may bring it back (#534).
     if crate::cache::in_use(s, agent) {
         return false;
     }
-    let spawn = crate::spawn::find_spawn(s, agent);
-    let since = spawn.map(|sp| sp.since);
-    s.retires
-        .values()
-        .any(|r| r.request.agent == agent && r.removed() && since.is_none_or(|t| r.since >= t))
-        || (spawn.is_some_and(|sp| sp.result().is_some())
-            && s.agents.away_since(agent).is_some()
-            && crate::tree::may_retire(
-                &crate::tree::tree_of(s, &[agent.to_string()], now),
-                now,
-                DOWN_FOR,
-            ))
+    match s.life(agent, now) {
+        Life::Retired => true,
+        // Gone with its spawn answered: closed. A tree nobody spawned is nobody's, and with no
+        // down on record nothing says a pane ever held it: deletion needs that proof.
+        Life::Gone { .. } => {
+            s.agents.away_since(agent).is_some()
+                && crate::spawn::find_spawn(s, agent).is_some_and(|sp| sp.result().is_some())
+        }
+        Life::Unknown | Life::Requested { .. } | Life::Up | Life::Down { .. } => false,
+    }
 }
 
 const LAST: &str = "sweep-last.json";
@@ -1475,8 +1474,9 @@ async fn uv_prune(rep: &mut Report) {
 
 /// How long `agent` has been dead at `now` (#438): its `agent.down` (`gone`), or — never
 /// up — its latest spawn record's activity, whichever is later. `None` while it is up, a
-/// respawn is under an hour old, or nothing remembers a down: an owner a marker names with
-/// no record and no `gone` is unproven, not dead-forever.
+/// spawn request under its id is unanswered for under `tree::DEAD_AFTER`, or nothing
+/// remembers a down: an owner a marker names with no record and no `gone` is unproven, not
+/// dead-forever.
 pub fn dead_for(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
     owners_down(s, &[agent.to_string()], now)
 }
@@ -2222,6 +2222,25 @@ mod tests {
             claim(&s, "h", &t, None, now),
             None,
             "unknown agent, unproven"
+        );
+    }
+
+    #[test]
+    fn a_down_record_lost_means_nothing_was_proven_up() {
+        // #502: a host restart can lose the `agent.down`; with no down on record the up
+        // stretch is unbounded, so nothing proves the tree was made while it was up.
+        let root = tmp("nodown");
+        let (_, tree) = repo_with_tree(&root, "x-1-nodown", true);
+        let now = chrono::Utc::now();
+        let mut s = State::default();
+        let mut sp = spawn_of("agent:h/s/x-1", now - chrono::Duration::hours(2));
+        sp.set_answered_for_test(Some(now - chrono::Duration::hours(2)));
+        s.spawns.insert("p".into(), sp);
+        let t = tree.display().to_string();
+        assert_eq!(
+            claim(&s, "h", &t, None, now),
+            None,
+            "no down on record: unproven"
         );
     }
 
@@ -3200,8 +3219,30 @@ mod tests {
         let mut down = State::default();
         down.agents.insert_away(a.into(), chrono::Utc::now());
         assert!(!retired(&down, a), "down, no spawn record");
-        down.spawns
+        let hours = chrono::Utc::now() + chrono::Duration::hours(2);
+        assert!(!retired_at(&down, a, hours), "nobody spawned it");
+        let mut failed = State::default();
+        failed
+            .spawns
+            .insert("p".into(), crate::cache::tests::spawn(a, "h", false));
+        assert!(
+            !retired_at(&failed, a, hours),
+            "failed spawn, no down on record: nothing says a pane ever held it"
+        );
+        let mut booted = State::default();
+        booted
+            .agents
+            .insert_away(a.into(), chrono::Utc::now() - chrono::Duration::hours(3));
+        booted
+            .spawns
             .insert("p".into(), crate::cache::tests::spawn(a, "h", true));
+        assert!(
+            retired_at(&booted, a, hours),
+            "down, spawned again, never booted"
+        );
+        let mut landed = crate::cache::tests::spawn(a, "h", true);
+        landed.since = chrono::Utc::now() - chrono::Duration::minutes(1);
+        down.spawns.insert("p".into(), landed);
         assert!(!retired(&down, a), "down a moment: the pane may come back");
         let later = chrono::Utc::now() + chrono::Duration::hours(2);
         assert!(
@@ -3217,6 +3258,17 @@ mod tests {
             !retired_at(&open, a, later),
             "down with an unanswered spawn"
         );
+        // #534: not only the latest spawn guards it — any open request under the id does.
+        let mut older = s.clone();
+        older.spawns.clear();
+        let mut stale = crate::cache::tests::spawn(a, "h", true);
+        stale.set_answer_for_test(None, None);
+        stale.since = chrono::Utc::now() - chrono::Duration::hours(1);
+        let mut latest = crate::cache::tests::spawn(a, "h", false);
+        latest.since = chrono::Utc::now() - chrono::Duration::minutes(30);
+        older.spawns.insert("stale".into(), stale);
+        older.spawns.insert("latest".into(), latest);
+        assert!(!retired(&older, a), "the older request is still open");
     }
 
     #[tokio::test]
@@ -3988,7 +4040,7 @@ mod tests {
         s.agents
             .insert_away(a.into(), now - chrono::Duration::hours(2));
         assert_eq!(dead_for(&s, a, now).unwrap().as_secs(), 2 * 3600);
-        // A respawn already requested: it may come back, it is not dead-yet.
+        // A respawn asked for under `DEAD_AFTER` ago may come back: not dead yet.
         s.spawns.insert(
             "e1".into(),
             spawn_of(a, now - chrono::Duration::minutes(30)),

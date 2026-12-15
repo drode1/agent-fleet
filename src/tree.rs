@@ -9,7 +9,7 @@ use crate::state::State;
 use chrono::{DateTime, Duration, Utc};
 use std::collections::BTreeSet;
 
-/// How long a tree must be dead before a retire may start on it. Matches `sweep::DOWN_FOR`.
+/// How long a tree must be dead before a retire may start on it. Matches `presence::DOWN_FOR`.
 pub const DEAD_AFTER: Duration = Duration::hours(1);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,8 +159,9 @@ pub fn next(state: &Tree, event: &Event) -> Option<Tree> {
 /// through `next`: an agent up holds it, a spawn claims it, a down kills it. One owner up holds
 /// the tree; with none up, one claiming or booting keeps it alive; an owner nothing remembers
 /// (no spawn, no down) is unproven and makes it `Foreign`; otherwise it is `Dead` since the
-/// latest owner's death. A claim unanswered, or a boot that never came up, for `DEAD_AFTER`
-/// counts as dead since its last activity. No owners: `Foreign`.
+/// latest owner's death. A claim nobody answered or a boot that never came up for
+/// `DEAD_AFTER` counts as dead since its last activity. No owners:
+/// `Foreign`.
 pub fn tree_of(s: &State, owners: &[String], now: DateTime<Utc>) -> Tree {
     let each: Vec<Tree> = owners.iter().map(|o| owner_tree(s, o, now)).collect();
     let up: BTreeSet<String> = each

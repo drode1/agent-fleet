@@ -356,6 +356,39 @@ pub fn live_branches(s: &crate::state::State) -> (BTreeSet<String>, bool) {
             None => unknown = true,
         }
     }
+    // An agent briefly down may be back (#534): the branch of the tree it last landed in
+    // is still its own — as is a respawning agent's. Retired and gone-for-good are not.
+    let now = chrono::Utc::now();
+    // The spawn records too: an away record expires while its landing still holds work.
+    let spawned = s
+        .spawns
+        .values()
+        .map(|sp| &sp.request.agent)
+        .filter(|id| crate::spawn::landed_tree(s, id).is_some());
+    for id in s.agents.not_up_ids().chain(spawned) {
+        use crate::presence::Life;
+        if matches!(
+            s.life(id, now),
+            Life::Up | Life::Retired | Life::Gone { .. }
+        ) {
+            continue;
+        }
+        // No landing means the fleet put it in no tree (a hand-started agent): nothing to name.
+        let Some((host, tree)) = crate::spawn::landed_tree(s, id) else {
+            continue;
+        };
+        let branch = s.worktrees.values().find_map(|w| {
+            (w.state.host == host && crate::scan::real(&w.state.path) == crate::scan::real(tree))
+                .then(|| w.state.branch.clone())
+                .flatten()
+        });
+        match branch {
+            Some(b) => {
+                set.insert(b);
+            }
+            None => unknown = true,
+        }
+    }
     (set, unknown)
 }
 
@@ -1075,6 +1108,123 @@ esac
         let s = state_with(&[("a", Some("/w/a/src"), Some("s-1"))]);
         let (set, unknown) = live_branches(&s);
         assert_eq!((set.contains("s-1"), unknown), (true, false));
+    }
+
+    #[test]
+    fn a_briefly_down_agents_spawn_branch_is_still_live() {
+        // #534: the orphan-PR close loses the branch of an agent that is briefly down (a
+        // herdr restart); it may be back, so its spawn's worktree branch is still its own.
+        let a = "agent:h/s/a";
+        let mut s = state_with(&[(a, Some("/w/agent:h/s/a/src"), Some("s-1"))]);
+        s.agents.remove(a);
+        s.agents
+            .insert_away(a.into(), chrono::Utc::now() - chrono::Duration::minutes(2));
+        s.spawns.insert("p".into(), down_spawn(a));
+        let (set, unknown) = live_branches(&s);
+        assert_eq!((set.contains("s-1"), unknown), (true, false));
+        // Gone for good is not briefly down: its branch no longer shields its PRs.
+        s.agents
+            .insert_away(a.into(), chrono::Utc::now() - chrono::Duration::hours(2));
+        let (set, unknown) = live_branches(&s);
+        assert_eq!((set.contains("s-1"), unknown), (false, false));
+    }
+
+    #[test]
+    fn only_a_briefly_down_agent_the_fleet_landed_can_make_the_set_unknown() {
+        let mut s = state_with(&[]);
+        s.agents.insert_away(
+            "agent:h/s/a".into(),
+            chrono::Utc::now() - chrono::Duration::minutes(2),
+        );
+        // Hand-started: the fleet put it in no tree, so one restart pauses no close.
+        assert!(!live_branches(&s).1);
+        // Landed in a tree nothing records a branch for.
+        s.spawns.insert("p".into(), down_spawn("agent:h/s/a"));
+        assert!(live_branches(&s).1);
+    }
+
+    fn down_spawn(agent: &str) -> crate::state::Spawn {
+        // Answered ok, into the worktree `/w/<agent>` `state_with` records with `s-1`;
+        // requested before the agent went down, as a landing's request always is.
+        let mut sp = crate::cache::tests::spawn(agent, "h", true);
+        sp.result_mut_for_test().unwrap().worktree = Some(format!("/w/{agent}"));
+        sp.since = chrono::Utc::now() - chrono::Duration::hours(4);
+        sp.set_answered_for_test(Some(sp.since));
+        sp
+    }
+
+    #[test]
+    fn a_respawning_agents_last_landing_is_still_live() {
+        // The respawn is unanswered, but the tree it last landed in still holds its work:
+        // a stale PR on that branch is not an orphan yet.
+        let a = "agent:h/s/a";
+        let mut s = state_with(&[(a, Some("/w/agent:h/s/a/src"), Some("s-1"))]);
+        s.agents.remove(a);
+        s.agents
+            .insert_away(a.into(), chrono::Utc::now() - chrono::Duration::minutes(2));
+        s.spawns.insert("p".into(), down_spawn(a));
+        let mut req = crate::cache::tests::spawn(a, "h", true);
+        req.set_answer_for_test(None, None);
+        req.since = chrono::Utc::now() - chrono::Duration::minutes(1);
+        s.spawns.insert("q".into(), req);
+        let (set, unknown) = live_branches(&s);
+        assert_eq!((set.contains("s-1"), unknown), (true, false));
+    }
+
+    #[test]
+    fn a_respawn_with_no_presence_left_keeps_its_last_landing_live() {
+        // The away record expired (or was never written): only the spawn records name it.
+        let a = "agent:h/s/a";
+        let mut s = state_with(&[(a, Some("/w/agent:h/s/a/src"), Some("s-1"))]);
+        s.agents.remove(a);
+        s.spawns.insert("p".into(), down_spawn(a));
+        let mut req = crate::cache::tests::spawn(a, "h", true);
+        req.set_answer_for_test(None, None);
+        req.since = chrono::Utc::now() - chrono::Duration::minutes(1);
+        s.spawns.insert("q".into(), req);
+        assert!(live_branches(&s).0.contains("s-1"));
+    }
+
+    #[test]
+    fn a_retired_agents_landing_is_not_live() {
+        let a = "agent:h/s/a";
+        let mut s = state_with(&[(a, Some("/w/agent:h/s/a/src"), Some("s-1"))]);
+        s.agents.remove(a);
+        s.agents.insert_away(a.into(), chrono::Utc::now());
+        s.spawns.insert("p".into(), down_spawn(a));
+        let retire = crate::state::Retire::requested(
+            crate::event::RetireRequested {
+                agent: a.into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            },
+            "agent:h/s/lead".into(),
+            "default".into(),
+            chrono::Utc::now(),
+            None,
+        )
+        .answered(crate::event::RetireOutcome::Retired);
+        s.retires.insert("r".into(), retire);
+        assert_eq!(live_branches(&s), (Default::default(), false));
+    }
+
+    #[test]
+    fn a_down_agents_failed_respawn_still_names_its_last_landing() {
+        // The latest spawn failed: the work is still in the tree it last landed in.
+        let a = "agent:h/s/a";
+        let mut s = state_with(&[(a, Some("/w/agent:h/s/a/src"), Some("s-1"))]);
+        s.agents.remove(a);
+        s.agents
+            .insert_away(a.into(), chrono::Utc::now() - chrono::Duration::minutes(2));
+        s.spawns.insert("p".into(), down_spawn(a));
+        let mut failed = crate::cache::tests::spawn(a, "h", false);
+        failed.result_mut_for_test().unwrap().worktree = None;
+        failed.since = chrono::Utc::now() - chrono::Duration::minutes(1);
+        s.spawns.insert("q".into(), failed);
+        let (set, _) = live_branches(&s);
+        assert!(set.contains("s-1"));
     }
 
     #[test]

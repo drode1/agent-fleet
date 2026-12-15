@@ -308,9 +308,11 @@ pub fn in_use(s: &State, agent: &str) -> bool {
 }
 
 pub fn respawning(s: &State, agent: &str) -> bool {
-    s.spawns
-        .values()
-        .any(|sp| sp.request.agent == agent && sp.result().is_none())
+    s.spawns.values().any(|sp| {
+        // The short name too, as `spawn::find_spawn` matches it (#534).
+        (sp.request.agent == agent || crate::spawn::short(&sp.request.agent) == agent)
+            && sp.result().is_none()
+    })
 }
 
 /// The cache dirs under `root` that `agent` alone is proven to own (`owned_in`): what a
@@ -375,6 +377,15 @@ pub fn entries_in(s: &State, host: &str, root: &Path) -> Vec<Entry> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_short_name_is_guarded_like_its_id() {
+        let mut s = crate::state::State::default();
+        let mut sp = spawn("agent:h/s/a", "h", true);
+        sp.set_answer_for_test(None, None);
+        s.spawns.insert("p".into(), sp);
+        assert!(super::in_use(&s, "a"));
+    }
+
     use super::*;
     use crate::event::{SpawnRequested, SpawnResult};
     use crate::state::{Spawn, State};

@@ -988,9 +988,11 @@ decided in (when the agent was last seen `working`): the reducer drops one about
 up, works, or has worked since, and a second rule ask while one is open. A ring is skipped while an earlier one of the
 same kind and `ref` to the same lead is still queued or unread (a `HELD` with new text still
 goes), so a lead that cannot read gets one copy, not one per gap. "Its lead" is the agent's
-`role` lead. When that lead went down (`agent.down`) or was retired, the lead's own lead is
-used, and so on up the chain; then the newest up root coordinator. Notices from the watch use
-the same lookup. A lead the log never saw up is still addressed. With `auto_retire`, an agent that reported
+`role` lead. When that lead is down, gone or retired, the lead's own lead is used, and so on up
+the chain; then the newest up root coordinator. Notices from the watch use the same lookup. A lead
+is down or gone when it is not up and its latest incarnation ended: its `agent.down`, a failed
+spawn, or a spawn nobody answered or that never booted for an hour. A lead with a spawn
+requested or booting, or one the log knows nothing of, is still addressed. With `auto_retire`, an agent that reported
 `MERGED` after it last worked (or every task it owns ended) and has idled 10 min gets a host
 `retire.requested` (`rule: idle.auto_retire`), asked once per idle stretch: the same locked retire, which stops on
 uncommitted work and rings the lead. A `DONE` alone does not finish it: agents send `DONE` for one step
@@ -1594,7 +1596,8 @@ agent-named linked worktree of it under `/tmp`, the temp dir or the cache root.
 when its agent is down.
 
 `doctor` also reads GitHub, not the log, for `orphan-pr` findings: for each repository in
-`[orphan_pr] repos` of fleet.toml (absent: the machine's connected `[repos]`; `[]`: off), an open PR whose head branch is no live agent's worktree branch and that has had no
+`[orphan_pr] repos` of fleet.toml (absent: the machine's connected `[repos]`; `[]`: off), an open PR whose head branch is no live agent's worktree branch (an up agent's, or the last
+tree a fleet-spawned agent landed in while it is down under an hour, respawning or booting) and that has had no
 update for `days` (default 3) is named with its age, the issues it closes and their state. `doctor --apply` closes it, with a comment and the branch kept, only when every issue it closes is closed or closed by a newer
 merged PR in the same repo; anything else is reported. A draft, or a PR touching a `guarded` path, is never
 closed; `--apply` tells the root coordinator of each orphan it does not close, again on a later run once the earlier

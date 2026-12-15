@@ -1626,8 +1626,7 @@ pub fn handoff_request(
     if old.name == name || old.name.starts_with(&format!("{name}-")) {
         let taken = |id: &str| {
             id == old.agent
-                || state.agents.contains_key(id)
-                || state.agents.away_since(id).is_some()
+                || state.life(id, Utc::now()) != crate::presence::Life::Unknown
                 || state.spawns.values().any(|s| s.request.agent == id)
         };
         // Cut so `<base>-N` fits herdr's 32. Without an issue the base is the old name itself
@@ -1745,6 +1744,23 @@ pub fn find_spawn_entry<'a>(state: &'a State, agent: &str) -> Option<(&'a String
 /// The latest fleet spawn of an agent: by full id or by its name in the session.
 pub fn find_spawn<'a>(state: &'a State, agent: &str) -> Option<&'a Spawn> {
     find_spawn_entry(state, agent).map(|(_, s)| s)
+}
+
+/// The worktree `agent`'s latest spawn answered ok put it in (`find_spawn`'s "latest"
+/// rule): where its branch lives while it is down or being spawned again.
+pub fn landed_tree<'a>(s: &'a State, agent: &str) -> Option<(&'a str, &'a str)> {
+    s.spawns
+        .values()
+        .filter(|sp| {
+            (sp.request.agent == agent || short(&sp.request.agent) == agent)
+                && sp.result().is_some_and(|r| r.ok && r.worktree.is_some())
+        })
+        .max_by_key(|sp| sp.since)
+        .and_then(|sp| {
+            sp.result()
+                .and_then(|r| r.worktree.as_deref())
+                .map(|w| (sp.request.host.as_str(), w))
+        })
 }
 
 /// How long `spawn` follows the hub for its `spawn.result`.
@@ -10554,6 +10570,26 @@ profile = "devin"
         // A generation already used (down, or spawned) is skipped.
         let mut st = State::default();
         st.agents.insert_away("agent:h/s/dv-7-2".into(), Utc::now());
+        assert_eq!(to_own(&st, &sp).name, "dv-7-3");
+        // Retired is used too, though nothing else remembers it.
+        let mut st = State::default();
+        st.retires.insert(
+            "r".into(),
+            crate::state::Retire::requested(
+                crate::event::RetireRequested {
+                    agent: "agent:h/s/dv-7-2".into(),
+                    host: "h".into(),
+                    decide: None,
+                    rule: None,
+                    replace_lead: None,
+                },
+                "agent:h/s/me".into(),
+                "p".into(),
+                Utc::now(),
+                None,
+            )
+            .answered(crate::event::RetireOutcome::Retired),
+        );
         assert_eq!(to_own(&st, &sp).name, "dv-7-3");
         // The fresh session's own handoff counts on from the base name.
         let mut next = sp.clone();
