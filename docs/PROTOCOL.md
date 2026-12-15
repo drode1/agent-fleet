@@ -2050,8 +2050,14 @@ handoff), it opens a `workspace.create` there instead and never removes the work
 `in_place` it does the same in the host's own checkout of `repo` (no fetch, worktree or branch),
 and answers `spawn.result` with that checkout as `worktree`; `in_place` with `worktree` is
 refused, except in a handoff carrying an in-place checkout forward: there `worktree` pins the
-checkout the replaced agent used. A retire of an in-place agent closes its pane and removes
-nothing (neither `retire` hook nor `git worktree remove` runs). `agent-fleet spawn --brief <file>`
+checkout the replaced agent used. A successful spawn answers with its worktree's canonical path.
+A handoff or borrowed-tree reviewer request written on the tree's host canonicalizes the tree
+before `spawn.requested` is written; a writer away from the host cannot resolve its filesystem,
+and a log written before this rule may carry both spellings. The host opens a request's worktree,
+or an in-place checkout, by the canonical spelling too, and the fold judges a retire's ownership
+against the request and that answer: a request spelled through a symlink cannot slip a success
+past the retire's claim. A retire of an in-place agent closes its pane and removes nothing
+(neither `retire` hook nor `git worktree remove` runs). `agent-fleet spawn --brief <file>`
 sends the file as `brief` as written: no token rendering, no coordinator prompt; an empty file
 is refused. Then
 `ready` runs (new worktrees only, 15 min). Before any real command is typed, the pane's shell

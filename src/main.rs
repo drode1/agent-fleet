@@ -3975,7 +3975,7 @@ async fn main() -> Result<()> {
                     .unwrap_or_else(|_| format!("#{i}")),
                 None => String::new(),
             };
-            let req = spawn::handoff_request(
+            let mut req = spawn::handoff_request(
                 &state,
                 &cfg,
                 &cfg_dir,
@@ -3985,6 +3985,7 @@ async fn main() -> Result<()> {
                 &title,
                 spawn::machine_dir(&ctx.cli.instance).as_deref(),
             )?;
+            spawn::canonicalize_worktree_at_writer(&mut req, &ctx.host_name());
             if state.agents.contains_key(&req.agent) {
                 bail!("{} is already up", req.agent);
             }

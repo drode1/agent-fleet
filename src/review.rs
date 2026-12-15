@@ -895,7 +895,7 @@ pub async fn serve(
         {
             continue;
         }
-        let w = match w {
+        let mut w = match w {
             Ok(w) => w,
             Err(e) => {
                 // Told once, like the log line: no spawn is written, so nothing else shows it.
@@ -921,6 +921,7 @@ pub async fn serve(
                 continue;
             }
         };
+        crate::spawn::canonicalize_worktree_at_writer(&mut w.request, &host.cfg.host);
         let project = task_project(&w.request.repo).to_string();
         let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
         let (agent, lead, why) = (
