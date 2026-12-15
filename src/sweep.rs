@@ -88,6 +88,7 @@ pub fn is_linked(path: &Path) -> bool {
 /// Note `toplevels` (the git toplevels of one agent's process cwds) against `agent`: every
 /// linked worktree (`.git` is a file) that is not its `own` tree. Returns whether anything new
 /// was recorded.
+#[cfg(test)]
 pub fn record(a: &mut Attribution, agent: &str, own: Option<&str>, toplevels: &[String]) -> bool {
     let mut new = false;
     for t in toplevels {
@@ -159,6 +160,7 @@ pub fn made_while_up(
 
 /// `agent` holds a standing-lead role: leads retire only with `--replace-lead`, so nothing
 /// is ever attributed or marked for one.
+#[cfg(test)]
 fn is_lead(s: &State, agent: &str) -> bool {
     matches!(
         s.roles.get(agent).map(|r| r.level),
@@ -168,6 +170,7 @@ fn is_lead(s: &State, agent: &str) -> bool {
 
 /// Whether the marker may be written for `agent` on `tree` (#442): `made_while_up` proves
 /// the tree was created while the agent was up, and never for a lead.
+#[cfg(test)]
 pub fn markable(s: &State, agent: &str, tree: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
     !is_lead(s, agent) && made_while_up(s, agent, tree, now)
 }
@@ -176,6 +179,7 @@ pub fn markable(s: &State, agent: &str, tree: &str, now: chrono::DateTime<chrono
 /// (#442): its directory or branch `named_for` exactly one of the host's agents — two
 /// claimants make it nobody's, and a lead never claims — and `made_while_up` proves it.
 /// The caller then attributes and `mark`s it.
+#[cfg(test)]
 pub fn claim(
     s: &State,
     host: &str,
@@ -211,12 +215,12 @@ pub fn claim(
     markable(s, agent, tree, now).then(|| agent.to_string())
 }
 
-/// The fleet marker `spawn` writes, here naming the agent `claim` or a cwd sighting attributed
-/// the extra tree to: `retire --worktree`, the dead-tree sweep and every later path then treat
-/// it as the fleet's (#442).
+/// A sighting is not creation proof. Only spawn may write the ownership marker;
+/// never manufacture or replace one during a sweep.
+#[cfg(test)]
 pub fn mark(tree: &str, agent: &str) {
-    if let Some(gd) = crate::scan::worktree_gitdir(tree) {
-        let _ = std::fs::write(gd.join(crate::scan::SPAWN_MARK), agent);
+    if crate::scan::marked_agent(tree).as_deref() != Some(agent) {
+        eprintln!("agent-fleet host: {tree}: not marking an observed worktree as fleet-created");
     }
 }
 
@@ -554,6 +558,7 @@ pub async fn judge(
 /// even where a config hides it, every checked-out submodule clean, and every submodule git
 /// dir under the tree's own `modules/` (nested, deinited) with its commits on a remote — and
 /// only then one `--force` (never two, which would also take a locked tree).
+#[cfg(test)]
 async fn remove_tree(tree: &Path, vetted: &str) -> Result<(), String> {
     // Its own repository's checkout: the tree may be a second clone's.
     let main = crate::retire::main_of(tree).ok_or("no main checkout for it")?;
@@ -633,35 +638,6 @@ fn detached(tree: &Path) -> bool {
         .is_some_and(|h| !h.starts_with("ref:"))
 }
 
-/// Judge and remove one tree into `rep`.
-async fn reap_tree(
-    tree: &Path,
-    probe: Prober,
-    idle: Option<Duration>,
-    pr_head: PrHead,
-    rep: &mut Report,
-) {
-    let bytes = crate::tmpdir::size(tree);
-    let path = tree.display().to_string();
-    let verdict = match judge(tree, probe, idle, pr_head).await {
-        Ok(tip) => remove_tree(tree, &tip)
-            .await
-            .map_err(|e| format!("remove failed: {e}")),
-        Err(e) => Err(e),
-    };
-    match verdict {
-        Ok(()) => {
-            eprintln!("agent-fleet host: removed {path} ({bytes} bytes)");
-            rep.freed += bytes;
-            rep.removed
-                .push(format!("{path} ({:.1} GB)", bytes as f64 / 1e9));
-        }
-        // A tree not yet old enough is no news, and the report does not repeat it.
-        Err(why) if why == "too new" => {}
-        Err(why) => rep.kept.push((path, bytes, why)),
-    }
-}
-
 /// Remove a cargo target dir when nothing is inside (and, with `idle`, it is old enough).
 async fn reap_target(dir: &Path, probe: Prober, idle: Option<Duration>, rep: &mut Report) {
     let path = dir.display().to_string();
@@ -715,21 +691,21 @@ pub async fn reap_retired(
 /// Where the orphan sweep looks (#424, #226): any linked tree under Claude's `scratch` root,
 /// and outside it a detached one (no branch to lose) with fleet evidence: under a `temp` root,
 /// where a checkout is disposable, or a directory name one of `globs` matches (the machine's
-/// `[sweep] detached_tree_globs`). Never a tree under herdr's worktree dir `herdr_root` nor a
+/// `[sweep] detached_tree_globs`). Never a tree under the managed worktree root `managed_root` nor a
 /// spawn's (`spawn_trees`): a lead's tree may be detached. Roots and spawn trees canonical.
 pub fn orphan_candidates(
     trees: &[PathBuf],
     scratch: &Path,
     temp: &[PathBuf],
     globs: &[String],
-    herdr_root: Option<&str>,
+    managed_root: Option<&str>,
     spawn_trees: &std::collections::HashSet<String>,
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for t in trees {
         let real = crate::scan::real(&t.to_string_lossy());
         let p = Path::new(&real);
-        if herdr_root.is_some_and(|r| p.starts_with(r)) || spawn_trees.contains(&real) {
+        if managed_root.is_some_and(|r| p.starts_with(r)) || spawn_trees.contains(&real) {
             continue;
         }
         let named = p
@@ -770,7 +746,15 @@ pub async fn sweep_orphans(
         if owned {
             continue;
         }
-        reap_tree(&tree, probe, Some(TREE_IDLE), pr_head, &mut rep).await;
+        // An attribution snapshot is not an exclusive journal claim. Still report
+        // the original safety verdict, but never remove without a host-owned claim.
+        match judge(&tree, probe, Some(TREE_IDLE), pr_head).await {
+            Ok(_) => rep
+                .kept
+                .push((s, 0, "worktree.retiring claim required".into())),
+            Err(reason) if reason == "too new" => {}
+            Err(reason) => rep.kept.push((s, 0, reason)),
+        }
     }
     if let Some(cache) = cache {
         let mut dirs: Vec<PathBuf> = std::fs::read_dir(cache)
@@ -798,6 +782,77 @@ pub async fn sweep_orphans(
     }
     uv_prune(&mut rep).await;
     rep
+}
+
+/// Sweep with a live host: each eligible tree gets its own hub-confirmed retire
+/// attempt. A guessed owner, old marker or unavailable hub leaves it untouched.
+pub(crate) async fn sweep_orphans_with_host(
+    host: &crate::host::Host,
+    trees: &[PathBuf],
+    attr: &Attribution,
+    live: &BTreeSet<String>,
+    live_names: &BTreeSet<String>,
+    cache: Option<&Path>,
+    checks: (Prober, PrHead),
+) -> Report {
+    let (probe, pr_head) = checks;
+    let mut report = sweep_orphans(&[], attr, live, live_names, cache, probe, pr_head).await;
+    for tree in trees {
+        let path = match std::fs::canonicalize(tree) {
+            Ok(path) => path,
+            Err(e) => {
+                report
+                    .kept
+                    .push((tree.display().to_string(), 0, format!("unproven: {e}")));
+                continue;
+            }
+        };
+        if !is_linked(&path) {
+            continue;
+        }
+        let name = path.to_string_lossy().into_owned();
+        if attr
+            .iter()
+            .any(|(agent, paths)| live.contains(agent) && paths.contains(&name))
+            || crate::scan::marked_agent(&name).is_some_and(|agent| live.contains(&agent))
+        {
+            continue;
+        }
+        let bytes = crate::tmpdir::size(&path);
+        if let Err(reason) = judge(&path, probe, Some(TREE_IDLE), pr_head).await {
+            if reason != "too new" {
+                report.kept.push((name, bytes, reason));
+            }
+            continue;
+        }
+        let view = match host.view() {
+            Ok(v) => v,
+            Err(e) => {
+                report
+                    .kept
+                    .push((name, bytes, format!("fleet state unavailable: {e:#}")));
+                continue;
+            }
+        };
+        let args = crate::retire::PathArgs {
+            state: &view.state,
+            wt: &name,
+            host: &host.cfg.host,
+            decide: None,
+            machine: host.cfg.config_dir.clone(),
+            data_dir: &host.cfg.data_dir,
+        };
+        let result = crate::retire::run_path_with_host(host, &args).await;
+        if result.ok {
+            report.freed += bytes;
+            report
+                .removed
+                .push(format!("{name} ({:.1} GB)", bytes as f64 / 1e9));
+        } else {
+            report.kept.push((name, bytes, result.text));
+        }
+    }
+    report
 }
 
 /// The filesystems among `roots` (deduplicated by device) with less than `floor` bytes free,
@@ -1801,84 +1856,12 @@ pub fn build_caches() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Stops the processes a retired agent leaked (#577): only an orphan (`orphan`), never one
-/// `kill`'s own guard protects (an agent, a pane, a multiplexer, a fleet daemon) nor this one:
-/// TERM, then KILL 2 s on to each still the same orphan.
+/// Report processes holding retired data; a shared server makes automatic signals unsafe.
 pub fn stop_leaked(pids: Vec<u32>) {
-    match crate::kill::table() {
-        Ok(t) => stop_leaked_in(
-            &t,
-            pids,
-            std::process::id(),
-            // SAFETY: kill only sends a signal; KILL goes only to a pid that is still the same.
-            |p, sig| unsafe {
-                libc::kill(p as i32, sig);
-            },
-            // ponytail: blocks one runtime worker 2 s, once per held retired dir.
-            || std::thread::sleep(Duration::from_secs(2)),
-            || crate::kill::table().ok(),
-        ),
-        Err(e) => {
-            eprintln!("agent-fleet host: disk floor: leaked pids {pids:?} not stopped: {e:#}")
-        }
-    }
-}
-
-/// Whether `p` is an orphan: its parent is init or a user's service manager, which adopts what
-/// a dead pane leaves (#577). A person's shell or tool has its sshd, terminal or shell above it.
-fn orphan(t: &crate::kill::Table, p: u32) -> bool {
-    t.get(&p).is_some_and(|x| {
-        x.ppid == 1
-            || t.get(&x.ppid)
-                .is_some_and(|q| q.name == "systemd" || q.name == "launchd")
-    })
-}
-
-fn stop_leaked_in(
-    t: &crate::kill::Table,
-    pids: Vec<u32>,
-    me: u32,
-    mut signal: impl FnMut(u32, i32),
-    pause: impl Fn(),
-    again: impl Fn() -> Option<crate::kill::Table>,
-) {
-    let ok: Vec<(u32, String)> = pids
-        .into_iter()
-        .filter(|&p| {
-            let skip = if p == me {
-                Some("this process".to_string())
-            } else if let Some(why) = crate::kill::never_killable(t, p) {
-                Some(why)
-            } else if !orphan(t, p) {
-                // An agent's, a person's: only a leak, adopted by init, is stopped here.
-                Some("not an orphan".into())
-            } else {
-                None
-            };
-            if let Some(why) = &skip {
-                eprintln!("agent-fleet host: disk floor: pid {p} not stopped: {why}");
-            }
-            skip.is_none()
-        })
-        .filter_map(|p| t.get(&p).map(|x| (p, x.name.clone())))
-        .collect();
-    if ok.is_empty() {
-        return;
-    }
-    for (p, _) in &ok {
-        eprintln!("agent-fleet host: disk floor: TERM to leaked pid {p}");
-        signal(*p, libc::SIGTERM);
-    }
-    pause();
-    // KILL only what is still the same orphan: a pid freed by TERM may be reused in the pause.
-    let Some(t2) = again() else {
-        return;
-    };
-    for (p, name) in &ok {
-        if t2.get(p).is_some_and(|x| &x.name == name) && orphan(&t2, *p) {
-            eprintln!("agent-fleet host: disk floor: KILL to leaked pid {p}");
-            signal(*p, libc::SIGKILL);
-        }
+    if !pids.is_empty() {
+        eprintln!(
+            "agent-fleet host: disk floor: processes {pids:?} hold retired data; automatic process stopping is disabled"
+        );
     }
 }
 
@@ -2275,18 +2258,15 @@ mod tests {
     }
 
     #[test]
-    fn a_marked_extra_tree_is_fleet_made() {
+    fn a_sweep_cannot_mark_an_observed_extra_tree_as_fleet_created() {
         let root = tmp("mark");
         let (repo, tree) = repo_with_tree(&root, "extra", true);
         let t = tree.display().to_string();
         let r = repo.display().to_string();
         assert!(!crate::scan::fleet_marked(&t, Some(&r)));
         mark(&t, "agent:h/s/x-1");
-        assert_eq!(
-            crate::scan::marked_agent(&t).as_deref(),
-            Some("agent:h/s/x-1")
-        );
-        assert!(crate::scan::fleet_marked(&t, Some(&r)));
+        assert_eq!(crate::scan::marked_agent(&t), None);
+        assert!(!crate::scan::fleet_marked(&t, Some(&r)));
     }
 
     #[test]
@@ -2613,7 +2593,14 @@ mod tests {
             no_pr,
         )
         .await;
-        assert!(!clean.exists(), "{rep:?}");
+        assert!(clean.exists(), "no host-owned claim: {rep:?}");
+        let clean_real = clean.canonicalize().unwrap();
+        assert!(
+            rep.kept
+                .iter()
+                .any(|(p, _, why)| Path::new(p) == clean_real && why.contains("claim required")),
+            "{rep:?}"
+        );
         assert!(fresh.exists(), "too new");
         assert!(livetree.exists(), "live agent's");
         assert!(!cache.join("agent-fleet-target-dead-1").exists());
@@ -2665,7 +2652,8 @@ mod tests {
         std::fs::write(dirty.join("new"), "work").unwrap();
         let (_, local) = repo_with_tree(&root, "x-3-gate", false);
         let (_, marked) = repo_with_tree(&root, "x-4-gate", true);
-        mark(&marked.to_string_lossy(), "agent:h/s/live-1");
+        let gd = crate::scan::worktree_gitdir(&marked.to_string_lossy()).unwrap();
+        std::fs::write(gd.join(crate::scan::SPAWN_MARK), "agent:h/s/live-1").unwrap();
         for t in [&gate, &dirty, &local, &marked] {
             old(t);
         }
@@ -2680,7 +2668,10 @@ mod tests {
             no_pr,
         )
         .await;
-        assert!(!gate.exists(), "clean, pushed, idle, detached: {rep:?}");
+        assert!(
+            gate.exists(),
+            "without a hub claim even a clean tree stays: {rep:?}"
+        );
         assert!(dirty.exists(), "an untracked file is work");
         assert!(local.exists(), "a commit on no remote and no PR");
         assert!(marked.exists(), "marked for a live agent");
@@ -2716,13 +2707,27 @@ mod tests {
             a_pr,
         )
         .await;
-        assert!(!squashed.exists(), "{rep:?}");
+        assert!(
+            squashed.exists(),
+            "an unclaimed PR head is retained: {rep:?}"
+        );
         assert!(
             dirty.exists(),
             "a PR head is no excuse for uncommitted work"
         );
-        assert_eq!(rep.kept.len(), 1, "{rep:?}");
-        assert_eq!(rep.kept[0].2, "dirty");
+        assert!(
+            rep.kept
+                .iter()
+                .any(|(p, _, why)| p == &squashed.to_string_lossy()
+                    && why == "worktree.retiring claim required"),
+            "{rep:?}"
+        );
+        assert!(
+            rep.kept
+                .iter()
+                .any(|(p, _, why)| p == &dirty.to_string_lossy() && why == "dirty"),
+            "{rep:?}"
+        );
         let (_, local) = repo_with_tree(&root, "x-3-check", false);
         old(&local);
         let rep = sweep_orphans(
@@ -2757,10 +2762,15 @@ mod tests {
         )
         .await;
         assert!(
-            !tree.exists(),
-            "git alone refuses any tree with a submodule: {rep:?}"
+            tree.exists(),
+            "an unclaimed tree stays even with a clean pushed submodule: {rep:?}"
         );
-        assert_eq!(rep.removed.len(), 1, "{rep:?}");
+        assert!(rep.removed.is_empty(), "{rep:?}");
+        assert!(
+            rep.kept
+                .iter()
+                .any(|(_, _, why)| why == "worktree.retiring claim required")
+        );
     }
 
     #[tokio::test]
@@ -3113,13 +3123,13 @@ mod tests {
         sh(&branch_in_temp, &["switch", "-q", "-c", "b2"]);
         let (_, gate) = repo_with_tree(&root, "merge-gate.abc", true);
         let (_, reference) = repo_with_tree(&root, "w1", true);
-        let (_, lead) = repo_with_tree(&root, "herdr/lead", true);
+        let (_, lead) = repo_with_tree(&root, "managed/lead", true);
         let (_, spawned) = repo_with_tree(&root, "tmp/spawned", true);
         // Spelled through a symlink: the filter compares canonical paths.
         std::os::unix::fs::symlink(&root, root.join("link")).unwrap();
         let spawns =
             std::collections::HashSet::from([crate::scan::real(&spawned.to_string_lossy())]);
-        let herdr_root = crate::scan::real(&root.join("herdr").to_string_lossy());
+        let managed_root = crate::scan::real(&root.join("managed").to_string_lossy());
         let got = orphan_candidates(
             &[
                 in_scratch.clone(),
@@ -3128,20 +3138,20 @@ mod tests {
                 gate.clone(),
                 reference,
                 lead,
-                root.join("link/herdr/lead"),
+                root.join("link/managed/lead"),
                 spawned,
             ],
             &scratch,
             &[temp],
             &["merge-gate.*".into()],
-            Some(&herdr_root),
+            Some(&managed_root),
             &spawns,
         );
         assert_eq!(
             got,
             vec![in_scratch, in_temp, gate],
             "a branch outside scratch, a person's detached checkout with no evidence, \
-             herdr's and a spawn's trees all stay out"
+             managed and a spawn's trees all stay out"
         );
     }
 
@@ -3864,7 +3874,7 @@ mod tests {
             "owner/repo",
             &d,
             &[run],
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             &mut rep,
             free,
         )
@@ -3887,7 +3897,7 @@ mod tests {
             "owner/repo",
             &d,
             &[run2],
-            Duration::from_secs(5),
+            Duration::from_secs(60),
             &mut rep,
             move |_: &Path| {
                 down.set(down.get() + 1);
@@ -3976,6 +3986,7 @@ mod tests {
     fn spawn_of(agent: &str, since: chrono::DateTime<chrono::Utc>) -> crate::state::Spawn {
         crate::state::Spawn::requested(
             crate::event::SpawnRequested {
+                model_role: None,
                 name: "x".into(),
                 agent: agent.into(),
                 host: "h".into(),
@@ -4006,6 +4017,7 @@ mod tests {
     ) -> crate::state::Spawn {
         sp.set_answer_for_test(
             Some(crate::event::SpawnResult {
+                detail: None,
                 agent: sp.request.agent.clone(),
                 ok: true,
                 pane: None,
@@ -4411,37 +4423,9 @@ mod tests {
     }
 
     #[test]
-    fn only_a_leaked_process_no_agent_or_mux_is_above_is_stopped() {
-        // 1 init; 50 herdr, 51 its pane shell, 52 claude in it, 53 cargo under the agent;
-        // 60 a leaked tmux server and 61 a leaked test, reparented to init; 70 is the host;
-        // 80 sshd, 81 a person's shell, 82 their `tail`; 90 a user systemd, 91 a leak it adopted.
-        let ps = "1 0 init\n50 1 herdr\n51 50 zsh\n52 51 claude\n53 52 cargo\n60 1 tmux\n\
-                  61 1 sleep\n70 1 agent-fleet\n80 1 sshd\n81 80 bash\n82 81 tail\n\
-                  90 1 systemd\n91 90 node\n";
-        let t = crate::kill::parse_ps(ps);
-        let mut sent = Vec::new();
-        let paused = std::cell::Cell::new(0);
-        // In the pause 61 exited and its pid went to a stranger: it gets no KILL.
-        let after = ps.replace("61 1 sleep", "61 1 python3");
-        stop_leaked_in(
-            &t,
-            vec![50, 51, 52, 53, 60, 61, 70, 81, 82, 91],
-            70,
-            |p, s| sent.push((p, s)),
-            || paused.set(paused.get() + 1),
-            || Some(crate::kill::parse_ps(&after)),
-        );
-        assert_eq!(
-            sent,
-            vec![
-                (60, libc::SIGTERM),
-                (61, libc::SIGTERM),
-                (91, libc::SIGTERM),
-                (60, libc::SIGKILL),
-                (91, libc::SIGKILL)
-            ]
-        );
-        assert_eq!(paused.get(), 1);
+    fn leaked_processes_are_not_stopped() {
+        // Reporting even the current process must never send it a signal.
+        stop_leaked(vec![std::process::id()]);
     }
 
     #[test]

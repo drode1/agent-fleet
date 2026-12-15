@@ -1,8 +1,4 @@
-//! `agent-fleet kill`, and `hook bash`, which refuses raw kills, agents started outside herdr and
-//! herdr writes into another agent's pane. A process is killed only when it
-//! is the caller's own, an orphan doctor proved, or a process the watch reported hung and `kill`'s
-//! own sample finds idle; never an agent, a multiplexer pane, the fleet's own daemons, or anything
-//! above one of them.
+//! Process diagnostics, command timeouts and the shell hook that refuses raw signals.
 
 use std::collections::HashMap;
 
@@ -60,11 +56,10 @@ pub fn stray_host(t: &Table, pid: u32) -> bool {
 /// Every process on this machine: pid → parent and name.
 pub type Table = HashMap<u32, Proc>;
 
-/// Programs that are agents wherever they run.
-/// The agent programs: anything running one of these outside a herdr pane is unmanaged.
+/// Programs the process diagnostics recognize as agent programs.
 pub(crate) const AGENTS: &[&str] = &["claude", "devin", "codex", "agy"];
-/// Terminal multiplexers whose panes hold agents.
-const MUX: &[&str] = &["herdr"];
+/// Shared session servers and their children are conservatively protected.
+const MUX: &[&str] = &["opencode", "rune"];
 
 /// `ps -A -o pid= -o ppid= -o comm=`, on Linux and macOS alike.
 pub fn table() -> Result<Table> {
@@ -261,14 +256,14 @@ fn is_mux(t: &Table, pid: u32) -> bool {
     MUX.contains(&name(t, pid))
 }
 
-/// A shell a multiplexer opened for a pane.
+/// A direct child of a shared server: protected, not attributed to a session.
 fn is_pane(t: &Table, pid: u32) -> bool {
     parent(t, pid).is_some_and(|p| is_mux(t, p))
 }
 
-/// An agent: a known agent program, or whatever a pane's shell runs.
+/// A recognized agent program; a server's children do not prove session ownership.
 fn is_agent(t: &Table, pid: u32) -> bool {
-    AGENTS.contains(&name(t, pid)) || parent(t, pid).is_some_and(|p| is_pane(t, p))
+    AGENTS.contains(&name(t, pid))
 }
 
 /// The agent whose process tree holds `pid`: its nearest agent ancestor.
@@ -278,6 +273,7 @@ fn agent_of(t: &Table, pid: u32) -> Option<u32> {
 
 /// The command `pid` is part of: the shell an agent runs it in (`pid` or its nearest ancestor
 /// right under an agent); `None` when no agent is above it.
+#[cfg(test)]
 pub fn command_of(t: &Table, pid: u32) -> Option<u32> {
     std::iter::once(pid)
         .chain(ancestors(t, pid))
@@ -289,13 +285,32 @@ pub fn command_of(t: &Table, pid: u32) -> Option<u32> {
 pub fn never_killable(t: &Table, pid: u32) -> Option<String> {
     protected(t, 0, pid)
 }
+
+/// Describe a process table without claiming ownership or authorizing a signal.
+pub fn diagnose(pids: &[u32], table: Option<&Table>) -> Vec<String> {
+    pids.iter()
+        .map(|pid| match table {
+            None => format!("pid {pid}: process table unavailable; identity and ownership unknown"),
+            Some(t) if t.is_empty() => {
+                format!("pid {pid}: empty process table; identity and ownership unknown")
+            }
+            Some(t) => match t.get(pid) {
+                None => format!("pid {pid}: not observed in this process snapshot"),
+                Some(p) => match never_killable(t, *pid) {
+                    Some(why) => format!("pid {pid} ({}): {why}; ownership unconfirmed", p.name),
+                    None => format!("pid {pid} ({}): observed; ownership unconfirmed", p.name),
+                },
+            },
+        })
+        .collect()
+}
 /// Why `pid` must never be signalled by `me`, if it must not.
 fn protected(t: &Table, me: u32, pid: u32) -> Option<String> {
     let what = |p: u32| -> Option<&'static str> {
         if is_mux(t, p) {
-            Some("a terminal multiplexer")
+            Some("a shared session server")
         } else if is_pane(t, p) {
-            Some("a multiplexer pane's shell")
+            Some("a shared session server child")
         } else if is_agent(t, p) {
             Some("an agent")
         } else if name(t, p) == "agent-fleet" && p != me && !stray_host(t, p) {
@@ -363,6 +378,7 @@ fn judge(
 /// Why `pid` is never signalled when it or an ancestor is an ssh ControlMaster: the master and
 /// its ProxyCommand serve every session on its socket, a remote bridge included, though init is
 /// the master's parent. `args` reads a pid's argv (`scan::args_of`); one it cannot read refuses.
+#[cfg(test)]
 pub fn ssh_master_refusal(
     t: &Table,
     pid: u32,
@@ -395,6 +411,7 @@ pub fn ssh_master_refusal(
 }
 
 /// An orphan: its parent is init, or a user's service manager.
+#[cfg(test)]
 fn is_orphan(t: &Table, pid: u32) -> bool {
     t.get(&pid).is_some_and(|p| {
         p.ppid == 1 || (p.ppid > 1 && matches!(name(t, p.ppid), "systemd" | "launchd"))
@@ -409,6 +426,7 @@ fn inside(dir: &str, root: &str) -> bool {
 /// hand-started one), never where the caller or its pane stands now: a caller that `cd`s
 /// into another agent's worktree gains nothing.
 #[derive(Debug, Default, Clone, PartialEq)]
+#[cfg(test)]
 pub struct Homes {
     /// The caller's recorded worktree; `None` fails closed.
     pub mine: Option<String>,
@@ -428,19 +446,7 @@ pub struct Homes {
     pub level: Option<crate::event::Level>,
 }
 
-/// Every login shell here: argv[0] starts with `-` (`-bash`, `-zsh`), as sshd and terminals
-/// start one for a person. `ps`'s `comm` drops the dash on Linux, so argv is read.
-pub fn login_shells() -> Result<Vec<u32>> {
-    let out = std::process::Command::new("ps")
-        .args(["-A", "-ww", "-o", "pid=", "-o", "args="])
-        .output()
-        .context("run ps")?;
-    if !out.status.success() {
-        bail!("ps failed: {}", String::from_utf8_lossy(&out.stderr));
-    }
-    Ok(parse_logins(&String::from_utf8_lossy(&out.stdout)))
-}
-
+#[cfg(test)]
 fn parse_logins(s: &str) -> Vec<u32> {
     s.lines()
         .filter_map(|l| {
@@ -451,63 +457,39 @@ fn parse_logins(s: &str) -> Vec<u32> {
         .collect()
 }
 
-/// The trees among `trees` (this host's linked worktrees) that `me` holds: one whose spawn
-/// record or marker names `me` (`recorded`), or, with no record or marker, one under herdr's
-/// worktree dir `herdr_root` named for `me`'s short name and for no other of the `live`
-/// agents, on any host (`scan::owner_name`, as #317 decided for orphans).
+/// The trees whose confirmed record names `me`; names and locations do not prove ownership.
+#[cfg(test)]
 pub fn held_trees(
     me: &str,
     trees: &[String],
     recorded: &dyn Fn(&str) -> Option<String>,
-    herdr_root: Option<&str>,
-    live: &[&str],
+    _root: Option<&str>,
+    _live: &[&str],
 ) -> Vec<String> {
-    let short = |id: &str| id.rsplit('/').next().unwrap_or(id).to_string();
-    let names: Vec<String> = live.iter().map(|id| short(id)).collect();
-    let mine = short(me);
     trees
         .iter()
-        .filter(|t| match recorded(t) {
-            Some(owner) => owner == me,
-            None => {
-                live.contains(&me)
-                    && herdr_root.is_some_and(|r| inside(t, r) && t.as_str() != r)
-                    && std::path::Path::new(t.as_str())
-                        .file_name()
-                        .and_then(|f| f.to_str())
-                        .and_then(|dir| {
-                            crate::scan::owner_name(dir, names.iter().map(String::as_str))
-                        })
-                        == Some(mine.as_str())
-            }
-        })
+        .filter(|t| recorded(t).as_deref() == Some(me))
         .cloned()
         .collect()
 }
 
-/// The trees among `trees` (this host's linked worktrees) that no spawn record or marker gives to
-/// anyone (`recorded`) and whose directory name gives to `me`, or to an agent `me` leads (`leads`),
-/// through `named` (`cache::tree_owner`: full or compact name, any host, up or down): a gate tree
-/// the agent's job over ssh left here. Another agent's tree on this host still wins (`held_in`).
+/// Directory names cannot establish ownership of an agent's tree.
+#[cfg(test)]
 pub fn named_trees(
-    me: &str,
-    trees: &[String],
-    recorded: &dyn Fn(&str) -> Option<String>,
-    named: &dyn Fn(&str) -> Option<String>,
-    leads: &dyn Fn(&str) -> bool,
+    _me: &str,
+    _trees: &[String],
+    _recorded: &dyn Fn(&str) -> Option<String>,
+    _named: &dyn Fn(&str) -> Option<String>,
+    _leads: &dyn Fn(&str) -> bool,
 ) -> Vec<String> {
-    trees
-        .iter()
-        .filter(|t| recorded(t).is_none())
-        .filter(|t| named(t).is_some_and(|o| o == me || leads(&o)))
-        .cloned()
-        .collect()
+    Vec::new()
 }
 
 /// Whether `pid` is, or runs under, a person's session: a login shell (`-bash`, `-zsh`: what
 /// sshd or a terminal starts for someone who logs in) or a `tmux`/`screen` server. An agent's
 /// remote job is `ssh host cmd`, a non-login shell; a held tree never makes a person's shell,
 /// or what they run in it, the agent's.
+#[cfg(test)]
 fn interactive(t: &Table, pid: u32, sessions: &[u32]) -> bool {
     std::iter::once(pid)
         .chain(ancestors(t, pid))
@@ -516,6 +498,7 @@ fn interactive(t: &Table, pid: u32, sessions: &[u32]) -> bool {
 
 /// The held tree (`Homes::held`) a cwd lies in, the deepest; None when it lies in none, or
 /// when another agent's recorded tree holds it at the same depth or deeper.
+#[cfg(test)]
 pub fn held_in(homes: &Homes, at: Option<&str>) -> Option<String> {
     let at = at?;
     let tree = homes
@@ -546,6 +529,7 @@ fn home_in<'a>(cwd: &str, worktrees: &'a [String]) -> Option<&'a String> {
 /// there, so a lead can still kill a proven orphan in it (#358); a live `--in-place` agent still
 /// protects its checkout. Another agent's assigned path that no fleet-known tree holds yet
 /// counts in `others`, as `tree_owner` already rules for `keep`.
+#[cfg(test)]
 pub fn homes(
     me: &str,
     agents: &[(String, Option<String>, bool)],
@@ -579,6 +563,7 @@ pub fn homes(
 /// path is its resolved repo — a symlinked stored path and a process cwd that spell the
 /// same place differently still meet, or `home_in` finds no tree and neither the
 /// main-checkout rule nor the caller's own root ever fires (#360).
+#[cfg(test)]
 pub fn homes_real(
     me: &str,
     agents: &[(String, Option<String>, bool)],
@@ -689,6 +674,7 @@ pub fn keep_owner(
 
 /// Whether the orphan tree rooted at `proof` belongs in the caller's recorded worktree.
 /// `pid` is the process the caller named; the proof may be that pid or one of its ancestors.
+#[cfg(test)]
 fn orphan_in_worktree(
     t: &Table,
     pid: u32,
@@ -767,6 +753,7 @@ fn orphan_in_worktree(
 /// `judge`, plus the caller's recorded worktree (`homes`) and a working-directory lookup: a dev server the
 /// agent backgrounded outlives its Bash shell and is adopted by init, so no ancestry ties it to
 /// the agent any more; an orphan tree whose root's cwd is inside `tree` still is the caller's.
+#[cfg(test)]
 pub fn judge_in(
     t: &Table,
     me: u32,
@@ -1088,7 +1075,7 @@ fn agent_oneshot(w: &[String]) -> bool {
     }
 }
 
-/// `npx`/`bunx`/`pnpm|bun|yarn dlx` running an agent package still starts it outside herdr.
+/// `npx`/`bunx`/`pnpm|bun|yarn dlx` running an agent package starts a separate agent.
 fn agent_pkg(w: &[String]) -> bool {
     let known = |pkg: Option<&String>| {
         pkg.is_some_and(|p| {
@@ -1113,32 +1100,27 @@ fn first_arg(w: &[String]) -> Option<&String> {
     w.iter().find(|a| !a.starts_with('-'))
 }
 
-/// A command that starts an agent program outside herdr — `claude`, `devin`, `codex` or `agy` run for a
-/// session, or an agent package via npx/bunx/dlx, wherever it hides. `herdr agent start` and the
-/// admin forms pass, and so do one-shot runs from a caller that is itself in herdr.
-pub fn agent_start(line: &str, in_herdr: bool) -> Option<String> {
+/// A command that starts a separate agent program; one-shot tools within a Fleet session pass.
+pub fn agent_start(line: &str, in_fleet: bool) -> Option<String> {
     scan_cmds(line, 0, false, &|w: &[String], _| {
         let program = AGENTS.contains(&base(&w[0]))
             && !agent_admin(&w[1..])
-            && !(in_herdr && agent_oneshot(w));
+            && !(in_fleet && agent_oneshot(w));
         (program || agent_pkg(w)).then(|| w.join(" "))
     })
 }
 
 pub const HOOK_REFUSAL: &str = "agent-fleet: raw kill, pkill and killall are blocked for fleet agents. \
-Use `agent-fleet kill <pid>...` (find pids with pgrep): it refuses agents, their panes and \
-everything above them, your own ancestors and other agents' processes, and kills your own \
-processes, the orphans `agent-fleet doctor` proved and the processes the watch reported hung, TERM then KILL. `kill -0` passes.";
+Process termination is disabled; `agent-fleet kill <pid>...` only diagnoses and notifies the lead. `kill -0` passes.";
 
-pub const UNMANAGED_REFUSAL: &str = "agent-fleet: every agent runs in herdr. Spawn one with \
-`agent-fleet spawn <owner/repo>#<issue>`, or start it in a pane with \
-`herdr agent start <name> --kind <program> --pane <pane>`. The read-only and admin forms \
+pub const UNMANAGED_REFUSAL: &str = "agent-fleet: spawn Fleet agents with \
+`agent-fleet spawn <owner/repo>#<issue>`. The read-only and admin forms \
 (--version, --help, auth status, doctor, models, mcp list|get, update --check) pass, and so \
-do one-shot `claude -p`, `codex exec` and `agy -p` from an agent that is itself in herdr.";
+do one-shot `claude -p`, `codex exec` and `agy -p` from a Fleet session.";
 
 /// The PreToolUse hook for Claude Code and Devin CLI (same format): the tool call on stdin,
 /// refused with exit 2 when it is a shell command running a raw kill or starting an agent
-/// program outside herdr. Anything it cannot read passes.
+/// program outside Fleet. Anything it cannot read passes.
 pub fn hook(stdin: &str) -> Option<String> {
     let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
     // Claude Code's shell tool is `Bash`, Devin CLI's is `exec`; both put the line in `command`.
@@ -1149,212 +1131,33 @@ pub fn hook(stdin: &str) -> Option<String> {
     if let Some(hit) = raw_kill(line) {
         return Some(format!("{HOOK_REFUSAL}\nBlocked: {hit}"));
     }
-    let hit = agent_start(line, std::env::var("HERDR_ENV").is_ok_and(|v| v == "1"))?;
+    let hit = agent_start(
+        line,
+        std::env::var("AGENT_FLEET_SESSION_ID").is_ok_and(|v| !v.is_empty()),
+    )?;
     Some(format!("{UNMANAGED_REFUSAL}\nBlocked: {hit}"))
-}
-
-/// A herdr command that types into a pane: `pane send-text|send-keys|run` or
-/// `agent prompt|send-keys`, with its `--session` and target as written, and its argv joined.
-#[derive(Debug, PartialEq)]
-pub struct HerdrWrite {
-    pub session: Option<String>,
-    pub target: String,
-    pub cmd: String,
-}
-
-/// Every herdr write in a shell line, in order, wherever it hides (as `raw_kill` finds kills).
-/// A write to `--current` is the caller's own pane, and one sent to another machine
-/// (`--machine`, `--remote`, `ssh <host> herdr …`) is out of this hook's reach: both pass.
-pub fn herdr_writes(line: &str) -> Vec<HerdrWrite> {
-    let found = std::cell::RefCell::new(Vec::new());
-    scan_cmds(line, 0, false, &|w: &[String], remote| {
-        if let Some(hit) = (!remote).then(|| herdr_argv(w)).flatten() {
-            found.borrow_mut().push(hit);
-        }
-        None::<()>
-    });
-    found.into_inner()
-}
-
-/// The keys `send-keys` may press in another agent's pane: they repair its input, typing nothing.
-const REPAIR_KEYS: &[&str] = &[
-    "enter",
-    "return",
-    "esc",
-    "escape",
-    "tab",
-    "backspace",
-    "up",
-    "down",
-    "left",
-    "right",
-];
-
-fn herdr_argv(w: &[String]) -> Option<HerdrWrite> {
-    if base(&w[0]) != "herdr" {
-        return None;
-    }
-    let mut session = None;
-    let mut i = 1;
-    while let Some(a) = w.get(i).filter(|a| a.starts_with('-')) {
-        if let Some(v) = a.strip_prefix("--session=") {
-            session = Some(v.to_string());
-        } else if a == "--session" {
-            session = w.get(i + 1).cloned();
-            i += 1;
-        } else if a.starts_with("--machine") || a.starts_with("--remote") {
-            return None;
-        }
-        i += 1;
-    }
-    let verb = (w.get(i)?.as_str(), w.get(i + 1)?.as_str());
-    if !matches!(
-        verb,
-        ("pane", "send-text" | "send-keys" | "run") | ("agent", "prompt" | "send-keys")
-    ) {
-        return None;
-    }
-    // herdr takes these global options after the verb too: `pane send-text p1 x --session s1`.
-    let mut tail = Vec::new();
-    let mut it = w[i + 2..].iter();
-    while let Some(a) = it.next() {
-        if let Some(v) = a.strip_prefix("--session=") {
-            session = Some(v.to_string());
-        } else if a == "--session" {
-            session = it.next().cloned();
-        } else if a.starts_with("--machine") || a.starts_with("--remote") {
-            return None;
-        } else {
-            tail.push(a);
-        }
-    }
-    let mut rest = tail.into_iter();
-    let target = loop {
-        let a = rest.next()?;
-        match a.as_str() {
-            "--current" => return None,
-            // The options of these verbs that take a value.
-            "--timeout" | "--until" => {
-                rest.next();
-            }
-            _ if !a.starts_with('-') => break a.clone(),
-            _ => {}
-        }
-    };
-    // Repairing a terminal's input (a queued message's Enter, a stray dialog's Esc) sends keys
-    // and no text: it passes.
-    let mut keys = rest.filter(|a| !a.starts_with('-')).peekable();
-    if verb.1 == "send-keys"
-        && keys.peek().is_some()
-        && keys.all(|k| REPAIR_KEYS.contains(&k.to_ascii_lowercase().as_str()))
-    {
-        return None;
-    }
-    Some(HerdrWrite {
-        session,
-        target,
-        cmd: w.join(" "),
-    })
-}
-
-/// The socket of herdr session `target`, from the caller's own: the default session's sits at
-/// `<root>/herdr.sock`, a named one's at `<root>/sessions/<name>/herdr.sock`.
-pub fn session_socket(
-    own: &std::path::Path,
-    own_session: &str,
-    target: &str,
-) -> Option<std::path::PathBuf> {
-    if target == own_session {
-        return Some(own.to_path_buf());
-    }
-    let dir = own.parent()?;
-    let root = if own_session == "default" {
-        dir
-    } else {
-        dir.parent()?.parent()?
-    };
-    Some(if target == "default" {
-        root.join("herdr.sock")
-    } else {
-        root.join("sessions").join(target).join("herdr.sock")
-    })
-}
-
-/// The agent and pane `w` would type into, from herdr's `agent.get` answer for its target, when
-/// that pane is not the caller's own (`me`: its session and pane). A pane no agent holds passes.
-pub fn pane_holder(
-    me: Option<(&str, &str)>,
-    w: &HerdrWrite,
-    got: &serde_json::Value,
-) -> Option<(String, String)> {
-    let a = crate::host::running_agent(got)?;
-    let pane = a["pane_id"].as_str()?;
-    let mine = me.is_some_and(|(session, own)| {
-        own == pane && w.session.as_deref().is_none_or(|s| s == session)
-    });
-    (!mine).then(|| {
-        (
-            a["name"].as_str().unwrap_or("<agent>").to_string(),
-            pane.to_string(),
-        )
-    })
-}
-
-pub fn pane_refusal(w: &HerdrWrite, agent: &str, pane: &str) -> String {
-    format!(
-        "agent-fleet: typing into another agent's pane is blocked. Tell it instead: \
-`agent-fleet tell {agent} TYPE ref \"…\"` (queued, rung on its doorbell and acked when read). \
-Your own pane (`--current`) passes, and so does `send-keys` of named keys only, to repair its \
-input (`herdr agent send-keys {agent} enter`: {}); a spawn's first prompt comes from the host.\n\
-Blocked: {} (agent {agent} holds pane {pane})",
-        REPAIR_KEYS.join(" "),
-        w.cmd
-    )
-}
-
-/// The herdr half of `hook bash`: the first write in the line into a pane another agent holds,
-/// as herdr answers `agent.get` (`--session <name>` asks that session's socket). A caller
-/// without `HERDR_SESSION` is in herdr's default session. No socket, no answer, or no agent
-/// there: the write passes; every lookup together gets a second.
-pub async fn herdr_hook(stdin: &str) -> Option<(HerdrWrite, String, String)> {
-    let v: serde_json::Value = serde_json::from_str(stdin).ok()?;
-    if !matches!(v["tool_name"].as_str(), Some("Bash" | "exec")) {
-        return None;
-    }
-    let writes = herdr_writes(v["tool_input"]["command"].as_str()?);
-    if writes.is_empty() {
-        return None;
-    }
-    let env = |k: &str| std::env::var(k).ok();
-    let sock = std::path::PathBuf::from(env("HERDR_SOCKET_PATH")?);
-    let session = env("HERDR_SESSION").unwrap_or_else(|| "default".into());
-    let pane = env("HERDR_PANE_ID");
-    let me = pane.as_deref().map(|p| (session.as_str(), p));
-    tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        for w in writes {
-            let target = w.session.as_deref().unwrap_or(&session);
-            let Some(sock) = session_socket(&sock, &session, target) else {
-                continue;
-            };
-            let params = serde_json::json!({ "target": w.target });
-            let Ok(got) = crate::host::herdr_call(&sock, "agent.get", params).await else {
-                continue;
-            };
-            if let Some((agent, pane)) = pane_holder(me, &w, &got) {
-                return Some((w, agent, pane));
-            }
-        }
-        None
-    })
-    .await
-    .ok()?
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::event::Level;
-    use serde_json::json;
+
+    #[test]
+    fn diagnostic_never_claims_termination_or_unknown_ownership() {
+        let t = parse_ps("1 0 launchd\n42 1 worker\n50 1 opencode\n");
+        let lines = diagnose(&[42, 50, 99], Some(&t));
+        assert!(lines[0].contains("worker") && lines[0].contains("ownership unconfirmed"));
+        assert!(
+            lines[1].contains("shared session server")
+                && lines[1].contains("ownership unconfirmed")
+        );
+        assert!(lines[2].contains("not observed"));
+        assert!(lines.iter().all(|s| !s.contains("killed")));
+        for table in [None, Some(&Table::new())] {
+            assert!(diagnose(&[42], table)[0].contains("unknown"));
+        }
+    }
 
     #[test]
     fn an_ssh_control_master_and_its_proxy_are_never_killable() {
@@ -1418,12 +1221,12 @@ mod tests {
         assert!(ssh_master_refusal(&t, 47, &blind).is_some());
     }
 
-    /// herdr → pane shell → claude → Bash tool shell → script → agent-fleet kill, a second agent
+    /// Shared server → shell → agent → Bash tool shell → script, plus a second agent
     /// in another pane, and an unrelated daemon.
     fn fleet() -> Table {
         parse_ps(
             "1 0 /sbin/launchd
-             100 1 /opt/homebrew/bin/herdr
+             100 1 /opt/homebrew/bin/opencode
              101 100 -zsh
              102 101 /Users/u/.local/bin/claude
              103 102 /bin/zsh
@@ -1432,11 +1235,11 @@ mod tests {
              106 102 node
              107 106 sleep
              201 100 -zsh
-             202 201 devin-cli
+             202 201 devin
              203 202 xcodebuild
              300 1 postgres
              301 1 agent-fleet
-             500 1 herdr
+             500 1 opencode
              501 500 zsh",
         )
     }
@@ -1524,9 +1327,9 @@ mod tests {
         for (pid, what) in [
             (100, "your own ancestor"),
             (101, "your own ancestor"),
-            (500, "multiplexer"),
-            (501, "pane's shell"),
-            (201, "pane's shell"),
+            (500, "shared session server"),
+            (501, "server child"),
+            (201, "server child"),
             (202, "an agent"),
             (301, "daemon"),
             (1, "system"),
@@ -1606,7 +1409,7 @@ mod tests {
             "a hung report is proof inside another agent's tree"
         );
         assert!(
-            other.contains("another agent's process tree: devin-cli 202"),
+            other.contains("another agent's process tree: devin 202"),
             "{other}"
         );
         assert!(
@@ -2081,7 +1884,7 @@ mod tests {
     }
 
     #[test]
-    fn an_ssh_orphan_in_an_agents_compact_named_tmp_tree_is_its_and_its_leads_only() {
+    fn an_agents_name_does_not_prove_ownership_of_a_tmp_tree() {
         // On the gate host: dv-1050's check under /tmp outlived the ssh that started it.
         let t = parse_ps(
             "1 0 /sbin/init
@@ -2113,8 +1916,8 @@ mod tests {
         let lead_of =
             |me: &'static str| move |x: &str| me == "agent:b/s/lead" && x == "agent:mac/s/dv-1050";
         for (me, ok) in [
-            ("agent:mac/s/dv-1050", true),
-            ("agent:b/s/lead", true),
+            ("agent:mac/s/dv-1050", false),
+            ("agent:b/s/lead", false),
             ("agent:b/s/stranger", false),
         ] {
             let homes = Homes {
@@ -2143,7 +1946,7 @@ mod tests {
     }
 
     #[test]
-    fn the_trees_you_hold_come_from_records_markers_or_your_name_alone() {
+    fn the_trees_you_hold_require_a_record() {
         let trees: Vec<String> = [
             "/wt/r/dv-1",
             "/wt/r/dv-1-check",
@@ -2165,11 +1968,7 @@ mod tests {
             "agent:h/s/dv-10",
         ];
         let got = held_trees("agent:mac/s/dv-1", &trees, &recorded, Some("/wt"), &live);
-        assert_eq!(
-            got,
-            vec!["/wt/r/dv-1-check".to_string()],
-            "named for dv-1 alone"
-        );
+        assert!(got.is_empty(), "a matching name proves no ownership");
         assert_eq!(
             held_trees(
                 "agent:h/s/dv-1",
@@ -2178,12 +1977,8 @@ mod tests {
                 Some("/wt"),
                 &["agent:h/s/dv-1"]
             ),
-            vec![
-                "/wt/r/dv-1".to_string(),
-                "/wt/r/dv-1-check".to_string(),
-                "/wt/r/dv-1-shots-x".to_string()
-            ],
-            "a record names it; a name alone, when only dv-1 is live"
+            vec!["/wt/r/dv-1".to_string()],
+            "only the record names it"
         );
         assert!(
             held_trees("agent:h/s/dv-9", &trees, &recorded, None, &[])
@@ -2436,7 +2231,7 @@ mod tests {
     }
 
     #[test]
-    fn an_agent_started_outside_herdr_is_blocked() {
+    fn an_agent_started_outside_fleet_is_blocked() {
         for line in [
             "claude",
             "claude -p 'fix it'",
@@ -2480,7 +2275,6 @@ mod tests {
             "claude mcp list",
             "claude mcp get srv",
             "codex update --check",
-            "herdr agent start a --kind claude --pane p1",
             "echo claude",
             "cat claude.md",
             "git commit -m 'the claude fix'",
@@ -2499,7 +2293,7 @@ mod tests {
     }
 
     #[test]
-    fn a_one_shot_passes_only_from_inside_herdr() {
+    fn a_one_shot_passes_only_from_inside_fleet() {
         for line in [
             "claude -p 'review this'",
             "claude --model opus --print x",
@@ -2533,10 +2327,9 @@ mod tests {
             )
         };
         let refused = call("devin -p 'go'").unwrap();
-        assert!(refused.contains("every agent runs in herdr"), "{refused}");
+        assert!(refused.contains("spawn Fleet agents"), "{refused}");
         assert!(refused.contains("agent-fleet spawn"), "{refused}");
         assert!(call("claude --version").is_none());
-        assert!(call("herdr agent start a --kind devin --pane p1").is_none());
         // a raw kill still wins over an agent line in the same command
         assert!(call("kill 9; claude -p x").unwrap().contains("raw kill"));
     }
@@ -2556,143 +2349,6 @@ mod tests {
         assert_eq!(call("Bash", "agent-fleet kill 1"), None);
         assert_eq!(call("Read", "kill -9 1"), None);
         assert_eq!(hook("not json"), None);
-    }
-
-    #[test]
-    fn herdr_writes_into_a_pane_are_found_where_they_hide() {
-        let w = |line: &str| {
-            herdr_writes(line)
-                .into_iter()
-                .map(|w| (w.session, w.target))
-                .collect::<Vec<_>>()
-        };
-        let at = |s: Option<&str>, t: &str| vec![(s.map(str::to_string), t.to_string())];
-        // a write into another session's pane, as the coordinator typed it
-        assert_eq!(
-            w("herdr --session s1 pane send-text wY9:p1 hi"),
-            at(Some("s1"), "wY9:p1")
-        );
-        // `--session` and the remote options are accepted after the verb as well
-        assert_eq!(
-            w("herdr pane send-text --session s1 wY9:p1 hi"),
-            at(Some("s1"), "wY9:p1")
-        );
-        assert_eq!(
-            w("herdr agent prompt reviewer go --session=s1"),
-            at(Some("s1"), "reviewer")
-        );
-        assert_eq!(w("herdr pane send-text p1 x --machine box"), vec![]);
-        assert_eq!(w("herdr pane send-text p1 x --remote box"), vec![]);
-        assert_eq!(
-            w("herdr agent send-keys reviewer enter --session s1"),
-            vec![]
-        );
-        for (line, target) in [
-            ("herdr pane send-keys w1:p2 q", "w1:p2"),
-            ("herdr pane run w1:p2 'just test'", "w1:p2"),
-            (
-                "herdr agent prompt reviewer 'go' --wait --timeout 9",
-                "reviewer",
-            ),
-            (
-                "herdr agent prompt --wait --timeout 9 reviewer go",
-                "reviewer",
-            ),
-            ("herdr agent prompt --until idle reviewer go", "reviewer"),
-            ("herdr agent send-keys reviewer y", "reviewer"),
-            ("herdr pane send-keys w1:p2 enter h i enter", "w1:p2"),
-            ("herdr agent send-keys reviewer ctrl+c", "reviewer"),
-            ("/opt/homebrew/bin/herdr pane send-text p1 x", "p1"),
-            ("sleep 1 && sh -c 'herdr pane send-text p1 x'", "p1"),
-            ("HERDR_X=1 herdr pane send-text p1 x", "p1"),
-        ] {
-            assert_eq!(w(line), at(None, target), "{line}");
-        }
-        assert_eq!(
-            w("herdr --session=other pane send-text p1 x"),
-            at(Some("other"), "p1")
-        );
-        // every write in the line, so a harmless first one hides nothing
-        assert_eq!(
-            w("herdr pane run w1:p3 'npm test' && herdr agent prompt reviewer go"),
-            [at(None, "w1:p3"), at(None, "reviewer")].concat()
-        );
-        for line in [
-            "herdr pane read p1",
-            "herdr agent get reviewer",
-            "herdr agent start a --kind claude --pane p1",
-            "herdr pane send-text --current hi",
-            // repairing a terminal's input: named keys only, no text
-            "herdr agent send-keys reviewer enter",
-            "herdr pane send-keys w1:p2 Esc",
-            "herdr agent send-keys reviewer esc esc up enter",
-            "herdr --machine box pane send-text p1 x",
-            "herdr --remote box pane send-text p1 x",
-            "ssh box herdr agent prompt reviewer go",
-            "echo herdr pane send-text p1 x",
-            "herdr pane send-text",
-        ] {
-            assert_eq!(w(line), vec![], "false alarm: {line}");
-        }
-    }
-
-    #[test]
-    fn another_sessions_socket_sits_where_herdr_puts_it() {
-        let sock = |own: &str, me: &str, s: &str| {
-            session_socket(std::path::Path::new(own), me, s)
-                .map(|p| p.to_string_lossy().into_owned())
-        };
-        let named = "/h/sessions/s1/herdr.sock";
-        assert_eq!(sock(named, "s1", "s1").as_deref(), Some(named));
-        assert_eq!(
-            sock(named, "s1", "s2").as_deref(),
-            Some("/h/sessions/s2/herdr.sock")
-        );
-        assert_eq!(
-            sock(named, "s1", "default").as_deref(),
-            Some("/h/herdr.sock")
-        );
-        let default = "/h/herdr.sock";
-        assert_eq!(
-            sock(default, "default", "default").as_deref(),
-            Some(default)
-        );
-        assert_eq!(
-            sock(default, "default", "s1").as_deref(),
-            Some("/h/sessions/s1/herdr.sock")
-        );
-    }
-
-    #[test]
-    fn a_pane_another_agent_holds_is_refused_your_own_passes() {
-        let w = |s: Option<&str>| HerdrWrite {
-            session: s.map(str::to_string),
-            target: "dv".into(),
-            cmd: "herdr pane send-text dv hi".into(),
-        };
-        let held =
-            |pane: &str| json!({ "agent": { "agent": "claude", "name": "dv", "pane_id": pane } });
-        let me = Some(("s1", "wA:p1"));
-        assert_eq!(
-            pane_holder(me, &w(None), &held("wB:p1")),
-            Some(("dv".to_string(), "wB:p1".to_string()))
-        );
-        assert_eq!(pane_holder(me, &w(None), &held("wA:p1")), None);
-        assert_eq!(pane_holder(me, &w(Some("s1")), &held("wA:p1")), None);
-        // the same pane id in another session is another pane
-        assert!(pane_holder(me, &w(Some("other")), &held("wA:p1")).is_some());
-        // a caller with no pane id of its own owns no pane
-        assert!(pane_holder(None, &w(None), &held("wA:p1")).is_some());
-        // a pane no agent holds (a dev server's shell) passes
-        assert_eq!(pane_holder(me, &w(None), &json!({})), None);
-        assert_eq!(pane_holder(me, &w(None), &json!({ "agent": null })), None);
-        // a named pane back at its shell: herdr 0.9.5 omits the inner `agent` key (#402)
-        let shell: serde_json::Value = serde_json::from_str(crate::host::tests::AT_SHELL).unwrap();
-        assert_eq!(pane_holder(me, &w(None), &shell), None);
-
-        let msg = pane_refusal(&w(None), "dv", "wB:p1");
-        assert!(msg.contains("agent-fleet tell dv TYPE"), "{msg}");
-        assert!(msg.contains("Blocked: herdr pane send-text dv hi"), "{msg}");
     }
 
     #[tokio::test]

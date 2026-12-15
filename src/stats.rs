@@ -80,7 +80,7 @@ pub struct Presence {
     pub ups: usize,
     pub downs: usize,
     pub state_changes: usize,
-    /// Changes into `unknown`: herdr could not tell what the agent is doing.
+    /// Changes into `unknown`: OpenCode could not tell what the agent is doing.
     pub unknown_states: usize,
     /// States that lasted under 5 s before the next change: flapping.
     pub flaps: usize,

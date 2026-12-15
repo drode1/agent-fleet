@@ -158,7 +158,7 @@ pub fn due(
         let name = short(id);
         let held = held(s, id);
         // An IDLE nobody can act on is not sent: a lead whose report is working waits on it
-        // (#239), and a pane the fleet neither spawned nor gave a role is a person's own session
+        // (#239), and a session the fleet neither spawned nor gave a role is a person's own session
         // (#229; UNMANAGED above names it once). A declared wait still rings HELD.
         let leads_working = s.reports(id).into_iter().any(|r| {
             s.agents
@@ -277,6 +277,7 @@ mod tests {
         s.roles.insert(
             "agent:h/s/a".into(),
             crate::state::Role {
+                model_role: None,
                 level: crate::event::Level::Implementer,
                 lead: Some("agent:h/s/lead".into()),
                 domain: None,
@@ -390,6 +391,7 @@ mod tests {
         s.roles.insert(
             root.into(),
             crate::state::Role {
+                model_role: None,
                 level: Level::RootCoordinator,
                 lead: None,
                 domain: None,
@@ -408,6 +410,7 @@ mod tests {
         s.roles.insert(
             "agent:h/s/lead".into(),
             crate::state::Role {
+                model_role: None,
                 level: Level::DomainLead,
                 lead: Some(mid.into()),
                 domain: None,
@@ -843,6 +846,7 @@ mod tests {
                     ActorKind::Agent,
                     a,
                     Known::AgentRole(AgentRole {
+                        model_role: None,
                         agent: a.into(),
                         level: Some(level),
                         lead: (level != crate::event::Level::RootCoordinator)
@@ -986,13 +990,14 @@ mod tests {
 
     #[test]
     fn a_pane_with_no_spawn_record_and_no_role_is_called_unmanaged_once_and_never_idle() {
-        // #229: a person's own Claude session in herdr is not a fleet agent.
+        // #229: a person's own session without a spawn or role is not a fleet agent.
         let mut s = state();
         s.first_cwd.insert("agent:h/s/a".into(), "/home/me".into());
         s.roles.clear();
         s.roles.insert(
             "agent:h/s/lead".into(),
             crate::state::Role {
+                model_role: None,
                 level: crate::event::Level::RootCoordinator,
                 lead: None,
                 domain: None,
@@ -1011,6 +1016,7 @@ mod tests {
         s.roles.insert(
             "agent:h/s/a".into(),
             crate::state::Role {
+                model_role: None,
                 level: crate::event::Level::Implementer,
                 lead: Some("agent:h/s/lead".into()),
                 domain: None,
@@ -1161,6 +1167,7 @@ mod tests {
         s.roles.insert(
             "agent:h/s/lead".into(),
             crate::state::Role {
+                model_role: None,
                 level: crate::event::Level::RootCoordinator,
                 lead: None,
                 domain: None,

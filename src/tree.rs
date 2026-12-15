@@ -204,7 +204,15 @@ pub fn may_retire(tree: &Tree, now: DateTime<Utc>, after: Duration) -> bool {
 fn owner_tree(s: &State, agent: &str, now: DateTime<Utc>) -> Tree {
     let me = || BTreeSet::from([agent.to_string()]);
     if s.agents.contains_key(agent) {
-        return Tree::Held { owners: me() };
+        return next(
+            &Tree::Held {
+                owners: BTreeSet::new(),
+            },
+            &Event::AgentUp {
+                agent: agent.to_string(),
+            },
+        )
+        .expect("an active agent joins the worktree's owners");
     }
     let spawn = s
         .spawns
@@ -554,6 +562,7 @@ mod tests {
     ) -> crate::state::Spawn {
         crate::state::Spawn::requested(
             crate::event::SpawnRequested {
+                model_role: None,
                 name: "x".into(),
                 agent: agent.into(),
                 host: "h".into(),
@@ -578,6 +587,7 @@ mod tests {
         )
         .with_answer_for_test(
             answered.map(|(ok, _)| crate::event::SpawnResult {
+                detail: None,
                 agent: agent.into(),
                 ok,
                 pane: None,

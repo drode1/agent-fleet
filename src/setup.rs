@@ -2,7 +2,7 @@
 //! templates in `docs/`, and `agent-fleet repo add|ls|rm` edit the `[repos]` table of that
 //! `fleet.toml`: which checkout serves each connected repository on this machine.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 /// The agent programs `init` looks for, as profile kinds.
-pub const KINDS: [&str; 5] = ["claude", "codex", "devin", "agy", "omp"];
+pub const KINDS: [&str; 1] = ["opencode-cli"];
 
 /// The reference config is the template: what init writes is what the docs explain.
 const FLEET: &str = include_str!("../docs/fleet.example.toml");
@@ -36,181 +36,9 @@ fn kinds_in(path: &std::ffi::OsStr) -> Vec<&'static str> {
         .collect()
 }
 
-/// The value of a bare `key = "…"` line, parsed as TOML so a string is a string.
-fn string_value(line: &str, key: &str) -> Option<String> {
-    toml::from_str::<toml::Table>(line)
-        .ok()?
-        .get(key)?
-        .as_str()
-        .map(str::to_string)
-}
-
-/// The source cut into blocks: contiguous non-blank lines, each block closed by its blank line.
-/// The template's profiles and rules are written one per block, so a dropped block takes its
-/// comments along.
-fn blocks(src: &str) -> Vec<Vec<&str>> {
-    let mut out = Vec::new();
-    let mut cur = Vec::new();
-    for line in src.lines() {
-        cur.push(line);
-        if line.is_empty() {
-            out.push(std::mem::take(&mut cur));
-        }
-    }
-    if !cur.is_empty() {
-        out.push(cur);
-    }
-    out
-}
-
-/// The reference routing reduced to the agent programs in `found`: a profile whose kind is not
-/// there is dropped with its block, and every mention of it — a profile's `fallback`, a rule's
-/// `profile` — resolves down the fallback chain to the first program that is there. A mention
-/// with no installed substitute drops its rule; a fallback line with none is removed. If the
-/// whole default chain is missing, use the standalone omp profile. None found: ship verbatim.
-pub fn fleet_toml(found: &[&str]) -> String {
-    // Pass 1: the profiles' kinds and the fallback chain, from the template's live blocks.
-    let mut kind_of: BTreeMap<String, String> = BTreeMap::new();
-    let mut fallback_of: BTreeMap<String, String> = BTreeMap::new();
-    for block in blocks(FLEET) {
-        let Some(name) = block[0]
-            .strip_prefix("[profiles.")
-            .and_then(|r| r.strip_suffix(']'))
-        else {
-            continue;
-        };
-        for line in &block {
-            if let Some(k) = string_value(line, "kind") {
-                kind_of.insert(name.to_string(), k);
-            }
-            if let Some(f) = string_value(line, "fallback") {
-                fallback_of.insert(name.to_string(), f);
-            }
-        }
-    }
-    let kept = |name: &str| {
-        found.is_empty()
-            || kind_of
-                .get(name)
-                .is_some_and(|k| found.contains(&k.as_str()))
-    };
-    // The first installed profile in the chain starting at `name` (`name` itself when kept).
-    let resolve = |name: &str| -> Option<String> {
-        let mut at = name.to_string();
-        let mut seen = BTreeSet::new();
-        loop {
-            if !kind_of.contains_key(&at) || !seen.insert(at.clone()) {
-                return None;
-            }
-            if kept(&at) {
-                return Some(at);
-            }
-            at = fallback_of.get(&at)?.clone();
-        }
-    };
-    // Pass 2: drop or rewrite, block by block.
-    let mut out = String::with_capacity(FLEET.len());
-    for block in blocks(FLEET) {
-        if let Some(name) = block[0]
-            .strip_prefix("[profiles.")
-            .and_then(|r| r.strip_suffix(']'))
-        {
-            if !kept(name) {
-                continue;
-            }
-            for line in &block {
-                if line.starts_with("fallback = ")
-                    && let Some(target) = string_value(line, "fallback")
-                    && !kept(&target)
-                {
-                    // The chain link is gone: shorten to the first substitute that is there.
-                    if let Some(r) = resolve(&target) {
-                        out.push_str(&format!("fallback = \"{r}\"\n"));
-                    }
-                    continue;
-                }
-                out.push_str(line);
-                out.push('\n');
-            }
-            continue;
-        }
-        if block[0] == "[[rules]]" {
-            let parsed = block
-                .iter()
-                .position(|l| l.starts_with("profile = "))
-                .and_then(|i| {
-                    let value = toml::from_str::<toml::Table>(block[i])
-                        .ok()
-                        .and_then(|t| t.get("profile").cloned());
-                    match value {
-                        Some(toml::Value::String(s)) => Some((i, vec![s], false)),
-                        Some(toml::Value::Array(a)) => Some((
-                            i,
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(str::to_string))
-                                .collect(),
-                            true,
-                        )),
-                        _ => None,
-                    }
-                });
-            let Some((i, names, listed)) = parsed else {
-                // A rule this does not understand ships as written.
-                for line in &block {
-                    out.push_str(line);
-                    out.push('\n');
-                }
-                continue;
-            };
-            let line = block[i];
-            let mut resolved: Vec<String> = Vec::new();
-            for n in &names {
-                if let Some(r) = resolve(n)
-                    && !resolved.contains(&r)
-                {
-                    resolved.push(r);
-                }
-            }
-            if resolved.is_empty() {
-                // Keep omp out of the fallback chain, even when another program runs out
-                // of quota. Only replace the default rule when its whole chain is absent.
-                if kept("omp") && !block.iter().any(|l| l.starts_with("match = ")) {
-                    out.push_str("[[rules]]\nprofile = \"omp\"\n\n");
-                }
-                continue;
-            }
-            for line in &block[..i] {
-                out.push_str(line);
-                out.push('\n');
-            }
-            let unchanged = resolved == names;
-            if unchanged {
-                out.push_str(line);
-            } else if listed {
-                out.push_str(&format!(
-                    "profile = [{}]",
-                    resolved
-                        .iter()
-                        .map(|r| format!("\"{r}\""))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
-            } else {
-                out.push_str(&format!("profile = \"{}\"", resolved[0]));
-            }
-            out.push('\n');
-            for line in &block[i + 1..] {
-                out.push_str(line);
-                out.push('\n');
-            }
-            continue;
-        }
-        for line in &block {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    out
+/// The same OpenCode profile works whether the CLI is local or the server URL is configured.
+pub fn fleet_toml(_found: &[&str]) -> String {
+    FLEET.to_string()
 }
 
 /// Writes `fleet.toml`, `brief.md` and `coordinator.md` into `dir`, each only if it does not exist yet.
@@ -431,8 +259,7 @@ pub struct CoordinatorConfig {
     /// coordinator prompt still asks for a rotation at about 150k, but nothing enforces it.
     #[serde(default)]
     pub rotate_at_tokens: Option<u64>,
-    /// The model every Claude coordinator starts on (`--model`), by hand or by a rotation.
-    /// Absent: the program's own default, which the operator's settings may set to another.
+    /// Legacy coordinator model setting; retained so older configuration remains readable.
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -441,6 +268,13 @@ impl CoordinatorConfig {
     pub fn check(&self) -> Result<()> {
         if self.rotate_at_tokens == Some(0) {
             bail!("coordinator.rotate_at_tokens must be positive");
+        }
+        if self
+            .model
+            .as_ref()
+            .is_some_and(|model| model.trim().is_empty())
+        {
+            bail!("coordinator.model must not be empty");
         }
         Ok(())
     }
@@ -569,11 +403,6 @@ pub fn lock_notify(dir: &Path) -> Result<BTreeMap<String, Vec<String>>> {
 /// sets one; no fleet.toml or no section is off.
 pub fn coordinator_rotate_at_tokens(dir: &Path) -> Result<Option<u64>> {
     Ok(coordinator_config(dir)?.rotate_at_tokens)
-}
-
-/// The machine's `[coordinator] model`, or none when unset or there is no fleet.toml.
-pub fn coordinator_model(dir: &Path) -> Result<Option<String>> {
-    Ok(coordinator_config(dir)?.model)
 }
 
 fn coordinator_config(dir: &Path) -> Result<CoordinatorConfig> {
@@ -839,94 +668,6 @@ pub fn coordinator_prompt(cfg_dir: &Path) -> Result<String> {
     Ok(out)
 }
 
-/// The first message a started coordinator gets: what to do before the tick loop.
-pub const COORDINATOR_OPENING: &str = "Run `agent-fleet role me root-coordinator`, then `agent-fleet repo ls`, then start your first tick.";
-
-/// The coordinator's system prompt, as a file in the config dir: herdr cannot type a multi-line
-/// argument into a shell (#402), so the prompt goes by path.
-pub const PROMPT_FILE: &str = "coordinator-prompt.md";
-
-/// Writes `prompt` to `file` in `cfg_dir`, readable by its owner only.
-pub fn write_prompt(cfg_dir: &Path, file: &str, prompt: &str) -> Result<PathBuf> {
-    use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    let p = cfg_dir.join(file);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&p)
-        .with_context(|| format!("write {}", p.display()))?;
-    // `mode` applies only to a new file.
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod 600 {}", p.display()))?;
-    f.write_all(prompt.as_bytes())
-        .with_context(|| format!("write {}", p.display()))?;
-    Ok(p)
-}
-
-/// Start a coordinator with the layered prompt and the same first assignment on either program.
-pub fn coordinator_argv(
-    program: &str,
-    cfg_dir: &Path,
-    prompt: String,
-    pane: Option<(&str, &str)>,
-) -> Result<Vec<String>> {
-    match program {
-        "claude" => Ok(claude_argv(
-            &write_prompt(cfg_dir, PROMPT_FILE, &prompt)?,
-            pane,
-            COORDINATOR_OPENING,
-            coordinator_model(cfg_dir)?.as_deref(),
-        )),
-        "omp" if pane.is_some() => {
-            bail!("coordinator omp: --pane is not supported; run it in the current terminal")
-        }
-        "omp" => Ok(vec![
-            program.into(),
-            "--append-system-prompt".into(),
-            prompt,
-            COORDINATOR_OPENING.into(),
-        ]),
-        _ => bail!("coordinator: `{program}` is not supported; use `claude` or `omp`"),
-    }
-}
-
-/// Claude takes the prompt by file, including for a rotation. In a pane, herdr types the
-/// command into a shell, so `opening` must be one line.
-pub fn claude_argv(
-    prompt_file: &Path,
-    pane: Option<(&str, &str)>,
-    opening: &str,
-    model: Option<&str>,
-) -> Vec<String> {
-    let file = prompt_file.to_string_lossy();
-    // The session's display name (#466): every Claude coordinator session is `coordinator`.
-    let mut args: Vec<String> = [
-        "--name",
-        "coordinator",
-        "--append-system-prompt-file",
-        &file,
-    ]
-    .map(String::from)
-    .into();
-    if let Some(m) = model {
-        args.extend(["--model".into(), m.into()]);
-    }
-    args.push(opening.into());
-    let mut argv: Vec<String> = match pane {
-        Some((p, name)) => [
-            "herdr", "agent", "start", name, "--kind", "claude", "--pane", p, "--",
-        ]
-        .map(String::from)
-        .into(),
-        None => vec!["claude".into()],
-    };
-    argv.extend(args);
-    argv
-}
-
 /// The brief a spawn at `level` gets: a root-coordinator's is the coordinator prompt over every
 /// connected repository, anyone else's is the rendered `brief`.
 pub fn brief_for(level: crate::event::Level, brief: String, cfg_dir: &Path) -> Result<String> {
@@ -949,87 +690,6 @@ pub fn rm(cfg_dir: &Path, slug: &str) -> Result<()> {
     replace(&p, &new)
 }
 
-/// Words that mark a skill as one that drives terminals and other agents' panes, as herdr does.
-const TERMINAL_WORDS: [&str; 3] = ["herdr", "tmux", "cmux"];
-
-/// Each agent program's user-level skills dir: `$CLAUDE_CONFIG_DIR` or `~/.claude`, and
-/// `$CODEX_HOME` or `~/.codex`, each with `/skills`.
-pub fn user_skill_dirs() -> Vec<(&'static str, PathBuf)> {
-    skill_dirs_from(|v| std::env::var_os(v))
-}
-
-fn skill_dirs_from(
-    env: impl Fn(&str) -> Option<std::ffi::OsString>,
-) -> Vec<(&'static str, PathBuf)> {
-    let home = env("HOME").map(PathBuf::from);
-    let dir = |var: &str, dot: &str| {
-        env(var)
-            .map(PathBuf::from)
-            .or_else(|| home.as_ref().map(|h| h.join(dot)))
-    };
-    [
-        ("claude", dir("CLAUDE_CONFIG_DIR", ".claude")),
-        ("codex", dir("CODEX_HOME", ".codex")),
-    ]
-    .into_iter()
-    .filter_map(|(k, d)| Some((k, d?.join("skills"))))
-    .collect()
-}
-
-/// A checkout's project-level skills dirs.
-pub fn project_skill_dirs(checkout: &Path) -> Vec<(&'static str, PathBuf)> {
-    vec![
-        ("claude", checkout.join(".claude/skills")),
-        ("codex", checkout.join(".codex/skills")),
-    ]
-}
-
-/// The `<dir>/<skill>/SKILL.md` files that name a terminal multiplexer: (program, file, word).
-/// A dir that cannot be read has none.
-pub fn terminal_skills(
-    dirs: &[(&'static str, PathBuf)],
-) -> Vec<(&'static str, PathBuf, &'static str)> {
-    let mut out = Vec::new();
-    for (kind, dir) in dirs {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            continue;
-        };
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path().join("SKILL.md"))
-            .filter(|p| p.is_file())
-            .collect();
-        files.sort();
-        for f in files {
-            let Ok(text) = std::fs::read_to_string(&f) else {
-                continue;
-            };
-            if let Some(w) = TERMINAL_WORDS
-                .into_iter()
-                .find(|w| crate::spawn::has_word(&text, w))
-            {
-                out.push((*kind, f, w));
-            }
-        }
-    }
-    out
-}
-
-/// What `init` and `repo add` print about such skills: nothing when there are none.
-pub fn skills_report(found: &[(&'static str, PathBuf, &'static str)]) -> String {
-    if found.is_empty() {
-        return String::new();
-    }
-    let mut out = String::from("\nSkills that drive terminals and other agents' panes:\n");
-    for (kind, f, w) in found {
-        out += &format!("  {kind:<7}{} ({w})\n", f.display());
-    }
-    out += "In a fleet, agents message each other with `agent-fleet tell` and start agents with \
-            `agent-fleet spawn`. Check that these skills do not tell an agent to type into another \
-            agent's pane or start agents by hand instead.\n";
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1049,22 +709,11 @@ mod tests {
     }
 
     #[test]
-    fn the_coordinator_starts_on_the_model_the_machine_names() {
-        let dir = tempfile::tempdir().unwrap();
-        // Unset: claude's own default model, whatever the operator's settings say.
-        assert_eq!(coordinator_model(dir.path()).unwrap(), None);
-        std::fs::write(
-            dir.path().join("fleet.toml"),
-            "[coordinator]\nrotate_at_tokens = 400000\nmodel = \"opus\"\n",
-        )
-        .unwrap();
-        let model = coordinator_model(dir.path()).unwrap();
-        assert_eq!(model.as_deref(), Some("opus"));
-        let f = Path::new("/cfg/coordinator-prompt.md");
-        let a = claude_argv(f, Some(("p1", "c")), "GO", model.as_deref());
-        assert_eq!(a[a.len() - 3..], ["--model", "opus", "GO"]);
-        let a = claude_argv(f, None, "GO", None);
-        assert!(!a.iter().any(|x| x == "--model"), "{a:?}");
+    fn legacy_coordinator_model_remains_readable_but_must_not_be_blank() {
+        let valid: CoordinatorConfig = toml::from_str("model = \"opus\"").unwrap();
+        assert!(valid.check().is_ok());
+        let blank: CoordinatorConfig = toml::from_str("model = \" \"").unwrap();
+        assert!(blank.check().is_err());
     }
 
     #[test]
@@ -1210,99 +859,23 @@ digest_sec = 0
         crate::spawn::FleetConfig::parse(src).unwrap()
     }
 
-    fn words(m: &[String]) -> Vec<&str> {
-        m.iter().map(String::as_str).collect()
-    }
-
     #[test]
-    fn the_shipped_example_is_the_routing_a_production_fleet_settled_on() {
-        // The template as shipped parses and validates: a default rule exists, no fallback cycle.
+    fn the_shipped_example_selects_opencode_with_role_defaults() {
         let cfg = parsed(FLEET);
-        // Nothing found on PATH: init writes the template verbatim.
-        assert_eq!(fleet_toml(&[]), FLEET);
-        for (p, kind) in [
-            ("devin", "devin"),
-            ("sonnet", "claude"),
-            ("haiku", "claude"),
-            ("codex", "codex"),
-            ("agy", "agy"),
-            ("omp", "omp"),
-            ("opus", "claude"),
-        ] {
-            assert_eq!(cfg.profiles[p].kind, kind, "{p}");
-        }
-        // The chain devin → sonnet → haiku → codex → agy; agy ends it.
-        for (p, f) in [
-            ("devin", "sonnet"),
-            ("sonnet", "haiku"),
-            ("haiku", "codex"),
-            ("codex", "agy"),
-        ] {
-            assert_eq!(cfg.profiles[p].fallback.as_deref(), Some(f), "{p}");
-        }
-        assert_eq!(cfg.profiles["agy"].fallback, None);
-        assert_eq!(cfg.profiles["opus"].fallback, None);
-        // Caps seat the implementers, in chain order; opus stands uncapped.
-        for (p, cap) in [
-            ("devin", 5),
-            ("sonnet", 3),
-            ("haiku", 2),
-            ("codex", 2),
-            ("agy", 2),
-        ] {
-            assert_eq!(cfg.profiles[p].cap, Some(cap), "{p}");
-        }
-        assert_eq!(cfg.profiles["opus"].cap, None);
-        // A public template pins no host, in profiles or rules.
+        assert_eq!(cfg.session, "local");
+        assert_eq!(cfg.profiles["impl"].kind, "opencode");
+        assert_eq!(cfg.profiles["impl"].role, None);
+        assert_eq!(
+            cfg.roles.get("root-coordinator").map(String::as_str),
+            Some("slow")
+        );
+        assert_eq!(
+            cfg.roles.get("implementer").map(String::as_str),
+            Some("smol")
+        );
+        assert_eq!(cfg.rules.last().unwrap().profile, ["impl"]);
         assert!(cfg.profiles.values().all(|p| p.host.is_none()));
         assert!(cfg.rules.iter().all(|r| r.host.is_empty()));
-
-        let rules: Vec<(Vec<String>, Vec<String>)> = cfg
-            .rules
-            .iter()
-            .map(|r| (r.keywords.clone().unwrap_or_default(), r.profile.clone()))
-            .collect();
-        // A label pins its program.
-        for (label, p) in [
-            ("label:agy", "agy"),
-            ("label:codex", "codex"),
-            ("label:sonnet", "sonnet"),
-            ("label:haiku", "haiku"),
-        ] {
-            assert!(
-                rules
-                    .iter()
-                    .any(|(m, ps)| words(m) == [label] && words(ps) == [p]),
-                "{label} → {p}"
-            );
-        }
-        // No shipped rule matches a bare word: keywords pin labels, because a bare word in a
-        // title is not intent — "review" in "App Review rejected" is implementation work.
-        for (m, _) in rules.iter().filter(|(m, _)| !m.is_empty()) {
-            assert!(
-                m.iter().all(|k| k.starts_with("label:")),
-                "bare word in {m:?}"
-            );
-        }
-        // label:design is implementation; the research, audit and review labels are opus's.
-        let design = rules
-            .iter()
-            .position(|(m, _)| words(m) == ["label:design"])
-            .unwrap();
-        let opus = rules
-            .iter()
-            .position(|(_, ps)| words(ps) == ["opus"])
-            .unwrap();
-        assert_eq!(words(&rules[design].1), ["devin"]);
-        assert_eq!(
-            words(&rules[opus].0),
-            ["label:research", "label:audit", "label:review"]
-        );
-        // The default rule, last: the least-loaded implementer with a seat and quota.
-        let last = rules.last().unwrap();
-        assert!(last.0.is_empty(), "the default rule has no match");
-        assert_eq!(words(&last.1), ["devin", "sonnet", "haiku"]);
-        assert_eq!(rules.iter().filter(|(m, _)| m.is_empty()).count(), 1);
     }
 
     #[test]
@@ -1321,72 +894,44 @@ digest_sec = 0
     }
 
     #[test]
-    fn a_missing_programs_mentions_resolve_down_the_fallback_chain() {
-        // claude only: sonnet, haiku and opus stay; the chain ends at haiku, and work meant
-        // for a missing program lands on the chain's first installed substitute.
-        let cfg = parsed(&fleet_toml(&["claude"]));
-        assert_eq!(
-            cfg.profiles.keys().collect::<Vec<_>>(),
-            ["haiku", "opus", "sonnet"]
-        );
-        assert_eq!(cfg.profiles["sonnet"].fallback.as_deref(), Some("haiku"));
-        assert_eq!(cfg.profiles["haiku"].fallback, None, "codex is gone");
-        let design = cfg
-            .rules
-            .iter()
-            .find(|r| r.keywords.as_deref() == Some(&["label:design".into()][..]))
-            .unwrap();
-        assert_eq!(design.profile, ["sonnet"], "devin's chain substitute");
-        assert_eq!(cfg.rules.last().unwrap().profile, ["sonnet", "haiku"]);
-        assert!(
-            !cfg.rules
-                .iter()
-                .any(|r| r.profile.iter().any(|p| p == "agy" || p == "codex")),
-            "no mention of a program that is not there"
-        );
-
-        // devin + codex: devin's fallback chain shortens to codex, and codex ends it.
-        let cfg = parsed(&fleet_toml(&["codex", "devin"]));
-        assert_eq!(cfg.profiles.keys().collect::<Vec<_>>(), ["codex", "devin"]);
-        assert_eq!(cfg.profiles["devin"].fallback.as_deref(), Some("codex"));
-        assert_eq!(cfg.profiles["codex"].fallback, None);
-        assert_eq!(cfg.rules.last().unwrap().profile, ["devin", "codex"]);
-
-        // agy alone: everything resolves down to it.
-        let cfg = parsed(&fleet_toml(&["agy"]));
-        assert_eq!(cfg.profiles.keys().collect::<Vec<_>>(), ["agy"]);
-        assert_eq!(cfg.rules.last().unwrap().profile, ["agy"]);
+    fn opencode_profile_remains_when_cli_is_not_on_path() {
+        for found in [&[][..], &["opencode-cli"][..], &["other"][..]] {
+            let cfg = parsed(&fleet_toml(found));
+            assert_eq!(cfg.profiles["impl"].kind, "opencode");
+            assert_eq!(cfg.rules.last().unwrap().profile, ["impl"]);
+        }
     }
 
     #[test]
-    fn a_dropped_profile_takes_its_comments_along() {
-        assert!(!fleet_toml(&["claude"]).contains("trust this folder"));
-        assert!(fleet_toml(&["agy"]).contains("trust this folder"));
+    fn example_explains_unsupported_unset_and_model_fallback() {
+        let text = fleet_toml(&["opencode-cli"]);
+        assert!(text.contains("unset_env is unsupported"));
+        assert!(text.contains("fallback"));
     }
 
     #[test]
-    fn init_writes_the_routing_reduced_to_the_found_kinds_and_never_overwrites() {
+    fn init_writes_opencode_routing_and_never_overwrites() {
         let d = tempfile::tempdir().unwrap();
         let dir = d.path().join("agent-fleet");
-        let wrote = init(&dir, &["codex", "devin"]).unwrap();
-        assert!(wrote.iter().all(|(_, w)| *w), "{wrote:?}");
+        let wrote = init(&dir, &["opencode-cli"]).unwrap();
+        assert!(wrote.iter().all(|(_, written)| *written));
         let src = std::fs::read_to_string(dir.join("fleet.toml")).unwrap();
-        let cfg = crate::spawn::FleetConfig::parse(&src).unwrap();
-        assert_eq!(cfg.profiles.keys().collect::<Vec<_>>(), ["codex", "devin"]);
-        assert_eq!(cfg.rules.last().unwrap().profile, ["devin", "codex"]);
-        assert!(cfg.repos.is_empty());
+        let cfg = parsed(&src);
+        assert_eq!(cfg.profiles["impl"].kind, "opencode");
+        assert_eq!(cfg.rules.last().unwrap().profile, ["impl"]);
         assert!(
-            src.contains("#   handoff_min "),
-            "the comments explain every key"
+            std::fs::read_to_string(dir.join("brief.md"))
+                .unwrap()
+                .contains("@@TASK@@")
         );
-        let brief = std::fs::read_to_string(dir.join("brief.md")).unwrap();
-        assert!(brief.contains("@@TASK@@"));
-
         std::fs::write(dir.join("fleet.toml"), "mine").unwrap();
         std::fs::remove_file(dir.join("brief.md")).unwrap();
-        let again = init(&dir, &["claude"]).unwrap();
+        let again = init(&dir, &[]).unwrap();
         assert_eq!(
-            again.iter().map(|(_, w)| *w).collect::<Vec<_>>(),
+            again
+                .iter()
+                .map(|(_, written)| *written)
+                .collect::<Vec<_>>(),
             [false, true, false]
         );
         assert_eq!(
@@ -1490,55 +1035,6 @@ digest_sec = 0
             std::fs::read_to_string(d.path().join("coordinator.md")).unwrap(),
             "mine"
         );
-    }
-
-    #[test]
-    fn claude_takes_the_prompt_by_file_and_in_a_pane_through_herdr() {
-        let f = Path::new("/cfg/coordinator-prompt.md");
-        let a = claude_argv(f, None, COORDINATOR_OPENING, None);
-        // Every coordinator session is named `coordinator` (#466): /resume and the app list it so.
-        let file = [
-            "--name",
-            "coordinator",
-            "--append-system-prompt-file",
-            "/cfg/coordinator-prompt.md",
-        ];
-        assert_eq!(a[0], "claude");
-        assert_eq!(a[1..5], file);
-        assert_eq!(a[5], COORDINATOR_OPENING);
-        let a = claude_argv(f, Some(("p1", "coordinator")), "GO", None);
-        let head = [
-            "herdr",
-            "agent",
-            "start",
-            "coordinator",
-            "--kind",
-            "claude",
-            "--pane",
-            "p1",
-            "--",
-        ];
-        assert_eq!(a[..9], head);
-        assert_eq!(a[9..13], file);
-        assert_eq!(a[13..], ["GO"]);
-        // herdr 0.9.5 refuses an agent argument with a newline (#402); tried live, it takes
-        // quotes, backticks, `;` and spaces. No argument may carry one.
-        for opening in [COORDINATOR_OPENING, crate::rotate::ROTATED_OPENING] {
-            let a = claude_argv(f, Some(("p1", "c")), opening, None);
-            assert!(a.iter().all(|x| !x.contains('\n')), "{a:?}");
-        }
-    }
-
-    #[test]
-    fn the_prompt_file_holds_the_prompt_and_only_its_owner_reads_it() {
-        use std::os::unix::fs::PermissionsExt;
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join(PROMPT_FILE), "an older, longer prompt").unwrap();
-        let p = write_prompt(d.path(), PROMPT_FILE, "RULES\nline two").unwrap();
-        assert_eq!(p, d.path().join(PROMPT_FILE));
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), "RULES\nline two");
-        let mode = std::fs::metadata(&p).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]
@@ -1715,7 +1211,7 @@ digest_sec = 0
         crate::host::Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: "/nonexistent".into(),
+            oc: crate::opencode::Oc::new("http://127.0.0.1:1", "test", "s"),
             replica: config_dir.join("replica.db"),
             data_dir: config_dir.to_path_buf(),
             repos: Vec::new(),
@@ -1760,7 +1256,7 @@ digest_sec = 0
         let co = tempfile::tempdir().unwrap();
         let (cfg, dir) = crate::spawn::load_in(co.path(), Some(machine.path())).unwrap();
         assert_eq!(dir, machine.path());
-        assert!(cfg.profiles.contains_key("codex"));
+        assert!(cfg.profiles.contains_key("impl"));
 
         let own = co.path().join(".agent-fleet");
         std::fs::create_dir(&own).unwrap();
@@ -1817,86 +1313,11 @@ digest_sec = 0
             std::fs::write(&p, "#!/bin/sh\n").unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
         };
-        file(a.path(), "codex", 0o755);
-        file(a.path(), "devin", 0o644); // not executable
-        std::fs::create_dir(a.path().join("claude")).unwrap(); // a dir, not a program
-        file(b.path(), "claude", 0o700);
-        file(b.path(), "agy", 0o755);
-        file(b.path(), "omp", 0o755);
+        file(a.path(), "opencode-cli", 0o644);
+        file(b.path(), "opencode-cli", 0o755);
         let path = std::env::join_paths([a.path(), Path::new("/no/such/dir"), b.path()]).unwrap();
-        assert_eq!(kinds_in(&path), ["claude", "codex", "agy", "omp"]);
+        assert_eq!(kinds_in(&path), ["opencode-cli"]);
         assert!(kinds_in(std::ffi::OsStr::new("")).is_empty());
-    }
-
-    #[test]
-    fn skill_dirs_honour_claude_config_dir_and_codex_home() {
-        let env = |vars: &'static [(&'static str, &'static str)]| {
-            move |k: &str| {
-                vars.iter()
-                    .find(|(n, _)| *n == k)
-                    .map(|(_, v)| std::ffi::OsString::from(v))
-            }
-        };
-        assert_eq!(
-            skill_dirs_from(env(&[("HOME", "/h")])),
-            [
-                ("claude", PathBuf::from("/h/.claude/skills")),
-                ("codex", PathBuf::from("/h/.codex/skills")),
-            ]
-        );
-        assert_eq!(
-            skill_dirs_from(env(&[("CLAUDE_CONFIG_DIR", "/c"), ("CODEX_HOME", "/x")])),
-            [
-                ("claude", PathBuf::from("/c/skills")),
-                ("codex", PathBuf::from("/x/skills")),
-            ]
-        );
-        assert!(skill_dirs_from(env(&[])).is_empty());
-    }
-
-    #[test]
-    fn terminal_skills_are_found_per_program_and_reported() {
-        let d = tempfile::tempdir().unwrap();
-        let skill = |root: &str, name: &str, body: &str| {
-            let s = d.path().join(root).join(name);
-            std::fs::create_dir_all(&s).unwrap();
-            std::fs::write(s.join("SKILL.md"), body).unwrap();
-        };
-        skill(
-            "claude",
-            "herdr",
-            "---\nname: herdr\n---\nControl Herdr panes.",
-        );
-        skill(
-            "claude",
-            "other",
-            "Write docs. Not herdrish, no tmuxy words.",
-        );
-        skill("codex", "mux", "Drives tmux send-keys.");
-        std::fs::write(d.path().join("claude/README"), "herdr").unwrap();
-        let dirs = vec![
-            ("claude", d.path().join("claude")),
-            ("codex", d.path().join("codex")),
-            ("codex", d.path().join("missing")),
-        ];
-        let found = terminal_skills(&dirs);
-        assert_eq!(
-            found,
-            [
-                ("claude", d.path().join("claude/herdr/SKILL.md"), "herdr"),
-                ("codex", d.path().join("codex/mux/SKILL.md"), "tmux"),
-            ]
-        );
-        let r = skills_report(&found);
-        assert!(
-            r.contains("herdr/SKILL.md (herdr)") && r.contains("agent-fleet tell"),
-            "{r}"
-        );
-        assert_eq!(skills_report(&[]), "");
-        assert_eq!(
-            project_skill_dirs(Path::new("/co"))[0].1,
-            Path::new("/co/.claude/skills")
-        );
     }
 
     #[test]

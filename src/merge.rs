@@ -1892,7 +1892,7 @@ async fn answer(host: &crate::host::Host, id: &str, ok: bool, text: String) {
 
 /// The host's side: each merge asked of this host runs in its own task (a gate takes minutes,
 /// the spawn loop must not wait on it) and is answered with `merge.result`, plus `merge.done`.
-// ponytail: two host agents on one host (two herdr sessions) both run it; the second finds the
+// ponytail: two host agents on one host (two OpenCode servers) both run it; the second finds the
 // PR merged (`already`). A per-host claim if a doubled gate run ever costs too much.
 pub fn serve(
     host: &std::sync::Arc<crate::host::Host>,
@@ -2216,6 +2216,7 @@ esac
             state,
             lead,
             crate::event::Known::AgentRole(crate::event::AgentRole {
+                model_role: None,
                 agent: lead.into(),
                 level: Some(crate::event::Level::DomainLead),
                 lead: None,
@@ -2319,6 +2320,7 @@ esac
             )
             .with_answer_for_test(
                 Some(crate::event::SpawnResult {
+                    detail: None,
                     agent: worker.into(),
                     ok: true,
                     pane: None,
@@ -2621,6 +2623,7 @@ esac
         let agent = format!("agent:h/s/{name}");
         crate::state::Spawn::requested(
             crate::event::SpawnRequested {
+                model_role: None,
                 name: name.clone(),
                 agent,
                 host: "h".into(),
@@ -2651,6 +2654,7 @@ esac
     fn reviewer_running(sha: &str) -> crate::state::Spawn {
         let mut sp = reviewer_spawn(sha, None);
         sp.set_result_for_test(Some(crate::event::SpawnResult {
+            detail: None,
             agent: sp.request.agent.clone(),
             ok: true,
             pane: Some("w:rv".into()),
@@ -2815,6 +2819,7 @@ esac
         let sp = reviewer_spawn(
             H,
             Some(crate::event::SpawnResult {
+                detail: None,
                 agent: "agent:h/s/s-rv7-01234567".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -2913,6 +2918,7 @@ esac
         let f = Fake::new();
         let mut sp = reviewer_spawn(H, None);
         sp.set_result_for_test(Some(crate::event::SpawnResult {
+            detail: None,
             agent: sp.request.agent.clone(),
             ok: false,
             pane: None,
@@ -3450,6 +3456,7 @@ review = \"sonnet\"
         let sp = reviewer_spawn(
             H,
             Some(crate::event::SpawnResult {
+                detail: None,
                 agent: "agent:h/s/s-rv7-01234567".into(),
                 ok: true,
                 pane: Some("w:1".into()),
@@ -3478,6 +3485,7 @@ review = \"sonnet\"
         let sp = reviewer_spawn(
             H,
             Some(crate::event::SpawnResult {
+                detail: None,
                 agent: "agent:h/s/s-rv7-01234567".into(),
                 ok: true,
                 pane: Some("w:1".into()),

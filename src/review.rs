@@ -808,6 +808,7 @@ After posting the review comment and before closing the task, record its evidenc
         repo: slug.to_string(),
         pr,
         request: SpawnRequested {
+            model_role: None,
             branch,
             name,
             agent,
@@ -1282,6 +1283,7 @@ mod tests {
         );
         for sp in s.spawns.values_mut() {
             sp.set_result_for_test(Some(crate::event::SpawnResult {
+                detail: None,
                 agent: "agent:h/s/dv-7".into(),
                 ok: true,
                 pane: None,
@@ -1830,6 +1832,7 @@ mod tests {
             ActorKind::Agent,
             "agent:h/s/lead2",
             Known::AgentRole(crate::event::AgentRole {
+                model_role: None,
                 agent: "agent:h/s/dv-7".into(),
                 level: Some(Level::Implementer),
                 lead: Some("agent:h/s/lead2".into()),

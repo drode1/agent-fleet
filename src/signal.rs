@@ -1,8 +1,8 @@
 //! `agent-fleet hook signal`: a harness's own hook events become `agent.signal` events —
 //! the structured channel the fleet may act on. It must never fail or slow the program it
 //! hooks: any error exits 0, the write goes through the normal client (it spools when the
-//! hub is down), and the whole pass is capped at a second. `log` writes any other event as the
-//! hooked agent the same way (`hook bash` logs `pane.refused` with it).
+//! hub is down), and the whole pass is capped at a second. OpenCode session signals use the
+//! generation-bound `session_event` path.
 
 use std::path::Path;
 use std::time::Duration;
@@ -11,11 +11,85 @@ use serde_json::{Value, json};
 
 use crate::client::Paths;
 use crate::event::*;
-use crate::host::herdr_call;
 use crate::state::State;
 
 /// The cap on one hook write, stdin read aside: a hook never slows the program.
 const HOOK_BUDGET: Duration = Duration::from_secs(1);
+
+/// Resolve a plugin signal from hub state, never from the caller's environment or metadata.
+/// Ambiguous session IDs fail closed. The reducer checks the captured generation again.
+pub fn session_event(
+    state: &State,
+    session: &str,
+    host: &str,
+    server: &str,
+    expected_agent: &str,
+    project: &str,
+    input: &str,
+) -> anyhow::Result<Option<Envelope<Known>>> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Input {
+        signal: String,
+        detail: Option<String>,
+        source_id: Option<String>,
+    }
+    let input: Input = serde_json::from_str(input)?;
+    if !matches!(
+        input.signal.as_str(),
+        "turn_end"
+            | "prompt"
+            | "compacting"
+            | "compacted"
+            | "compaction_failed"
+            | "permission"
+            | "retry"
+    ) {
+        anyhow::bail!("unknown OpenCode signal");
+    }
+    if server.is_empty() || server.contains('/') || !session.starts_with("ses_") {
+        return Ok(None);
+    }
+    let prefix = format!("agent:{host}/{server}/");
+    let mut matches = state.agents.iter().filter(|(id, a)| {
+        id.starts_with(&prefix) && a.host == host && a.pane.as_deref() == Some(session)
+    });
+    let Some((id, agent)) = matches.next() else {
+        return Ok(None);
+    };
+    if matches.next().is_some() || agent.session.is_empty() {
+        anyhow::bail!("ambiguous or unbound OpenCode session");
+    }
+    if id != expected_agent {
+        return Ok(None);
+    }
+    let mut event = Envelope::new(
+        Actor {
+            kind: ActorKind::Agent,
+            id: id.to_string(),
+        },
+        project,
+        Known::AgentSignal(AgentSignal {
+            agent: id.to_string(),
+            program: "opencode".into(),
+            signal: input.signal,
+            detail: input.detail,
+        }),
+    );
+    event.re = Some(agent.session.clone());
+    if let Some(source) = input.source_id {
+        if !source.starts_with("evt_") || source.len() > 256 || source.chars().any(char::is_control)
+        {
+            anyhow::bail!("invalid OpenCode source event ID");
+        }
+        // The live plugin and durable recovery may report the same event. Keep a
+        // valid ULID timestamp for the reducer's generation check.
+        let id =
+            crate::host::dead_letter_id(&[agent.session.clone(), format!("v2:{session}:{source}")]);
+        event.id = id;
+    }
+    Ok(Some(event))
+}
 
 /// The Claude Code statusline's context fullness that names `context_full`.
 pub const CONTEXT_FULL_PCT: f64 = 90.0;
@@ -73,31 +147,19 @@ pub fn map(v: &Value) -> Option<(String, Option<String>)> {
     ))
 }
 
-/// Who the hooked process is: the herdr pane's agent id and program, exactly as `me()`
-/// derives them. Outside herdr (`HERDR_ENV` unset) there is nobody to report — `None`.
+/// The identity injected into an OpenCode session, or none outside a Fleet session.
 pub(crate) async fn who(host: &str) -> Option<(String, String)> {
     who_with(host, |k| std::env::var(k).ok()).await
 }
 
 /// `who`, with the environment `var` reads.
-async fn who_with(host: &str, var: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
-    if var("HERDR_ENV").as_deref() != Some("1") {
+async fn who_with(_host: &str, var: impl Fn(&str) -> Option<String>) -> Option<(String, String)> {
+    let agent = var("AGENT_FLEET_AGENT")?;
+    let session = var("AGENT_FLEET_SESSION_ID")?;
+    if !agent.starts_with("agent:") || !session.starts_with("ses_") {
         return None;
     }
-    let (Some(pane), Some(session), Some(sock)) = (
-        var("HERDR_PANE_ID"),
-        var("HERDR_SESSION"),
-        var("HERDR_SOCKET_PATH"),
-    ) else {
-        return None;
-    };
-    let got = herdr_call(Path::new(&sock), "agent.get", json!({ "target": pane }))
-        .await
-        .ok()?;
-    let a = &got["agent"];
-    let name = a["name"].as_str().unwrap_or(&pane).to_string();
-    let program = a["agent"].as_str().unwrap_or("?").to_string();
-    Some((format!("agent:{host}/{session}/{name}"), program))
+    Some((agent, "opencode".into()))
 }
 
 /// Write one `agent.signal` for the hooked agent. Best effort: every failure is swallowed.
@@ -168,26 +230,6 @@ async fn write(
     if client.queue(&e).is_ok() {
         let _ = client.flush_spool().await;
     }
-}
-
-/// Write `body` as the hooked agent, capped at `HOOK_BUDGET`. Never fails; outside a named
-/// herdr session (`HERDR_SESSION` unset) it writes nothing, as `who` finds nobody.
-pub async fn log(
-    paths: &Paths,
-    hub: Option<&str>,
-    token_file: Option<&Path>,
-    project: &str,
-    host: &str,
-    body: Known,
-) {
-    let _ = tokio::time::timeout(HOOK_BUDGET, async {
-        let (Some((agent, _)), Some(token)) = (who(host).await, cli_token(paths, token_file))
-        else {
-            return;
-        };
-        write(paths, hub, token, project, agent, body).await;
-    })
-    .await;
 }
 
 fn cli_token(paths: &Paths, token_file: Option<&Path>) -> Option<String> {
@@ -290,8 +332,8 @@ fn fresh(stamp: &Path) -> bool {
         .is_some_and(|age| age < UNREAD_CACHE)
 }
 
-/// The `hook unread` entry, for a `claude` agent in a herdr pane only, with the environment `var`
-/// reads: outside Claude Code (`CLAUDECODE` unset) it asks nothing, not even herdr. Devin's tells
+/// The legacy `hook unread` entry, with the environment `var` reads.
+/// Outside Claude Code (`CLAUDECODE` unset) it asks nothing. Devin's tells
 /// come by `hook mail` (both would show it twice), and a `claude` run inside another program's pane, or a
 /// Claude Code subagent (its hook input carries `agent_id`), must not take the pane agent's.
 pub async fn unread_hook(
@@ -313,7 +355,7 @@ pub async fn unread_hook(
     {
         return None;
     }
-    let stamp = unread_stamp(paths, &var("HERDR_PANE_ID")?);
+    let stamp = unread_stamp(paths, &var("AGENT_FLEET_SESSION_ID")?);
     if fresh(&stamp) {
         return None;
     }
@@ -445,6 +487,126 @@ pub fn questions(s: &State) -> Vec<(&str, chrono::DateTime<chrono::Utc>, &str)> 
 mod tests {
     use super::*;
 
+    #[test]
+    fn opencode_signal_is_bound_to_current_generation() {
+        let mut state = State::default();
+        let up = |pane: &str| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/local/a".into(),
+                    host: "h".into(),
+                    kind: Some("opencode".into()),
+                    state: AgentState::Idle,
+                    pane: Some(pane.into()),
+                }),
+            )
+            .into_event()
+        };
+        let first = up("ses_first");
+        state.apply(&first);
+        for (server, agent) in [("remote", "agent:h/local/a"), ("local", "agent:h/local/b")] {
+            assert!(
+                session_event(
+                    &state,
+                    "ses_first",
+                    "h",
+                    server,
+                    agent,
+                    "p",
+                    r#"{"signal":"permission"}"#
+                )
+                .unwrap()
+                .is_none()
+            );
+        }
+        let session_event =
+            |state: &State, session: &str, host: &str, project: &str, input: &str| {
+                super::session_event(
+                    state,
+                    session,
+                    host,
+                    "local",
+                    "agent:h/local/a",
+                    project,
+                    input,
+                )
+            };
+        assert!(
+            session_event(
+                &state,
+                "ses_first",
+                "other",
+                "p",
+                r#"{"signal":"permission"}"#
+            )
+            .unwrap()
+            .is_none()
+        );
+        let stale = session_event(
+            &state,
+            "ses_first",
+            "h",
+            "p",
+            r#"{"signal":"permission","detail":"allow?"}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(stale.re.as_deref(), Some(first.id.as_str()));
+        assert!(session_event(&state, "ses_first", "h", "p", r#"{"signal":"other"}"#).is_err());
+        let mut next = up("ses_next");
+        next.id = ulid::Ulid::from_string(&first.id)
+            .unwrap()
+            .increment()
+            .unwrap()
+            .to_string();
+        state.apply(&next);
+        state.apply(&stale.into_event());
+        assert!(!state.episodes.contains_key("agent:h/local/a"));
+        let current = session_event(&state, "ses_next", "h", "p", r#"{"signal":"permission"}"#)
+            .unwrap()
+            .unwrap();
+        state.apply(&current.into_event());
+        assert!(state.episodes.contains_key("agent:h/local/a"));
+        let before = state.episodes.get("agent:h/local/a").cloned();
+        let retry = session_event(&state, "ses_next", "h", "p", r#"{"signal":"retry"}"#)
+            .unwrap()
+            .unwrap();
+        state.apply(&retry.into_event());
+        assert_eq!(state.episodes.get("agent:h/local/a"), before.as_ref());
+        let input = r#"{"signal":"compacted","source_id":"evt_once"}"#;
+        let repeated = || {
+            session_event(&state, "ses_next", "h", "p", input)
+                .unwrap()
+                .unwrap()
+                .id
+        };
+        assert_eq!(repeated(), repeated());
+        for (signal, count) in [
+            ("compacting", 0),
+            ("compaction_failed", 0),
+            ("compacting", 0),
+            ("compacted", 1),
+        ] {
+            let input = json!({"signal": signal}).to_string();
+            let event = session_event(&state, "ses_next", "h", "p", &input)
+                .unwrap()
+                .unwrap();
+            state.apply(&event.into_event());
+            assert_eq!(
+                state
+                    .compactions
+                    .get("agent:h/local/a")
+                    .map_or(0, |c| c.count),
+                count
+            );
+        }
+    }
+
     fn sig(input: Value) -> Option<String> {
         map(&input).map(|(s, _)| s)
     }
@@ -533,23 +695,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn outside_herdr_the_hook_is_silent() {
-        // No HERDR_* env (a plain shell, a CI run): no agent to name, no write — exit 0.
-        unsafe { std::env::remove_var("HERDR_ENV") };
-        assert!(who("h").await.is_none());
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths {
-            dir: dir.path().to_path_buf(),
-        };
-        hook(
-            &paths,
-            None,
-            None,
-            "p",
-            "h",
-            r#"{"hook_event_name":"Stop"}"#,
-        )
-        .await;
+    async fn outside_a_fleet_session_identity_is_missing() {
+        assert!(who_with("h", |_| None).await.is_none());
     }
 
     #[test]
@@ -725,46 +872,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hook_outside_claude_code_never_asks_herdr() {
-        // A devin wires `hook unread` too (#583): it must cost no herdr call per tool (#593).
-        let dir = tempfile::tempdir().unwrap();
-        let paths = Paths {
-            dir: dir.path().to_path_buf(),
+    async fn identity_comes_from_opencode_session_environment() {
+        let env = |key: &str| match key {
+            "AGENT_FLEET_AGENT" => Some("agent:h/local/a".into()),
+            "AGENT_FLEET_SESSION_ID" => Some("ses_test".into()),
+            _ => None,
         };
-        let sock = dir.path().join("herdr.sock").to_string_lossy().into_owned();
-        let herdr = tokio::net::UnixListener::bind(&sock).unwrap();
-        let env = |claude: bool| {
-            let sock = sock.clone();
-            move |k: &str| match k {
-                "HERDR_ENV" => Some("1".into()),
-                "CLAUDECODE" if claude => Some("1".into()),
-                "HERDR_PANE_ID" => Some("w:1".into()),
-                "HERDR_SESSION" => Some("s".into()),
-                "HERDR_SOCKET_PATH" => Some(sock.clone()),
-                _ => None,
-            }
-        };
-        let asked = || tokio::time::timeout(Duration::from_millis(200), herdr.accept());
-        assert!(
-            unread_hook(&paths, None, None, "p", "h", "{}", env(false))
-                .await
-                .is_none()
+        assert_eq!(
+            who_with("h", env).await,
+            Some(("agent:h/local/a".into(), "opencode".into()))
         );
-        assert!(asked().await.is_err(), "a devin's tool call asked herdr");
-        // A Claude Code subagent (its input has `agent_id`) never takes the pane agent's tells.
-        let sub = r#"{"hook_event_name":"PostToolUse","agent_id":"sub1"}"#;
-        assert!(
-            unread_hook(&paths, None, None, "p", "h", sub, env(true))
-                .await
-                .is_none()
-        );
-        assert!(asked().await.is_err(), "a subagent's tool call asked herdr");
-        // Under Claude Code it does ask: the seam reaches herdr.
-        let (_, got) = tokio::join!(
-            unread_hook(&paths, None, None, "p", "h", "{}", env(true)),
-            asked()
-        );
-        assert!(got.is_ok(), "a claude's tool call never asked herdr");
+        assert!(who_with("h", |_| None).await.is_none());
     }
 
     fn client(base: &str, dir: &Path) -> crate::client::Client {

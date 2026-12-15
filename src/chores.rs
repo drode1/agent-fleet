@@ -1,20 +1,17 @@
 //! The host's housekeeping, configured per project in fleet.toml `[chores]`: nudges for a
 //! stuck agent, a spawn queue that drains while a profile has a free seat, and a periodic
-//! sweep command. The decisions are pure (`classify`, `Nudger::step`, `parse_queue`,
-//! `pick`); `serve` runs them against herdr and the log.
+//! sweep command. Queue and sweep decisions are separate from V2 session observations.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration as Wait;
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
-use crate::event::{AgentState, Known, MsgSent};
-use crate::host::{Host, herdr_call, short};
+use crate::event::{Known, MsgSent};
+use crate::host::Host;
 use crate::state::State;
 
 /// `[chores]` in fleet.toml. Every part is off unless its table is present.
@@ -26,21 +23,20 @@ pub struct Config {
     pub sweep: Option<SweepCfg>,
 }
 
-/// `[chores.nudge]`: which agents get the nudges, and what else counts as an unsent prompt.
+/// `[chores.nudge]`: which OpenCode agents get idle-work reminders.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NudgeCfg {
     /// The programs nudged (`agent.kind`).
     #[serde(default = "default_kinds")]
     pub kinds: Vec<String>,
-    /// A line near the bottom of the screen holding one of these means a message sits queued
-    /// behind a busy turn, so Enter sends it. The program's own hint is always one.
+    /// Legacy terminal hints cannot be interpreted safely in an OpenCode session.
     #[serde(default)]
     pub unsent_hints: Vec<String>,
 }
 
 fn default_kinds() -> Vec<String> {
-    vec!["devin".into()]
+    vec!["opencode".into()]
 }
 
 /// `[chores.queue]`: issues waiting for a seat.
@@ -88,6 +84,16 @@ fn default_every() -> u64 {
 impl Config {
     /// What fleet.toml may not say: an empty command, a zero interval.
     pub fn check(&self, profiles: &BTreeMap<String, crate::spawn::Profile>) -> Result<(), String> {
+        if self
+            .nudge
+            .as_ref()
+            .is_some_and(|n| !n.unsent_hints.is_empty())
+        {
+            return Err(
+                "[chores.nudge] unsent_hints requires a terminal and is unsupported by OpenCode"
+                    .into(),
+            );
+        }
         if let Some(s) = &self.sweep
             && (s.run.is_empty() || s.every_min == 0)
         {
@@ -425,255 +431,11 @@ fn save_slots(queue: &Path, slots: &Slots) {
     }
 }
 
-// ---------- nudges ----------
-
-/// What a screen asks of the host.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Sight {
-    /// A message sits in the input box or queued behind a busy turn: `text` is what it says
-    /// (empty when unreadable), `busy` when the program holds it behind a turn.
-    Unsent { text: String, busy: bool },
-    /// The program says it is rate limited and when it lifts.
-    RateLimit(Duration),
-    /// The program stopped with an error and waits for a message.
-    Stopped,
-}
-
-const BUSY_HINT: &str = "Press Enter to send queued";
-const STOPPED: [&str; 2] = ["Send a message to continue", "Something went wrong"];
-
-fn tail(screen: &str, n: usize) -> Vec<&str> {
-    let mut v: Vec<&str> = screen.lines().rev().take(n).collect();
-    v.reverse();
-    v
-}
-
-/// The minutes in a `resets in ~N` / `reset in N` on a line.
-fn reset_minutes(line: &str) -> Option<i64> {
-    let low = line.to_lowercase();
-    let at = low.find("reset")?;
-    let rest = low[at..]
-        .split_once(" in")?
-        .1
-        .trim_start()
-        .trim_start_matches('~');
-    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-    let n: i64 = digits.parse().ok()?;
-    let unit = rest[digits.len()..].trim_start();
-    Some(if unit.starts_with('h') {
-        n * 60
-    } else if unit.starts_with('d') {
-        n * 1440
-    } else if unit.starts_with('s') {
-        1
-    } else {
-        n
-    })
-}
-
-pub fn classify(screen: &str, hints: &[String]) -> Option<Sight> {
-    let bottom = tail(screen, 6);
-    let busy = bottom.iter().any(|l| l.contains(BUSY_HINT));
-    let hinted = bottom.iter().any(|l| {
-        hints
-            .iter()
-            .any(|h| !h.is_empty() && l.contains(h.as_str()))
-    });
-    let text = crate::stuck::queued_text(screen).unwrap_or_default();
-    if busy || hinted || !text.is_empty() {
-        return Some(Sight::Unsent { text, busy });
-    }
-    let t = tail(screen, 14);
-    if let Some(l) = t
-        .iter()
-        .rev()
-        .find(|l| l.to_lowercase().contains("rate limit"))
-    {
-        return Some(Sight::RateLimit(Duration::minutes(
-            reset_minutes(l)
-                .or_else(|| t.iter().rev().find_map(|l| reset_minutes(l)))
-                .unwrap_or(5),
-        )));
-    }
-    t.iter()
-        .any(|l| STOPPED.iter().any(|s| l.contains(s)))
-        .then_some(Sight::Stopped)
-}
-
-/// What the host does for one agent this pass.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Act {
-    Enter,
-    /// One escape, then the same text sent again.
-    EscResend(String),
-    /// Nothing safe left to type: a human must clear the prompt.
-    Blocked(String),
-    /// `Continue where you stopped.`
-    Continue,
-    /// Two escapes, then the continue: the spinner has not moved for `HUNG`.
-    Unhang,
-}
-
-/// Plain Enters tried against an unsent prompt before its text is re-sent once.
-pub const ENTER_TRIES: u32 = 2;
-const ENTER_EVERY: Duration = Duration::seconds(55);
-const CONTINUE_EVERY: Duration = Duration::minutes(5);
-const BLOCKED_EVERY: Duration = Duration::minutes(10);
-const HUNG: Duration = Duration::minutes(15);
-
-/// What has been typed at one pane's current sight. `next_nudge` is its transition table.
-#[derive(Debug, Default, Clone, PartialEq)]
-enum Nudge {
-    #[default]
-    Clear,
-    /// One unsent prompt, seen first without acting: a person may still be typing it.
-    Unsent {
-        text: String,
-        enters: u32,
-        last: Option<DateTime<Utc>>,
-        blocked: Option<DateTime<Utc>>,
-    },
-    /// Parked until `due`, then one continue and another park.
-    RateLimited {
-        due: DateTime<Utc>,
-    },
-    Stopped {
-        last: DateTime<Utc>,
-    },
-}
-
-/// Where `sight` moves `from` at `now`, and what to type. The caller keeps `from` when the
-/// typing fails.
-fn next_nudge(from: &Nudge, sight: Option<Sight>, now: DateTime<Utc>) -> (Nudge, Option<Act>) {
-    match sight {
-        None => (Nudge::Clear, None),
-        Some(Sight::Unsent { text, busy }) => match from {
-            Nudge::Unsent {
-                text: seen,
-                enters,
-                last,
-                blocked,
-            } if *seen == text => {
-                if last.is_some_and(|t| now - t < ENTER_EVERY) {
-                    return (from.clone(), None);
-                }
-                let enters = enters + 1;
-                let mut blocked = *blocked;
-                let act = if enters <= ENTER_TRIES {
-                    Some(Act::Enter)
-                // An Escape would interrupt the turn a busy queue waits behind.
-                } else if enters == ENTER_TRIES + 1 && !busy && !text.is_empty() {
-                    Some(Act::EscResend(text.clone()))
-                } else if blocked.is_some_and(|t| now - t < BLOCKED_EVERY) {
-                    None
-                } else {
-                    blocked = Some(now);
-                    Some(Act::Blocked(if text.is_empty() {
-                        format!(
-                            "a prompt is still in the input after {ENTER_TRIES} Enters; its text cannot be read"
-                        )
-                    } else {
-                        format!("a prompt is still in the input after {ENTER_TRIES} Enters: {text}")
-                    }))
-                };
-                let to = Nudge::Unsent {
-                    text,
-                    enters,
-                    last: Some(now),
-                    blocked,
-                };
-                (to, act)
-            }
-            // First sighting of this text: its count starts here.
-            _ => (
-                Nudge::Unsent {
-                    text,
-                    enters: 0,
-                    last: None,
-                    blocked: None,
-                },
-                None,
-            ),
-        },
-        Some(Sight::RateLimit(wait)) => {
-            // The first sighting parks until the announced reset, so a still-limited screen
-            // cannot defer it forever.
-            let due = match from {
-                Nudge::RateLimited { due } => *due,
-                _ => now + wait,
-            };
-            if now < due {
-                (Nudge::RateLimited { due }, None)
-            } else {
-                let due = now + CONTINUE_EVERY;
-                (Nudge::RateLimited { due }, Some(Act::Continue))
-            }
-        }
-        Some(Sight::Stopped) => match from {
-            Nudge::Stopped { last } if now - *last < CONTINUE_EVERY => (from.clone(), None),
-            _ => (Nudge::Stopped { last: now }, Some(Act::Continue)),
-        },
-    }
-}
-
-/// One agent's nudge state across passes.
-#[derive(Debug, Default)]
-pub struct Nudger {
-    nudge: Nudge,
-    /// Independent of `nudge`: a spinner can freeze over any sight.
-    spin: Option<(u64, DateTime<Utc>)>,
-    /// The agent is mid-turn: what its output says about limits or errors is not a stop.
-    pub working: bool,
-}
-
-/// The screen with its timers and spinner glyphs taken out, hashed.
-fn spinner_hash(screen: &str) -> Option<u64> {
-    let t = tail(screen, 25);
-    if !t.iter().any(|l| l.contains("(esc")) {
-        return None;
-    }
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    for l in t {
-        let kept: String = l
-            .chars()
-            .filter(|c| !c.is_ascii_digit() && !('\u{2800}'..='\u{28ff}').contains(c))
-            .collect();
-        kept.hash(&mut h);
-    }
-    Some(h.finish())
-}
-
-impl Nudger {
-    pub fn step(&mut self, screen: &str, hints: &[String], now: DateTime<Utc>) -> Option<Act> {
-        let mut sight = classify(screen, hints);
-        if self.working && matches!(sight, Some(Sight::RateLimit(_) | Sight::Stopped)) {
-            sight = None;
-        }
-        // A spinner whose screen has not changed for HUNG is a hang, whatever else shows.
-        match spinner_hash(screen) {
-            None => self.spin = None,
-            Some(h) => match self.spin {
-                Some((old, since)) if old == h => {
-                    if now - since >= HUNG {
-                        self.spin = None;
-                        return Some(Act::Unhang);
-                    }
-                }
-                _ => self.spin = Some((h, now)),
-            },
-        }
-        let (nudge, act) = next_nudge(&self.nudge, sight, now);
-        self.nudge = nudge;
-        act
-    }
-}
-
 // ---------- the host side ----------
 
 /// `Continue where you stopped.`
 const CONTINUE: &str = "Continue where you stopped. Keep replies short.";
-const UNHUNG: &str =
-    "Your last step hung for 15+ minutes and was interrupted. Continue where you stopped.";
+const CONTINUE_EVERY: Duration = Duration::minutes(5);
 
 /// A pass of each part runs this often at most (the sweep has its own interval).
 const EVERY: Duration = Duration::seconds(60);
@@ -681,7 +443,7 @@ const EVERY: Duration = Duration::seconds(60);
 #[derive(Default)]
 pub struct Seen {
     /// Keyed by agent and session: a new incarnation inherits no counts.
-    nudgers: HashMap<(String, String), Nudger>,
+    nudgers: HashMap<(String, String), DateTime<Utc>>,
     last: Option<DateTime<Utc>>,
     swept: HashMap<String, DateTime<Utc>>,
     warned: HashSet<String>,
@@ -700,24 +462,22 @@ fn expand(p: &str) -> PathBuf {
     }
 }
 
-async fn keys(host: &Host, name: &str, ks: &[&str]) -> bool {
-    herdr_call(
-        &host.cfg.herdr_socket,
-        "agent.send_keys",
-        json!({ "target": name, "keys": ks }),
-    )
-    .await
-    .is_ok()
-}
-
-async fn prompt(host: &Host, name: &str, text: &str) -> bool {
-    herdr_call(
-        &host.cfg.herdr_socket,
-        "agent.prompt",
-        json!({ "target": name, "text": text }),
-    )
-    .await
-    .is_ok()
+/// Send a Fleet message only to the current idle session; the delivery loop owns the
+/// stable input ID and reconciliation. Never interrupt a running turn or answer a form.
+fn v2_nudge_due(
+    observed: &crate::stuck::Observation,
+    since: DateTime<Utc>,
+    now: DateTime<Utc>,
+    stall: Duration,
+) -> bool {
+    if !observed.progress_known
+        || !matches!(observed.status, crate::opencode::Status::Idle)
+        || observed.retry_until.is_some()
+    {
+        return false;
+    }
+    let last = observed.progress.unwrap_or(since).max(since);
+    last <= now && now - last >= stall
 }
 
 async fn nudge(
@@ -730,77 +490,100 @@ async fn nudge(
 ) {
     let prefix = crate::spawn::agent_prefix(&host.cfg.host, &host.cfg.session);
     seen.nudgers
-        .retain(|(id, session), _| s.agents.get(id).is_some_and(|a| a.session == *session));
-    for (id, a) in &s.agents {
+        .retain(|(id, generation), _| s.agents.get(id).is_some_and(|a| a.session == *generation));
+    for (id, agent) in &s.agents {
         if !id.starts_with(&prefix)
+            || !s.in_tree(id)
+            || crate::doctor::held(s, id).is_some()
+            || crate::doctor::resource_wait(s, agent).is_some()
+            || s.episodes.get(id).is_some_and(|stop| {
+                let blocked = |cause: crate::state::EpisodeCause| {
+                    matches!(
+                        cause,
+                        crate::state::EpisodeCause::Quota { .. }
+                            | crate::state::EpisodeCause::RateLimit { .. }
+                            | crate::state::EpisodeCause::Account
+                            | crate::state::EpisodeCause::Permission
+                            | crate::state::EpisodeCause::Question
+                            | crate::state::EpisodeCause::Held
+                            | crate::state::EpisodeCause::Resource
+                    )
+                };
+                (stop.session.is_empty() || stop.session == agent.session)
+                    && (blocked(stop.cause)
+                        || stop
+                            .program
+                            .as_ref()
+                            .is_some_and(|program| blocked(program.cause)))
+            })
             || s.spawn_of(id).is_none_or(|sp| sp.request.repo != repo)
-            || !a
+            || !s
+                .tasks
+                .values()
+                .any(|task| task.owner() == Some(id.as_str()) && !task.state().is_terminal())
+            || !agent
                 .kind
                 .as_deref()
-                .is_some_and(|k| cfg.kinds.iter().any(|c| c == k))
-            || !matches!(
-                a.state,
-                AgentState::Working | AgentState::Idle | AgentState::Blocked
-            )
+                .is_some_and(|k| cfg.kinds.iter().any(|c| c == k || c == "opencode"))
         {
             continue;
         }
-        let Some(screen) = crate::stuck::screen(host, id).await else {
-            continue;
+        let observed = match crate::stuck::observe_v2(host, id, agent).await {
+            Ok(observed) => observed,
+            Err(err) => {
+                eprintln!("agent-fleet host: nudge {id}: observation unavailable: {err:#}");
+                continue;
+            }
         };
-        // A selection dialog takes an Enter as an answer: never type into one.
-        if crate::stuck::dialog_open(&screen) {
+        if !v2_nudge_due(
+            &observed,
+            agent.since,
+            now,
+            Duration::minutes(host.cfg.stall_min as i64),
+        ) {
             continue;
         }
-        let n = seen
+        let since = observed.progress.unwrap_or(agent.since).max(agent.since);
+        let recent = host.view().ok().is_none_or(|view| view.events.iter().any(|event| {
+            event.ts >= since && now - event.ts < CONTINUE_EVERY
+                && event.re.as_deref() == Some(agent.session.as_str())
+                && matches!(&event.body, crate::event::Body::Known(Known::MsgSent(msg)) if msg.kind == "CONTINUE" && msg.to == *id && msg.reference == "chores")
+        }));
+        if recent || s.msgs().values().any(|msg| msg.to == *id) {
+            continue;
+        }
+        let key = (id.clone(), agent.session.clone());
+        if seen
             .nudgers
-            .entry((id.clone(), a.session.clone()))
-            .or_default();
-        n.working = a.state == AgentState::Working;
-        let before = n.nudge.clone();
-        let Some(act) = n.step(&screen, &cfg.unsent_hints, now) else {
+            .get(&key)
+            .is_some_and(|at| now - *at < CONTINUE_EVERY)
+        {
             continue;
-        };
-        let name = short(id);
-        let ok = match &act {
-            Act::Enter => keys(host, name, &["enter"]).await,
-            Act::EscResend(t) => {
-                keys(host, name, &["escape"]).await && {
-                    tokio::time::sleep(Wait::from_secs(1)).await;
-                    prompt(host, name, t).await
-                }
-            }
-            Act::Continue => prompt(host, name, CONTINUE).await,
-            Act::Unhang => {
-                let k = keys(host, name, &["escape"]).await;
-                tokio::time::sleep(Wait::from_millis(400)).await;
-                let k = keys(host, name, &["escape"]).await && k;
-                tokio::time::sleep(Wait::from_secs(3)).await;
-                k && prompt(host, name, UNHUNG).await
-            }
-            Act::Blocked(why) => {
-                if let Some(to) = crate::doctor::escalate(s, id) {
-                    host.publish(host.presence(Known::MsgSent(MsgSent {
-                        to: to.to_string(),
-                        kind: "BLOCKED".into(),
-                        reference: name.to_string(),
-                        text: format!("{name}: {why}; nothing sent. Clear it by hand."),
-                        closes: Vec::new(),
-                        group: None,
-                    })))
-                    .await;
-                }
-                true
-            }
-        };
-        // Nothing was typed: the next pass tries the same step again.
-        if !ok {
-            n.nudge = before;
         }
-        eprintln!(
-            "agent-fleet host: nudge {name}: {act:?}{}",
-            if ok { "" } else { " FAILED" }
-        );
+        let current = match host.client.state().await {
+            Ok(current) => current,
+            Err(_) => continue,
+        };
+        if current
+            .agents
+            .get(id)
+            .is_none_or(|a| a.session != agent.session || a.pane != agent.pane)
+        {
+            continue;
+        }
+        let event = host
+            .presence(Known::MsgSent(MsgSent {
+                to: id.clone(),
+                kind: "CONTINUE".into(),
+                reference: "chores".into(),
+                text: CONTINUE.into(),
+                closes: Vec::new(),
+                group: None,
+            }))
+            .re(&agent.session);
+        if host.publish(event).await {
+            seen.nudgers.insert(key, now);
+        }
     }
 }
 
@@ -1120,12 +903,48 @@ pub async fn serve(host: &Arc<Host>, s: &State, seen: &mut Seen) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn v2_nudge_never_interrupts_work_or_answers_pending_decisions() {
+        use crate::opencode::{BlockReason, Status};
+        let now = Utc::now();
+        let since = now - Duration::minutes(20);
+        let stall = Duration::minutes(15);
+        let mut observation = crate::stuck::Observation {
+            status: Status::Idle,
+            progress: None,
+            progress_known: true,
+            retry_until: None,
+        };
+        assert!(v2_nudge_due(&observation, since, now, stall));
+        observation.progress_known = false;
+        assert!(
+            !v2_nudge_due(&observation, since, now, stall),
+            "watermark alone does not prove inactivity"
+        );
+        observation.progress_known = true;
+        observation.progress = Some(now - Duration::minutes(1));
+        assert!(!v2_nudge_due(&observation, since, now, stall));
+        observation.progress = None;
+        observation.retry_until = Some(now - Duration::minutes(1));
+        assert!(
+            !v2_nudge_due(&observation, since, now, stall),
+            "a retry remains pending until execution resumes"
+        );
+        observation.retry_until = None;
+        for status in [
+            Status::Working,
+            Status::Blocked(BlockReason::Permission),
+            Status::Blocked(BlockReason::Form),
+            Status::Blocked(BlockReason::Failed("error".into())),
+        ] {
+            observation.status = status;
+            assert!(!v2_nudge_due(&observation, since, now, stall));
+        }
+    }
+
     fn t(min: i64) -> DateTime<Utc> {
         "2026-11-21T10:00:00Z".parse::<DateTime<Utc>>().unwrap() + Duration::minutes(min)
     }
-
-    const BOX: &str = "────────────────────────────────────────\n ❭ fix the login test\n────────────────────────────────────────\nModel: x  Context: 1 / 2 tokens (3%)";
-    const QUEUED: &str = "  ○ fix the login test\n────────────────────────────────────────\n ❭ Press Enter to send queued\n────────────────────────────────────────\nModel: x  Context: 1 / 2 tokens (3%)";
 
     #[test]
     fn queue_lines_are_issue_refs_only() {
@@ -1185,6 +1004,7 @@ mod tests {
     #[test]
     fn holders_are_live_agents_and_fresh_requests_on_any_host() {
         let req = |agent: &str, host: &str| crate::event::SpawnRequested {
+            model_role: None,
             expect: None,
             name: agent.into(),
             agent: format!("agent:h/s/{agent}"),
@@ -1268,6 +1088,7 @@ mod tests {
     fn a_failed_or_expired_request_cools_its_issue_and_a_pending_one_is_not_live() {
         let spawn = |agent: &str, issue: u64, result: Option<bool>, since: i64| {
             let req = crate::event::SpawnRequested {
+                model_role: None,
                 expect: None,
                 name: agent.into(),
                 agent: format!("agent:h/s/{agent}"),
@@ -1289,6 +1110,7 @@ mod tests {
             crate::state::Spawn::requested(req, String::new(), String::new(), t(since))
                 .with_answer_for_test(
                     result.map(|ok| crate::event::SpawnResult {
+                        detail: None,
                         agent: agent.into(),
                         ok,
                         pane: None,
@@ -1504,6 +1326,15 @@ mod tests {
         assert!(c.check(&BTreeMap::new()).unwrap_err().contains("unknown"));
         let s: Config = toml::from_str("[sweep]\nrun = []").unwrap();
         assert!(s.check(&BTreeMap::new()).is_err());
+        let legacy: Config = toml::from_str("[nudge]\nunsent_hints = [\"queued\"]").unwrap();
+        assert!(
+            legacy
+                .check(&BTreeMap::new())
+                .unwrap_err()
+                .contains("unsupported")
+        );
+        let current: Config = toml::from_str("[nudge]").unwrap();
+        assert!(current.check(&BTreeMap::new()).is_ok());
         assert!(toml::from_str::<Config>("[sweep]\nrun = [\"x\"]\nbogus = 1").is_err());
         let h: Config = toml::from_str(
             "[queue]\nfile = \"q\"\nprofile = \"d\"\non = \"a\"\nspawn_host = \"b\"\n[sweep]\nrun = [\"x\"]\non = \"a\"",
@@ -1514,73 +1345,6 @@ mod tests {
     }
 
     #[test]
-    fn classifies_what_a_screen_asks() {
-        assert!(matches!(
-            classify(BOX, &[]),
-            Some(Sight::Unsent { busy: false, .. })
-        ));
-        match classify(QUEUED, &[]) {
-            Some(Sight::Unsent { text, busy }) => {
-                assert!(busy);
-                assert_eq!(text, "fix the login test");
-            }
-            o => panic!("{o:?}"),
-        }
-        assert_eq!(
-            classify("x\nRate limit hit, resets in ~7 minutes", &[]),
-            Some(Sight::RateLimit(Duration::minutes(7)))
-        );
-        assert_eq!(classify("Something went wrong", &[]), Some(Sight::Stopped));
-        assert_eq!(classify("all fine\n$ ", &[]), None);
-        let hint = vec!["Never put secrets".to_string()];
-        assert!(classify("Never put secrets here", &hint).is_some());
-        assert!(classify("Never put secrets here", &[]).is_none());
-    }
-
-    #[test]
-    fn enter_twice_then_one_esc_resend_then_blocked() {
-        let mut n = Nudger::default();
-        assert_eq!(n.step(BOX, &[], t(-1)), None); // first sighting only waits
-        assert_eq!(n.step(BOX, &[], t(0)), Some(Act::Enter));
-        // too soon for another Enter
-        assert_eq!(n.step(BOX, &[], t(0)), None);
-        assert_eq!(n.step(BOX, &[], t(1)), Some(Act::Enter));
-        assert_eq!(
-            n.step(BOX, &[], t(2)),
-            Some(Act::EscResend("fix the login test".into()))
-        );
-        assert!(matches!(n.step(BOX, &[], t(3)), Some(Act::Blocked(_))));
-        // one BLOCKED per 10 minutes
-        assert_eq!(n.step(BOX, &[], t(4)), None);
-        assert!(matches!(n.step(BOX, &[], t(14)), Some(Act::Blocked(_))));
-        // a clear screen starts over
-        assert_eq!(n.step("$ ", &[], t(15)), None);
-        assert_eq!(n.step(BOX, &[], t(16)), None);
-        assert_eq!(n.step(BOX, &[], t(17)), Some(Act::Enter));
-    }
-
-    #[test]
-    fn a_new_unsent_text_starts_its_own_count() {
-        let mut n = Nudger::default();
-        let other = BOX.replace("fix the login test", "bump the version");
-        assert_eq!(n.step(BOX, &[], t(0)), None);
-        assert_eq!(n.step(BOX, &[], t(1)), Some(Act::Enter));
-        assert_eq!(n.step(BOX, &[], t(2)), Some(Act::Enter));
-        assert_eq!(n.step(&other, &[], t(3)), None);
-        assert_eq!(n.step(&other, &[], t(4)), Some(Act::Enter));
-    }
-
-    #[test]
-    fn a_failed_send_does_not_advance_the_nudge() {
-        let mut n = Nudger::default();
-        n.step(BOX, &[], t(0));
-        let before = n.nudge.clone();
-        assert_eq!(n.step(BOX, &[], t(1)), Some(Act::Enter));
-        n.nudge = before;
-        assert_eq!(n.step(BOX, &[], t(2)), Some(Act::Enter));
-    }
-
-    #[test]
     fn drop_line_handles_crlf_and_rewrite_keeps_late_appends() {
         assert_eq!(drop_line("a/b#1\r\na/b#2\r\n", "a/b#1"), "a/b#2\r\n");
         let f = std::env::temp_dir().join(format!("chores-q-{}", std::process::id()));
@@ -1588,103 +1352,5 @@ mod tests {
         rewrite(&f, &["a/b#1".to_string()]);
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "a/b#2\n");
         std::fs::remove_file(&f).unwrap();
-    }
-
-    #[test]
-    fn rate_limit_units_and_a_second_block_after_recovery() {
-        assert_eq!(
-            classify("Rate limit, resets in 2 hours", &[]),
-            Some(Sight::RateLimit(Duration::minutes(120)))
-        );
-        let mut n = Nudger::default();
-        n.step(BOX, &[], t(-1)); // first sighting only waits
-        n.step(BOX, &[], t(0));
-        n.step(BOX, &[], t(1));
-        n.step(BOX, &[], t(2));
-        assert!(matches!(n.step(BOX, &[], t(3)), Some(Act::Blocked(_))));
-        n.step("$ ", &[], t(4));
-        n.step(BOX, &[], t(4)); // first sighting waits
-        n.step(BOX, &[], t(5));
-        n.step(BOX, &[], t(6));
-        n.step(BOX, &[], t(7));
-        assert!(matches!(n.step(BOX, &[], t(8)), Some(Act::Blocked(_))));
-    }
-
-    #[test]
-    fn limit_or_error_text_on_a_working_agent_is_not_a_stop() {
-        let mut n = Nudger {
-            working: true,
-            ..Nudger::default()
-        };
-        assert_eq!(n.step("Something went wrong", &[], t(0)), None);
-        assert_eq!(n.step("Rate limit, resets in 1 minute", &[], t(9)), None);
-        n.working = false;
-        assert_eq!(
-            n.step("Something went wrong", &[], t(10)),
-            Some(Act::Continue)
-        );
-    }
-
-    #[test]
-    fn a_busy_queue_never_gets_an_escape() {
-        let mut n = Nudger::default();
-        n.step(QUEUED, &[], t(-1)); // first sighting only waits
-        n.step(QUEUED, &[], t(0));
-        n.step(QUEUED, &[], t(1));
-        assert!(matches!(n.step(QUEUED, &[], t(2)), Some(Act::Blocked(_))));
-    }
-
-    #[test]
-    fn an_unreadable_prompt_is_blocked_not_retyped() {
-        let mut n = Nudger::default();
-        n.step("Never put it anywhere", &["Never put".to_string()], t(-1)); // first sighting only waits
-        let hint = vec!["Never put".to_string()];
-        let s = "Never put it anywhere";
-        n.step(s, &hint, t(0));
-        n.step(s, &hint, t(1));
-        assert!(matches!(n.step(s, &hint, t(2)), Some(Act::Blocked(_))));
-    }
-
-    #[test]
-    fn rate_limit_waits_for_the_reset_then_continues_once() {
-        let mut n = Nudger::default();
-        let s = "Rate limit, resets in 3 minutes";
-        assert_eq!(n.step(s, &[], t(0)), None);
-        assert_eq!(n.step(s, &[], t(2)), None);
-        assert_eq!(n.step(s, &[], t(3)), Some(Act::Continue));
-        assert_eq!(n.step(s, &[], t(4)), None);
-    }
-
-    #[test]
-    fn stopped_gets_a_continue_every_five_minutes() {
-        let mut n = Nudger::default();
-        assert_eq!(
-            n.step("Something went wrong", &[], t(0)),
-            Some(Act::Continue)
-        );
-        assert_eq!(n.step("Something went wrong", &[], t(4)), None);
-        assert_eq!(
-            n.step("Something went wrong", &[], t(5)),
-            Some(Act::Continue)
-        );
-    }
-
-    #[test]
-    fn a_frozen_spinner_is_unhung_after_fifteen_minutes() {
-        let mut n = Nudger::default();
-        let at =
-            |m: i64, s: i64| format!("⠋ thinking · {m}m {s}s (esc to interrupt)\nworking on x");
-        assert_eq!(n.step(&at(1, 5), &[], t(0)), None);
-        // only the timer moves
-        assert_eq!(n.step(&at(10, 5), &[], t(9)), None);
-        assert_eq!(n.step(&at(16, 5), &[], t(15)), Some(Act::Unhang));
-        // a screen that changes restarts the clock
-        let mut n = Nudger::default();
-        n.step(&at(1, 5), &[], t(0));
-        n.step("⠋ thinking (esc to interrupt)\nnow on y", &[], t(10));
-        assert_eq!(
-            n.step("⠋ thinking (esc to interrupt)\nnow on y", &[], t(20)),
-            None
-        );
     }
 }

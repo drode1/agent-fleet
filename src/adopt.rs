@@ -1,6 +1,6 @@
-//! `agent-fleet adopt <pane> <name>`: re-register a live herdr pane as a named agent the hub
-//! lost (#206). The CLI renames the pane in herdr and logs `agent.renamed` (rule `adopt`); the
-//! host's tick sees that event and registers the pane (`Host::adopted`). The decisions are pure.
+//! `agent-fleet adopt <sessionID>` recovers a managed OpenCode session. The CLI checks
+//! the metadata, spawn evidence and rotation fence before binding the new generation.
+//! Historical agent.renamed records only trigger another inventory.
 
 use std::collections::HashSet;
 
@@ -22,7 +22,7 @@ pub struct Plan {
 }
 
 /// Who `pane` becomes, or why not. A pane another agent holds is refused; the pane-id record
-/// (`agent:<host>/<session>/<pane>`, what a pane herdr cannot name gets) is the lost agent
+/// (`agent:<host>/<session>/<pane>`, a legacy anonymous record) is the lost agent
 /// itself and is replaced. A name already up in another pane is refused too.
 pub fn plan(s: &State, host: &str, session: &str, pane: &str, name: &str) -> Result<Plan, String> {
     if name.is_empty() || name.contains(['/', ' ']) {

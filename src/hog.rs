@@ -200,6 +200,7 @@ pub fn chain(procs: &Procs, pid: u32) -> Vec<String> {
 
 /// Whether every member of a hot group carries a `proc.orphaned` proof: only then may the host
 /// stop it. One unproved member keeps the whole group report-only.
+#[cfg(test)]
 pub fn orphan_group(hog: &Hog, proved: &HashMap<u32, String>) -> bool {
     !hog.pids.is_empty()
         && hog.pids.iter().all(|pid| {

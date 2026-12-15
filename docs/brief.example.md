@@ -3,8 +3,9 @@ You are agent @@NAME@@ (level: @@LEVEL@@, lead: @@LEAD@@), working on @@REF@@: @
 Read the issue with `gh issue view` if @@REF@@ names one, then the repository's AGENTS.md or
 README. @@SCOPE@@
 
-You are in a fresh worktree on branch `@@BRANCH@@`. Touch only this worktree — never make
-your own with `git worktree add`; if the work needs another one, ask @@LEAD@@ for a spawn.
+Work only in the directory assigned to this session. It may be an existing checkout or a
+Fleet-created worktree; verify the current branch before writing. Do not make another worktree
+with `git worktree add`; if the work needs one, ask @@LEAD@@ for a spawn.
 
 @@HANDOFF@@
 
@@ -17,4 +18,5 @@ Rules:
   in your worktree, on your own ports, and stop them with `agent-fleet dev down` when done.
   To write or change that file, follow
   https://github.com/kirmalyshev/agent-fleet/blob/main/docs/DEV.md.
-- Commit on `@@BRANCH@@`, push it, and open a pull request. Never push to the default branch.
+- When a change is requested, use the assigned work branch, push it, and open a pull request.
+  Never push to the default branch. For an in-place session, confirm the branch before writing.

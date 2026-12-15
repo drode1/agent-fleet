@@ -1,5 +1,5 @@
 //! `agent-fleet bench`: load on a throwaway hub in this process, through the same client the CLI uses.
-//! It measures the hub and the client, not herdr or the agents; `agent-fleet stats` covers those.
+//! It measures the hub and the client, not OpenCode or the agents; `agent-fleet stats` covers those.
 
 use std::collections::HashMap;
 use std::fmt::Write;

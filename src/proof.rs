@@ -379,6 +379,7 @@ pub fn same_start(recorded: DateTime<Utc>, live: Option<DateTime<Utc>>) -> bool 
 /// worktree-group record carries no start time, so its scan read time is the only attempt
 /// bound: what started after it cannot be proved the process the scan saw. Equality is the
 /// same-second window the platform's start reader cannot close.
+#[cfg(test)]
 pub fn legacy_scan_attempt(
     evidence_at: DateTime<Utc>,
     live_started: Option<DateTime<Utc>>,

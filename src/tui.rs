@@ -65,7 +65,6 @@ const TABS: [(Tab, &str); 7] = [
 
 /// An action waiting for `y`.
 enum Pending {
-    Kill(Vec<u32>, String),
     Remove {
         repo: String,
         path: String,
@@ -720,7 +719,7 @@ fn complete(app: &mut App, buf: &mut String, instance: &str) {
     }
 }
 
-const COMMANDS: [&str; 20] = [
+const COMMANDS: [&str; 19] = [
     "task",
     "dep",
     "block",
@@ -730,7 +729,6 @@ const COMMANDS: [&str; 20] = [
     "spawn",
     "handoff",
     "tell",
-    "kill",
     "resource",
     "self-update",
     "doctor",
@@ -843,28 +841,6 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
             };
             command(app, &line);
         }
-        (Tab::Findings, 'K') => {
-            let Some(f) = app.found.get(at) else {
-                return;
-            };
-            let pids = pids_of(f);
-            if pids.is_empty() || !matches!(f.kind, "hung" | "orphan") {
-                return app.say("only a hung or orphaned process finding may be killed here");
-            }
-            let host = f.subject.split_once(':').map_or("", |(h, _)| h);
-            if host != fleet.host() {
-                return app.say(format!("those run on {host}; kill them there"));
-            }
-            let mut args = vec!["kill".to_string()];
-            args.extend(pids.iter().map(u32::to_string));
-            app.mode = Mode::Confirm(
-                format!(
-                    "agent-fleet {}? (it checks again and may refuse)",
-                    args.join(" ")
-                ),
-                Pending::Run(args),
-            );
-        }
         (Tab::Resources, 'L') => command(app, "resource limit "),
         (Tab::Resources, 'U') => {
             let rule = app
@@ -928,28 +904,6 @@ async fn action(app: &mut App, c: char, fleet: &impl Fleet) {
                 Pending::Task(task, Box::new(body), verb, attempt),
             );
         }
-        (Tab::Worktrees, 'K') => {
-            let Some(key) = app.worktree_keys().get(at).cloned() else {
-                return;
-            };
-            let Some(p) = app.state.worktree_procs.get(&key) else {
-                return app.say("nothing runs there");
-            };
-            if p.procs.host != fleet.host() {
-                return app.say(format!("those run on {}; kill them there", p.procs.host));
-            }
-            let pids = p.procs.pids.clone();
-            let list: Vec<String> = pids.iter().map(u32::to_string).collect();
-            app.mode = Mode::Confirm(
-                format!(
-                    "kill {} ({}) in {}?",
-                    list.join(" "),
-                    p.procs.names.join(", "),
-                    home(&p.procs.path)
-                ),
-                Pending::Kill(pids, p.procs.path.clone()),
-            );
-        }
         (Tab::Worktrees, 'x') => {
             let Some(key) = app.worktree_keys().get(at).cloned() else {
                 return;
@@ -1006,11 +960,37 @@ fn command(app: &mut App, line: &str) {
     app.mode = Mode::Input(Input::Command, line.to_string());
 }
 
-/// The pids a hung or orphan finding says to kill (`… kill 12 34`).
-fn pids_of(f: &Finding) -> Vec<u32> {
-    f.detail.rsplit_once("kill ").map_or(vec![], |(_, t)| {
-        t.split_whitespace().map_while(|w| w.parse().ok()).collect()
-    })
+/// PIDs are read from structured state, never parsed from a suggested command.
+fn pids_of(state: &State, f: &Finding) -> Vec<u32> {
+    if let Some(hung) = state.hung.get(&f.subject) {
+        let mut pids = vec![hung.pid];
+        pids.extend(hung.pids.iter().copied().filter(|pid| *pid != hung.pid));
+        return pids;
+    }
+    if let Some(group) = state.worktree_procs.get(&f.subject) {
+        return group.procs.pids.clone();
+    }
+    f.subject
+        .split_once(':')
+        .and_then(|(host, pid)| {
+            pid.parse()
+                .ok()
+                .and_then(|pid| state.orphan(host, pid).map(|_| pid))
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Older doctor records can still contain a termination suggestion. Do not show it in V2.
+fn finding_detail(f: &Finding) -> &str {
+    if !matches!(f.kind, "hung" | "orphan" | "forgotten" | "hog") {
+        return &f.detail;
+    }
+    [" — kill:", ": kill ", "; kill:"]
+        .iter()
+        .filter_map(|marker| f.detail.find(marker))
+        .min()
+        .map_or(f.detail.as_str(), |end| &f.detail[..end])
 }
 
 /// `<repo>/.agent-fleet/hook`, when the repository ships one: it knows the stack, databases and
@@ -1033,56 +1013,6 @@ async fn act(fleet: &impl Fleet, pending: Pending) -> String {
             Ok(id) => format!("answered {}: {id}", short(&ask)),
             Err(e) => format!("answer failed: {e:#}"),
         },
-        Pending::Kill(pids, dir) => {
-            let host = fleet.host();
-            let (state, _) = match fleet.snapshot().await {
-                Ok(x) => x,
-                Err(e) => return format!("kill skipped: no proof state: {e:#}"),
-            };
-            let live = crate::scan::Procs::read();
-            let now = Utc::now();
-            let mut out = Vec::new();
-            for pid in pids {
-                // A pid may have been reused since the scan. Kill only a process whose own
-                // directory is deleted, inside `dir`, which is itself gone; never herdr or a
-                // pane's shell. When the same `<host>:<pid>` has an explicit proof record,
-                // that state machine is the permission even though this group record is the
-                // legacy cwd-backed proof; a live keep's cover vetoes either proof.
-                let started = live.0.get(&pid).and_then(|p| p.started);
-                let proof_permits =
-                    crate::doctor::legacy_proof_permits(&state, &host, pid, started, now);
-                let keep_covered = crate::scan::keep_covers(&state, &live, &host, pid, now);
-                let link = std::fs::read_link(format!("/proc/{pid}/cwd"))
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let comm =
-                    |p: u32| std::fs::read_to_string(format!("/proc/{p}/comm")).unwrap_or_default();
-                let ppid = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                    .ok()
-                    .and_then(|s| crate::scan::parse_stat(&s))
-                    .map_or(0, |(ppid, ..)| ppid);
-                let terminal = comm(pid).trim() == "herdr" || comm(ppid).trim() == "herdr";
-                let here = proof_permits
-                    && !keep_covered
-                    && !terminal
-                    && !Path::new(&dir).exists()
-                    && link
-                        .strip_suffix(" (deleted)")
-                        .is_some_and(|c| c == dir || c.starts_with(&format!("{dir}/")));
-                if !here {
-                    out.push(format!("{pid} skipped (no longer there)"));
-                    continue;
-                }
-                // SAFETY: kill only sends a signal.
-                let rc = unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-                out.push(if rc == 0 {
-                    format!("{pid} sent TERM")
-                } else {
-                    format!("{pid} failed")
-                });
-            }
-            out.join(", ")
-        }
         Pending::Remove { repo, path, branch } => match retire(&repo, &path).await {
             Ok(()) => {
                 let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
@@ -1163,23 +1093,12 @@ async fn focus(fleet: &impl Fleet, id: &str, host: &str, pane: Option<&str>) -> 
     if host != fleet.host() {
         return format!("{} runs on {host}", short(id));
     }
-    // A pane id is herdr's per session: another session's agent is not this socket's pane.
-    let session = id.strip_prefix("agent:").and_then(|r| r.split('/').nth(1));
-    if let (Some(s), Ok(here)) = (session, std::env::var("HERDR_SESSION"))
-        && s != here
-    {
-        return format!(
-            "{} runs in herdr session {s}; focus it from there",
-            short(id)
-        );
-    }
-    let (Some(pane), Some(sock)) = (pane, std::env::var_os("HERDR_SOCKET_PATH")) else {
-        return "focus works from inside the agent's herdr session".into();
-    };
-    let target = serde_json::json!({ "target": pane });
-    match crate::host::herdr_call(Path::new(&sock), "agent.focus", target).await {
-        Ok(_) => format!("focused {}", short(id)),
-        Err(e) => format!("focus failed: {e:#}"),
+    match pane {
+        Some(session) if session.starts_with("ses_") => {
+            format!("open {} in Rune: rune://session/{session}", short(id))
+        }
+        Some(_) => format!("{} has no OpenCode session ID", short(id)),
+        None => format!("{} has no recorded session", short(id)),
     }
 }
 
@@ -1348,11 +1267,11 @@ fn draw<F: Fleet>(f: &mut Frame, app: &App, fleets: &[F], now: DateTime<Utc>) {
             };
             let own = match tab {
                 Tab::Agents => "t Tell · f Focus · R Role · H Handoff · ",
-                Tab::Worktrees => "x Remove · K Kill · ",
+                Tab::Worktrees => "x Remove · ",
                 Tab::Tasks => {
                     "n New · a Assign · d Done · u Release · x Cancel · b Block · B Unblock · p/P Dep · "
                 }
-                Tab::Findings => "Enter Go to · K Kill · ",
+                Tab::Findings => "Enter Go to · ",
                 Tab::Resources => "L Limit · U Unlimit · ",
                 Tab::Asks => "a Answer · A Approve · ",
                 Tab::Hosts => "",
@@ -1808,7 +1727,7 @@ fn found(app: &App) -> View<'_> {
             Row::new(vec![
                 Cell::from(f.kind).fg(kind_color(f.kind)),
                 Cell::from(home(&f.subject)),
-                Cell::from(f.detail.clone()),
+                Cell::from(finding_detail(f).to_string()),
             ])
         })
         .collect();
@@ -1818,12 +1737,12 @@ fn found(app: &App) -> View<'_> {
                 format!("{} · {}", f.kind, home(&f.subject)),
                 Style::new().bold(),
             ),
-            Line::raw(f.detail.clone()),
+            Line::raw(finding_detail(f).to_string()),
         ];
         // What `agent-fleet proc` says of each pid the finding names; with no process
         // table, `None` start fails attempt-scoped verdicts closed.
         let host = f.subject.split_once(':').map_or("", |(h, _)| h);
-        for pid in pids_of(f) {
+        for pid in pids_of(&app.state, f) {
             let (verdict, why) = crate::watch::verdict_of(&app.state, host, pid, None, Utc::now());
             l.push(Line::styled(
                 format!(
@@ -2077,7 +1996,7 @@ fn finding_lines<'a>(app: &'a App, subject: &str) -> Vec<Line<'a>> {
         .into_iter()
         .map(|f| {
             Line::styled(
-                format!("{}: {}", f.kind, f.detail),
+                format!("{}: {}", f.kind, finding_detail(f)),
                 Style::new().fg(kind_color(f.kind)),
             )
         })
@@ -2093,20 +2012,17 @@ fn help(f: &mut Frame) {
         Line::raw("[ ]           the previous or next instance (tui --all); actions go to it"),
         Line::raw(""),
         Line::raw(
-            "Agents        t tell · f focus its herdr pane · R role · H handoff --to <profile>",
+            "Agents        t tell · f show its Rune session · R role · H handoff --to <profile>",
         ),
-        Line::raw("Worktrees     x remove one no agent works in (.agent-fleet/hook retire, else"),
-        Line::raw("                git worktree remove) · K kill the processes left in it"),
+        Line::raw("Worktrees     x remove one no agent works in"),
         Line::raw("Tasks         n new (task add) · a assign · d done · u release · x cancel"),
         Line::raw("              b block · B unblock · p dep add · P dep rm"),
-        Line::raw("Findings      Enter go to its subject · K kill a hung or orphaned process"),
+        Line::raw("Findings      Enter go to its subject; processes are diagnostic only"),
         Line::raw("Resources     L add a capacity rule · U remove the selected rule"),
         Line::raw("Asks          the board's Inbox: a answer · A approve"),
         Line::raw(""),
         Line::raw(":             any CLI command, run as `agent-fleet <command>` (Tab completes):"),
-        Line::raw(
-            "              task, dep, block, unblock, role, spawn, handoff, tell, kill, resource,",
-        ),
+        Line::raw("              task, dep, block, unblock, role, spawn, handoff, tell, resource,"),
         Line::raw("              self-update, doctor --apply, stats, ui, proc <pid>, ps …"),
         Line::raw(
             "S spawn (its dry run first) · c tell the coordinator · o the last command's output",
@@ -2173,6 +2089,7 @@ mod tests {
             s.roles.insert(
                 "agent:h/s/root".into(),
                 crate::state::Role {
+                    model_role: None,
                     level: crate::event::Level::RootCoordinator,
                     lead: None,
                     domain: None,
@@ -2491,6 +2408,7 @@ mod tests {
             ),
             ev(
                 Known::AgentRole(AgentRole {
+                    model_role: None,
                     agent: lead.into(),
                     level: Some(Level::RootCoordinator),
                     lead: None,
@@ -2599,7 +2517,6 @@ mod tests {
                 "'waits on CI'",
                 "block task:p/0 waits on CI".into(),
             ),
-            (Tab::Findings, 'K', "", "kill 30 31".into()),
             (
                 Tab::Resources,
                 'L',
@@ -2708,6 +2625,25 @@ mod tests {
         assert!(plan(w("hub")).is_err() && plan(vec![]).is_err());
     }
 
+    #[tokio::test]
+    async fn kill_shortcuts_do_not_signal_or_open_a_command() {
+        let fleet = Told(Default::default());
+        let mut app = App {
+            state: fleet_state(),
+            ..App::new()
+        };
+        app.found = findings(&app.state, Utc::now());
+        for tab in [Tab::Findings, Tab::Worktrees] {
+            app.tab = tab;
+            action(&mut app, 'K', &fleet).await;
+            assert!(matches!(app.mode, Mode::Normal));
+            assert!(app.jobs.is_empty());
+        }
+        let finding = app.found.iter().find(|f| f.subject == "h:30").unwrap();
+        assert_eq!(pids_of(&app.state, finding), vec![30, 31]);
+        assert!(!finding_detail(finding).contains("kill"));
+    }
+
     #[test]
     fn a_command_runs_in_the_background_and_its_last_line_is_the_outcome() {
         let fleet = Told(Default::default());
@@ -2732,9 +2668,9 @@ mod tests {
         finished(
             &mut app,
             Done {
-                args: w2("kill 30"),
+                args: w2("task done t"),
                 ok: false,
-                out: "agent-fleet kill: REFUSED not yours\nError: killed nothing\n".into(),
+                out: "task done: REFUSED not yours\nError: assignment changed\n".into(),
                 then: None,
                 on: None,
                 at: 0,

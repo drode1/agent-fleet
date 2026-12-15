@@ -505,7 +505,7 @@ fn b64(s: &str) -> Option<Vec<u8>> {
 /// limits it is fed are stored for the host to publish; a wrapped command gets the same stdin
 /// and its stdout passes through. A status line must never break: every error is swallowed.
 /// When `context_window.used_percentage` is at the context-full mark and the process sits in
-/// a herdr pane, it also writes an `agent.signal` `context_full`, once per session.
+/// a managed OpenCode session, it also writes an `agent.signal` `context_full`, once per session.
 /// `paths` absent (the instance directory could not be made) only mutes the signal write —
 /// the limits file and the wrapped command still run.
 pub async fn statusline(
@@ -535,15 +535,6 @@ async fn statusline_input(
     }
     if let (Ok(v), Some(paths)) = (serde_json::from_slice::<Value>(input), paths) {
         crate::signal::context_full(paths, hub, token_file, project, host, &v).await;
-        // The host's rotation trigger reads the context size off this file rather than asking
-        // claude, so every run drops it — one local socket lookup, capped like every hook write.
-        if crate::rotate::context_tokens(&v).is_some()
-            && let Ok(Some((agent, _))) =
-                tokio::time::timeout(std::time::Duration::from_secs(1), crate::signal::who(host))
-                    .await
-        {
-            crate::rotate::store_context(&paths.dir, &agent, &v);
-        }
     }
     let Some((prog, args)) = cmd.split_first() else {
         return;

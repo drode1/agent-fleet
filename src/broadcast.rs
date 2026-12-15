@@ -416,6 +416,7 @@ mod tests {
         s.roles.insert(
             id.into(),
             Role {
+                model_role: None,
                 level,
                 lead: lead.map(Into::into),
                 domain: None,

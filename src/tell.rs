@@ -5,7 +5,6 @@
 use chrono::{DateTime, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 
 use crate::event::MsgDelivered;
 use crate::state::Msg;
@@ -182,11 +181,14 @@ impl Mail {
 }
 
 /// Which recipient a ring attempt was made against: the agent and its program's session
-/// (`agent_session`; empty if herdr gives none). An attempt on another key is an older one.
+/// (`agent_session`; empty for legacy senders). An attempt on another key is an older one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Key {
     pub to: String,
     pub session: String,
+    /// The hub's agent.up ID. Missing in legacy intents and therefore never assumed different.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<String>,
     /// How many times the agent left its pane or changed session while this host ran. Not saved:
     /// a restarted host counts from zero again.
     #[serde(skip)]
@@ -194,7 +196,7 @@ pub struct Key {
 }
 
 impl Key {
-    /// Whether an attempt on `other` is this one. An unknown session (herdr has not said yet)
+    /// Whether an attempt on `other` is this one. An unknown session (not yet observed)
     /// matches any: resetting on it would type a ring twice.
     pub fn same(&self, other: &Key) -> bool {
         self.to == other.to
@@ -202,6 +204,9 @@ impl Key {
             && (self.session == other.session
                 || self.session.is_empty()
                 || other.session.is_empty())
+            && (self.generation == other.generation
+                || self.generation.is_none()
+                || other.generation.is_none())
     }
 }
 
@@ -211,17 +216,10 @@ impl Key {
 pub enum Delivery {
     #[default]
     Pending,
-    /// The recipient cannot be typed into (blocked, a dialog): said once.
-    Waiting,
-    /// In the pane's mailbox, for `hook mail` to take.
-    Mailed {
-        key: Key,
-        cycle: Option<u32>,
-        file: PathBuf,
-        at: DateTime<Utc>,
-    },
     /// Typed into a busy pane and not seen there: never typed into this session again.
     Unseen { key: Key, cycle: Option<u32> },
+    /// A definite rejection, waiting before a safe retry.
+    Retry { key: Key, cycle: Option<u32> },
     /// It reached the recipient. `ring` is the `msg.delivered` owed until the fold shows it;
     /// `written`: when it was last written.
     Delivered {
@@ -236,27 +234,18 @@ pub enum Delivery {
 
 #[derive(Debug, Clone)]
 pub enum Move {
-    Block,
-    Post {
-        key: Key,
-        cycle: Option<u32>,
-        file: PathBuf,
-        at: DateTime<Utc>,
-    },
     Unsee {
         key: Key,
         cycle: Option<u32>,
     },
-    /// Typed and seen to start a turn, taken from the mailbox, or found on the screen.
+    /// The server definitely did not accept the input.
+    Rejected,
+    /// OpenCode confirmed delivery for this attempt.
     Deliver {
         key: Key,
         cycle: Option<u32>,
         ring: MsgDelivered,
     },
-    /// The mailbox file taken back untouched.
-    TakeBack,
-    /// herdr refused the typing an `Unsee` was written ahead of.
-    Untyped,
     /// This pass resolves the tell to `key` and `cycle`: an attempt on others starts over.
     Aim {
         key: Key,
@@ -273,33 +262,22 @@ pub fn next_delivery(state: &Delivery, event: &Move) -> Option<Delivery> {
     use Delivery as S;
     use Move as E;
     Some(match (state, event.clone()) {
-        (S::Pending, E::Block) => S::Waiting,
-        (
-            S::Pending | S::Waiting,
-            E::Post {
-                key,
-                cycle,
-                file,
-                at,
-            },
-        ) => S::Mailed {
-            key,
-            cycle,
-            file,
-            at,
+        (S::Pending, E::Unsee { key, cycle }) => S::Unseen { key, cycle },
+        (S::Retry { key: k, cycle: c }, E::Unsee { key, cycle }) if k.same(&key) && *c == cycle => {
+            S::Unseen { key, cycle }
+        }
+        (S::Unseen { key, cycle }, E::Rejected) => S::Retry {
+            key: key.clone(),
+            cycle: *cycle,
         },
-        (S::Pending | S::Waiting, E::Unsee { key, cycle }) => S::Unseen { key, cycle },
-        (S::Pending | S::Waiting, E::Deliver { key, cycle, ring }) => S::Delivered {
+        (S::Pending, E::Deliver { key, cycle, ring }) => S::Delivered {
             key,
             cycle,
             ring,
             written: None,
         },
         (
-            S::Unseen { key: k, cycle: c }
-            | S::Mailed {
-                key: k, cycle: c, ..
-            },
+            S::Unseen { key: k, cycle: c } | S::Retry { key: k, cycle: c },
             E::Deliver { key, cycle, ring },
         ) if k.same(&key) && *c == cycle => S::Delivered {
             key,
@@ -307,39 +285,34 @@ pub fn next_delivery(state: &Delivery, event: &Move) -> Option<Delivery> {
             ring,
             written: None,
         },
-        (S::Mailed { .. }, E::TakeBack) => S::Pending,
         (
-            S::Mailed {
-                key: k, cycle: c, ..
-            }
-            | S::Unseen { key: k, cycle: c }
+            S::Unseen { key: k, cycle: c }
+            | S::Retry { key: k, cycle: c }
             | S::Delivered {
                 key: k, cycle: c, ..
             },
             E::Aim { key, cycle },
         ) if !k.same(&key) || *c != cycle => S::Pending,
-        // herdr has said the session since: the attempt is that session's from now on.
+        // the session ID is now known: the attempt is that session's from now on.
         (
-            S::Mailed {
-                key: k, cycle: c, ..
-            }
-            | S::Unseen { key: k, cycle: c }
+            S::Unseen { key: k, cycle: c }
+            | S::Retry { key: k, cycle: c }
             | S::Delivered {
                 key: k, cycle: c, ..
             },
             E::Aim { key, cycle },
         ) if k.same(&key) && *c == cycle && k.session.is_empty() && !key.session.is_empty() => {
             let mut next = state.clone();
-            if let S::Mailed { key: k, .. }
-            | S::Unseen { key: k, .. }
+            if let S::Unseen { key: k, .. }
+            | S::Retry { key: k, .. }
             | S::Delivered { key: k, .. } = &mut next
             {
+                let generation = k.generation.clone();
                 *k = key;
+                k.generation = generation;
             }
             next
         }
-        // The ring was not typed after all.
-        (S::Unseen { .. }, E::Untyped) => S::Pending,
         (
             S::Delivered {
                 key, cycle, ring, ..
@@ -429,6 +402,7 @@ mod tests {
         let key = |s: &str| Key {
             to: "a".into(),
             session: s.into(),
+            generation: None,
             life: 0,
         };
         let ring = MsgDelivered {
@@ -438,12 +412,6 @@ mod tests {
             attempts: Some(1),
             ack: true,
             session: None,
-        };
-        let post = Move::Post {
-            key: key("1"),
-            cycle: None,
-            file: "f".into(),
-            at: at(1),
         };
         let unsee = Move::Unsee {
             key: key("1"),
@@ -456,34 +424,27 @@ mod tests {
         };
         let aim = |s, cycle| Move::Aim { key: key(s), cycle };
         let now = std::time::Instant::now();
-        let mailed = next_delivery(&S::Pending, &post).unwrap();
         let unseen = next_delivery(&S::Pending, &unsee).unwrap();
         let delivered = next_delivery(&S::Pending, &deliver("1")).unwrap();
         let events = [
-            Move::Block,        // 0
-            post,               // 1
-            unsee,              // 2
-            deliver("1"),       // 3
-            deliver("2"),       // 4: another session's
-            Move::TakeBack,     // 5
-            aim("1", None),     // 6: the same attempt
-            aim("2", None),     // 7
-            aim("1", Some(1)),  // 8
-            Move::Written(now), // 9
-            Move::Hand,         // 10
-            Move::Untyped,      // 11
+            unsee,              // 0
+            deliver("1"),       // 1
+            deliver("2"),       // 2: another session's
+            aim("1", None),     // 3: the same attempt
+            aim("2", None),     // 4
+            aim("1", Some(1)),  // 5
+            Move::Written(now), // 6
+            Move::Hand,         // 7
         ];
         let legal = [
-            (S::Pending, vec![0, 1, 2, 3, 4, 10]),
-            (S::Waiting, vec![1, 2, 3, 4, 10]),
-            (mailed, vec![3, 5, 7, 8, 10]),
-            (unseen, vec![3, 7, 8, 10, 11]),
-            (delivered, vec![7, 8, 9, 10]),
+            (S::Pending, vec![0, 1, 2, 7]),
+            (unseen, vec![1, 4, 5, 7]),
+            (delivered, vec![4, 5, 6, 7]),
             (S::Handed, vec![]),
         ];
-        // A session herdr has not said yet is not a new attempt.
-        assert!(next_delivery(&legal[3].0, &aim("", None)).is_none());
-        // An attempt made before herdr said the session takes the first one said, and only that.
+        // An unknown session ID is not a new attempt.
+        assert!(next_delivery(&legal[1].0, &aim("", None)).is_none());
+        // An attempt made before the session ID was known takes the first observed ID, and only that.
         let early = next_delivery(
             &S::Pending,
             &Move::Unsee {

@@ -708,13 +708,13 @@ pub fn stats(v: &serde_json::Value) -> anyhow::Result<String> {
         if let Some(s) = &h.last {
             let _ = write!(
                 o,
-                "  up {}  rss {}  cpu {}  rings {} (failed {})  herdr errors {}  write failures {}  spooled {}",
+                "  up {}  rss {}  cpu {}  rings {} (failed {})  OpenCode errors {}  write failures {}  spooled {}",
                 dur(s.uptime_s * 1000),
                 mb(s.max_rss_kb),
                 dur(s.cpu_ms),
                 s.rings,
                 s.ring_failures,
-                s.herdr_errors,
+                s.opencode_errors,
                 s.write_failures,
                 s.spooled
             );
@@ -829,6 +829,7 @@ mod tests {
             );
         }
         let role = |level, lead: Option<&str>| Role {
+            model_role: None,
             level,
             lead: lead.map(str::to_string),
             domain: None,
@@ -946,6 +947,7 @@ mod tests {
             },
         );
         let mk = |level, lead: Option<&str>, domain: Option<&str>| Role {
+            model_role: None,
             level,
             lead: lead.map(str::to_string),
             domain: domain.map(str::to_string),

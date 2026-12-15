@@ -10,8 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::event::AgentState;
 use crate::state::{Agent, State, Usage};
 
-/// How long an agent is down before it counts as gone: until then it may be back (a herdr
-/// restart, a pane at its shell).
+/// Grace period for an agent to return after a host or session restart.
 const DOWN_FOR: chrono::Duration = crate::tree::DEAD_AFTER;
 
 /// How long an away agent is remembered.
@@ -157,9 +156,9 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
             if older(session, last) {
                 return None;
             }
-            // A re-up (host or herdr restart) keeps what the entry already knows.
+            // A re-up after reconnecting keeps what the entry already knows.
             let working = *state == AgentState::Working;
-            // One life: the same program in the same pane. A retire is asked of a life (#507).
+            // One life: the same program in the same session. A retire is asked of a life (#507).
             let life = old
                 .filter(|a| {
                     a.pane.as_deref() == *pane && (kind.is_none() || a.kind.as_deref() == *kind)
@@ -231,7 +230,7 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
 #[serde(from = "Wire", into = "Wire")]
 pub struct Agents(BTreeMap<String, Presence>);
 
-// What `/state` shows: three maps, as before presence was one value.
+// Keep the ended generation across /state so cleanup can verify the exact down.
 #[derive(Default, Serialize, Deserialize, JsonSchema)]
 pub struct Wire {
     agents: BTreeMap<String, Agent>,
@@ -239,6 +238,8 @@ pub struct Wire {
     /// the coordinator `GONE_AFTER` later, never on a listing flap.
     #[serde(default)]
     gone: BTreeMap<String, DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    ended_sessions: BTreeMap<String, String>,
     /// When each agent last left its pane without the pane closing (`agent.down` "agent left the
     /// pane"): it is about to come back, so its spawn record outlives the usual 24 h meanwhile.
     #[serde(default)]
@@ -246,14 +247,14 @@ pub struct Wire {
 }
 
 impl From<Wire> for Agents {
-    fn from(w: Wire) -> Self {
+    fn from(mut w: Wire) -> Self {
         let mut map = BTreeMap::new();
         for (id, since) in w.gone {
             let away = Presence::Away {
                 since,
                 left: w.left_pane.get(&id).copied(),
                 // An older `/state` names no ended session: nothing is refused against it.
-                last_session: String::new(),
+                last_session: w.ended_sessions.remove(&id).unwrap_or_default(),
             };
             map.insert(id, away);
         }
@@ -273,7 +274,14 @@ impl From<Agents> for Wire {
                 Presence::Up(a) => {
                     w.agents.insert(id, a);
                 }
-                Presence::Away { since, left, .. } => {
+                Presence::Away {
+                    since,
+                    left,
+                    last_session,
+                } => {
+                    if !last_session.is_empty() {
+                        w.ended_sessions.insert(id.clone(), last_session);
+                    }
                     if let Some(at) = left {
                         w.left_pane.insert(id.clone(), at);
                     }

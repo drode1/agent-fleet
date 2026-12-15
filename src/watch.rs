@@ -1,6 +1,6 @@
 //! The watch tick: every process an agent started, classified `working`, `waiting`, `hung` or
 //! `orphan`. One classifier, pure: the host feeds it a process table each tick and what it
-//! read off the machine. The host logs `hung` as `proc.hung`; doctor, `kill` and
+//! read off the machine. The host logs `hung` as `proc.hung`; doctor and
 //! `agent-fleet proc` read that, the host's `proc.orphaned` proofs and the lock queues.
 
 use std::collections::{HashMap, HashSet};
@@ -1085,42 +1085,6 @@ pub fn notice_recipients(
     }
 }
 
-/// The pids of a hung report that `agent-fleet kill` would accept from anyone: `Err(why kill
-/// refuses)` when the top itself is an agent, a pane, a multiplexer or above one (a report
-/// nobody can act on is a false alarm), else `pids` without the protected ones.
-fn killable_pids(procs: &Procs, top: u32, pids: &[u32]) -> Result<Vec<u32>, String> {
-    let t: crate::kill::Table = procs
-        .0
-        .iter()
-        .map(|(&p, x)| {
-            let proc = crate::kill::Proc {
-                ppid: x.ppid,
-                name: x.name.clone(),
-                args: x.args.clone(),
-                service: x.service.clone(),
-            };
-            (p, proc)
-        })
-        .collect();
-    let ok = |p: u32| crate::kill::never_killable(&t, p).is_none();
-    match crate::kill::never_killable(&t, top) {
-        Some(why) => Err(why),
-        None => Ok(pids.iter().copied().filter(|&p| ok(p)).collect()),
-    }
-}
-/// An orphan notice's last words: a kill line only `agent-fleet kill` accepts, by the same
-/// protection rule (#302); else why it will not.
-fn orphan_kill(procs: &Procs, top: u32, pids: &[u32]) -> String {
-    match killable_pids(procs, top, pids) {
-        Ok(ok) if !ok.is_empty() => {
-            let list: Vec<String> = ok.iter().map(u32::to_string).collect();
-            format!("kill: agent-fleet kill {}", list.join(" "))
-        }
-        Ok(_) => "agent-fleet kill accepts none of its pids".to_string(),
-        Err(why) => format!("agent-fleet kill refuses it: {why}"),
-    }
-}
-
 /// Each process matching `is` whose parent does not, with it and the matching ones under it.
 /// Tops of one agent in one process group (a pipeline) are one: the lowest pid's.
 pub fn tops(
@@ -1257,128 +1221,6 @@ async fn machine(pids: &[u32]) -> Option<(Tcp, HashMap<u32, DateTime<Utc>>)> {
         })
         .collect();
     Some((tcp, output_at))
-}
-
-// ---------- `kill`'s own check of a hung report ----------
-
-/// How long `kill` samples the CPU of a process a hung report names. The watch's line is 1% CPU;
-/// over 5 s that is 50 ms, several clock ticks on Linux and centiseconds on macOS, so one tick
-/// of noise does not decide it, and 5 s is still short to wait for at a prompt. Output files and
-/// start times look back over the whole hung window, not just the sample.
-pub const CONFIRM: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// What `kill` reads off the machine to check a hung report itself: a report is only a claim,
-/// and any process that can read the host's token file can post one.
-#[derive(Debug)]
-pub struct Sample {
-    pub before: Procs,
-    pub now: Procs,
-    /// Milliseconds from `before` to `now`.
-    pub ms: u64,
-    pub at: DateTime<Utc>,
-    /// Listeners and connections, the output files of the sampled trees, and the lock waiters.
-    pub seen: Seen,
-}
-
-impl Sample {
-    /// Two process tables `CONFIRM` apart, then the watch's `lsof` reads over `pids`' trees.
-    pub async fn take(
-        pids: &[u32],
-        waiting: HashMap<u32, (String, DateTime<Utc>)>,
-        ios: bool,
-    ) -> Self {
-        let before = Procs::read();
-        let start = std::time::Instant::now();
-        tokio::time::sleep(CONFIRM).await;
-        let now = Procs::read();
-        let ms = start.elapsed().as_millis().max(1) as u64;
-        let trees: Vec<u32> = pids.iter().flat_map(|&p| now.tree(p)).collect();
-        let mut seen = Seen {
-            waiting,
-            ios,
-            simulators: booted().await,
-            ..Seen::default()
-        };
-        if let Some(((listening, connected), output_at)) = machine(&trees).await {
-            (seen.listening, seen.connected) = (listening, connected);
-            seen.output_at = Some(output_at);
-        }
-        Sample {
-            before,
-            now,
-            ms,
-            at: Utc::now(),
-            seen,
-        }
-    }
-
-    /// Why this sample contradicts a report that `pid` has hung since `since`, if it does. By
-    /// the watch's own rules: `pid` is still the process that hung, and one the watch reports
-    /// at all (not an MCP server, not the agent's own child); nothing in its tree works
-    /// (`Tick::works`), waits on a fleet lock, listens, or started or wrote output within the
-    /// hung window (the watch would not have reported it); and nothing in `command`, the tool
-    /// shell an agent runs it in (`None`: no agent above it), holds a TCP connection (a pipeline
-    /// is one network wait). No `lsof` answer shows nothing idle.
-    pub fn contradicts(
-        &self,
-        pid: u32,
-        since: DateTime<Utc>,
-        command: Option<u32>,
-    ) -> Option<String> {
-        let Some(p) = self.now.0.get(&pid) else {
-            return Some(format!("pid {pid} is gone"));
-        };
-        if p.started.is_none_or(|s| s > since) {
-            return Some(format!(
-                "pid {pid} ({}) started after the report: it is not the process that hung",
-                p.name
-            ));
-        }
-        if command == Some(pid) || is_mcp(p) {
-            return Some(format!(
-                "pid {pid} ({}) is an agent's own child or an MCP server, which the watch never reports",
-                p.name
-            ));
-        }
-        if self.seen.output_at.is_none() {
-            return Some("lsof gave no answer, so nothing shows it idle".into());
-        }
-        let then = self.at - Duration::from_std(EVERY * HUNG_TICKS).unwrap_or(MIN_AGE);
-        let none = HashMap::new();
-        let t = Tick::new(
-            &self.now,
-            &self.before,
-            then,
-            self.at,
-            self.ms,
-            &self.seen,
-            &none,
-        );
-        let busy = |q: u32| {
-            if let Some((on, _)) = self.seen.waiting.get(&q) {
-                Some(format!("waits on the {on} lock"))
-            } else if self.seen.listening.contains(&q) {
-                Some("listens on a TCP port".into())
-            } else if let Some(s) = self.now.0[&q].started.filter(|s| *s > then) {
-                Some(format!("started {} ago", crate::ui::ago(self.at, s)))
-            } else {
-                t.works(q)
-            }
-        };
-        let name = |q: u32| self.now.0.get(&q).map_or("?", |x| x.name.as_str());
-        self.now
-            .tree(command.unwrap_or(pid))
-            .into_iter()
-            .find(|q| self.seen.connected.contains(q))
-            .map(|q| (q, "holds a TCP connection".to_string()))
-            .or_else(|| {
-                self.now
-                    .tree(pid)
-                    .into_iter()
-                    .find_map(|q| busy(q).map(|why| (q, why)))
-            })
-            .map(|(q, why)| format!("pid {q} ({}) {why}", name(q)))
-    }
 }
 
 /// Parse `simctl list devices booted`: runtime headings (`-- iOS 18.2 --`) followed by
@@ -1623,6 +1465,13 @@ fn detached_seen(
     procs: &Procs,
     env: &(impl Fn(u32) -> Option<crate::scan::Marks> + Send + Sync),
 ) -> Vec<(String, u32)> {
+    // A legacy terminal marker cannot identify an OpenCode session's process tree.
+    let session_marks = |pid| {
+        env(pid).map(|mut marks| {
+            marks.pane = None;
+            marks
+        })
+    };
     let mut out: Vec<(String, u32)> = s
         .detached
         .values()
@@ -1632,7 +1481,10 @@ fn detached_seen(
                 .0
                 .get(&d.pid)
                 .is_some_and(|p| p.started == Some(d.started))
-                && env(d.pid).as_ref().and_then(|m| m.agent.as_deref()) == Some(d.agent.as_str())
+                && session_marks(d.pid)
+                    .as_ref()
+                    .and_then(|m| m.agent.as_deref())
+                    == Some(d.agent.as_str())
         })
         .map(|d| (d.agent.clone(), d.pid))
         .collect();
@@ -1643,7 +1495,7 @@ fn detached_seen(
         .filter(|a| !a.in_place)
         .filter_map(|a| a.worktree.map(|w| (crate::scan::real(&w), a.agent)))
         .collect();
-    let attrib = crate::scan::Attrib::of(s, me, procs, trees, env);
+    let attrib = crate::scan::Attrib::of(s, me, procs, trees, session_marks);
     let recorded: HashSet<u32> = out.iter().map(|(_, p)| *p).collect();
     for (pid, agent) in crate::scan::live_signaled_roots(procs, &attrib, &up) {
         if !recorded.contains(&pid) {
@@ -1664,7 +1516,6 @@ fn scan_proof_attempt_live(procs: &Procs, o: &crate::state::Orphan) -> bool {
 }
 
 async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
-    let shells = host.pane_shells().await?;
     let procs = Procs::read();
     if procs.0.is_empty() {
         anyhow::bail!("no process table");
@@ -1672,19 +1523,13 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
     let view = host.view()?;
     let s = &view.state;
     let me = host.cfg.host.clone();
-    let walked: HashSet<String> = shells.iter().map(|(a, _)| a.clone()).collect();
+    // OpenCode does not expose a per-session shell PID. Only verified detached jobs
+    // can be walked; a missing mapping is never evidence that a session stopped.
     let mut seen = Seen {
         ios: host.cfg.ios(),
         simulators: booted().await,
         ..Seen::default()
     };
-    for (agent, shell) in &shells {
-        for (&pid, p) in &procs.0 {
-            if p.ppid == *shell {
-                seen.agents.push((agent.clone(), pid));
-            }
-        }
-    }
     let mut holders: HashMap<u32, String> = HashMap::new();
     for (name, dir) in &host.cfg.locks {
         let l = crate::scan::read_lock(dir);
@@ -1727,6 +1572,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         seen.orphans.insert(o.pid, (o.why.clone(), agent));
     }
     seen.detached = detached_seen(s, &me, &procs, &crate::scan::env_mark);
+    let walked: HashSet<String> = seen.detached.iter().map(|(a, _)| a.clone()).collect();
     let pids: Vec<u32> = seen
         .agents
         .iter()
@@ -1768,17 +1614,6 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         let Verdict::Hung(e) = &c.verdict else {
             continue;
         };
-        // Only a report its own `kill` line can act on: never an agent, a pane, or above one.
-        let pids = match killable_pids(procs, *top, pids) {
-            Ok(p) => p,
-            Err(why) => {
-                eprintln!(
-                    "agent-fleet host: pid {top} looks hung but kill would refuse it, not reported: {why}"
-                );
-                continue;
-            }
-        };
-        let pids = &pids;
         let key = format!("{me}:{top}");
         let mut evidence = e.text(mins);
         if let Some((_, r)) = holders
@@ -1798,8 +1633,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             up(*top),
             now,
         );
-        // Every tick it is confirmed: `checked` keeps it kill proof. Its kill line only works
-        // once the report is in the log.
+        // Publish each confirmed observation before notifying its owner and lead.
         let ok = host
             .publish(host.presence(Known::ProcessHung(n.record)))
             .await;
@@ -1820,13 +1654,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
         )
         .await;
     }
-    // A top that is no longer reportable (see `killable_pids`) stops standing, so its old record clears.
-    let reportable: Vec<(u32, Vec<u32>)> = hung
-        .iter()
-        .filter(|(t, p)| killable_pids(procs, *t, p).is_ok())
-        .cloned()
-        .collect();
-    for key in to_clear(s, &me, &v, procs, &reportable, &walked, now) {
+    for key in to_clear(s, &me, &v, procs, &hung, &walked, now) {
         let pid = s.hung[&key].pid;
         host.publish(host.presence(Known::ProcessHung(ProcessHung {
             host: me.clone(),
@@ -1844,17 +1672,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
     }
     // Orphans: one tell per topmost orphan.
     let orphans = tops(&v, procs, |v| matches!(v, Verdict::Orphan { .. }));
-    let lock_dead = orphans.iter().any(|(t, _)| {
-        of(*t).is_some_and(
-            |c| matches!(&c.verdict, Verdict::Orphan { why } if why.contains("lock owner dead")),
-        )
-    });
-    let devices: Vec<String> = if lock_dead && seen.ios {
-        seen.simulators.iter().map(|d| d.id.clone()).collect()
-    } else {
-        Vec::new()
-    };
-    for (top, pids) in orphans {
+    for (top, _) in orphans {
         let Some(c) = of(top) else { continue };
         let Verdict::Orphan { why } = &c.verdict else {
             continue;
@@ -1864,27 +1682,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             continue;
         };
         let (cmd, age) = up(top);
-        // A stray in a live agent's tree is that agent's business: never a kill hint —
-        // the notice asks its owner (#449). True orphans get the kill line.
-        let report_only = s
-            .proof(&me, top)
-            .is_some_and(crate::state::ProcProof::report_only);
-        let kill = if report_only {
-            c.agent.as_deref().map_or_else(
-                || "a live agent's tree holds it".to_string(),
-                |a| format!("ask {}", crate::spawn::short(a)),
-            )
-        } else {
-            orphan_kill(procs, top, &pids)
-        };
-        let mut text = format!("{cmd} (pid {top}{age}) is an orphan: {why} — {kill}");
-        if why.contains("lock owner dead") && !devices.is_empty() {
-            let d = devices.join(" ");
-            text += &format!(
-                "; simulators booted on this host, which may keep its holder alive: {d} — \
-                 if they are this run's, release: xcrun simctl shutdown <udids>"
-            );
-        }
+        let text = orphan_notice(&cmd, top, &age, why, c.agent.as_deref());
         // Dated from the process's own start, not the record's: a proof that drops for one
         // scan and comes back gets a new record `since`, yet it is the same notice (#307).
         // Only a new proof (`why`) for the same process is news again.
@@ -1948,7 +1746,7 @@ struct HungNotice {
     text: String,
 }
 
-/// The `HUNG` report and tell for `top` (hung, with the killable `pids`) at `now`; `cmd_age` is
+/// The diagnostic `HUNG` report and tell for `top` and its `pids` at `now`; `cmd_age` is
 /// its command and uptime as the tell shows them.
 #[allow(clippy::too_many_arguments)]
 fn hung_notice(
@@ -1968,11 +1766,8 @@ fn hung_notice(
         .get(&format!("{me}:{top}"))
         .filter(|k| k.started == p.started);
     let first_seen = known.and_then(|k| k.since).unwrap_or(now);
-    let list: Vec<String> = pids.iter().map(u32::to_string).collect();
-    let text = format!(
-        "{cmd} (pid {top}{age}) is hung: {evidence} — kill: agent-fleet kill {}",
-        list.join(" ")
-    );
+    let text =
+        format!("{cmd} (pid {top}{age}) may be hung: {evidence} — inspect; no process was stopped");
     HungNotice {
         record: ProcessHung {
             host: me.to_string(),
@@ -1990,6 +1785,15 @@ fn hung_notice(
         since: episode(procs, top, first_seen),
         text,
     }
+}
+
+/// Report an orphan without suggesting a process signal.
+fn orphan_notice(cmd: &str, pid: u32, age: &str, why: &str, agent: Option<&str>) -> String {
+    let next = agent.map_or_else(
+        || "inspect ownership".to_string(),
+        |a| format!("ask {}", crate::spawn::short(a)),
+    );
+    format!("{cmd} (pid {pid}{age}) is an orphan: {why} — {next}; no process was stopped")
 }
 
 /// When a process notice's episode began: the process's own start, so one process is told once
@@ -2178,7 +1982,7 @@ mod tests {
                     files: Vec::new(),
                     last_commit: since,
                     in_main: false,
-                    herdr: true,
+                    fleet_managed: true,
                 },
                 since,
                 orphaned: None,
@@ -2416,6 +2220,7 @@ mod tests {
             )
             .with_answer_for_test(
                 Some(crate::event::SpawnResult {
+                    detail: None,
                     agent: "agent:h/s/r-1".into(),
                     ok: true,
                     pane: None,
@@ -2434,7 +2239,7 @@ mod tests {
             (50, 1, "gpg-agent", "gpg-agent --daemon", 0, 60),
             (60, 1, "sccache", "sccache", 0, 60),
         ]);
-        for (pid, cwd) in [(50u32, "/var/lib/daemon"), (60u32, "/repo/wt-1")] {
+        for (pid, cwd) in [(50u32, "/repo/wt-1"), (60u32, "/repo/wt-1")] {
             let p = procs.0.get_mut(&pid).unwrap();
             p.cwd = Some(cwd.into());
         }
@@ -2490,7 +2295,7 @@ mod tests {
                 ("agent:h/s/r-1".to_string(), 60)
             ],
             "verified record + job-marked root in the agent's tree; never the env-stale \
-             record or the pane-marked daemon out of the agent's trees"
+             record or a pane-marked daemon even inside the agent's tree"
         );
     }
 
@@ -3700,46 +3505,11 @@ mod tests {
     }
 
     #[test]
-    fn an_orphan_kill_line_names_only_what_kill_accepts() {
-        // #302: an agent's throwaway host under `timeout`, reparented to init once the agent's
-        // shell exited (what makes it an orphan), is killable as a stray host.
-        let stray = tree(&[
-            (
-                60,
-                1,
-                "timeout",
-                "timeout 20m target/debug/agent-fleet host",
-                0,
-                20,
-            ),
-            (
-                61,
-                60,
-                "agent-fleet",
-                "target/debug/agent-fleet host --repo o/r=/w",
-                0,
-                20,
-            ),
-        ]);
-        assert_eq!(
-            orphan_kill(&stray, 60, &[60, 61]),
-            "kill: agent-fleet kill 60 61"
-        );
-        // Above any other fleet command, kill refuses: no kill line that will be refused.
-        let merge = tree(&[
-            (
-                60,
-                1,
-                "timeout",
-                "timeout 20m agent-fleet merge o/r#7 abc",
-                0,
-                20,
-            ),
-            (61, 60, "agent-fleet", "agent-fleet merge o/r#7 abc", 0, 20),
-        ]);
-        let said = orphan_kill(&merge, 60, &[60, 61]);
-        assert!(said.starts_with("agent-fleet kill refuses it: "), "{said}");
-        assert!(!said.contains("kill: agent-fleet kill"), "{said}");
+    fn orphan_notices_are_diagnostic_and_name_the_owner_when_known() {
+        let owned = orphan_notice("worker", 30, ", up 1h", "reparented", Some("agent:h/s/a"));
+        assert!(owned.contains("ask a") && owned.contains("no process was stopped"));
+        let unknown = orphan_notice("worker", 30, "", "unknown owner", None);
+        assert!(unknown.contains("inspect ownership") && !unknown.contains("kill"));
     }
 
     #[test]
@@ -4431,6 +4201,7 @@ mod tests {
             s.roles.insert(
                 id.into(),
                 crate::state::Role {
+                    model_role: None,
                     level,
                     lead: lead.map(str::to_string),
                     domain: None,
@@ -4534,7 +4305,12 @@ mod tests {
         assert_eq!(n.record.since, Some(at(0)), "the record is dated from now");
         assert!(!n.known);
         assert_eq!(n.since, started, "the tell from the process's start");
-        assert!(n.text.contains("kill: agent-fleet kill 30"), "{}", n.text);
+        assert!(
+            n.text.contains("inspect; no process was stopped"),
+            "{}",
+            n.text
+        );
+        assert!(!n.text.contains("kill"), "{}", n.text);
         assert!(untold(&log, lead(), "HUNG", "h:30", n.since, None).is_empty());
         assert_eq!(
             untold(&log, lead(), "HUNG", "h:30", at(0), None),
@@ -4758,7 +4534,7 @@ mod tests {
                     files: Vec::new(),
                     last_commit: at(-60),
                     in_main: true,
-                    herdr: false,
+                    fleet_managed: false,
                 },
                 since: at(-60),
                 orphaned: None,
@@ -4981,188 +4757,6 @@ mod tests {
         );
         let tcp = "p5\nTST=LISTEN\nTQR=0\nTST=ESTABLISHED\np7\nTST=ESTABLISHED\np9\nf3\n";
         assert_eq!(parse_lsof_tcp(tcp), ([5, 9].into(), [5, 7].into()));
-    }
-
-    /// `kill`'s 5 s sample at t0: e2e.sh (30) → java (31), and `tail` (40) in the same tool
-    /// shell, all 20 min old, output last written 10 min ago; java used `cpu` ms in the sample.
-    fn sampled(cpu: u64) -> Sample {
-        let t = |c| {
-            tree(&[
-                (30, SHELL, "bash", "bash scripts/e2e.sh", 900, 20),
-                (31, 30, "java", "java -jar driver.jar", 4000 + c, 20),
-                (40, SHELL, "tail", "tail -2", 0, 20),
-            ])
-        };
-        Sample {
-            before: t(0),
-            now: t(cpu),
-            ms: 5000,
-            at: t0(),
-            seen: Seen {
-                output_at: Some([(30, at(-10))].into()),
-                ..Seen::default()
-            },
-        }
-    }
-
-    #[test]
-    fn a_hung_report_never_names_what_kill_would_refuse() {
-        let p = tree(&[
-            (1000, 1, "herdr", "herdr", 0, 60),
-            (1001, 1000, "zsh", "zsh", 0, 60),
-            (1002, 1001, "claude", "claude", 0, 60),
-            (30, 1002, "bash", "bash scripts/e2e.sh", 0, 20),
-            (31, 30, "java", "java -jar driver.jar", 0, 20),
-        ]);
-        assert_eq!(killable_pids(&p, 30, &[30, 31]), Ok(vec![30, 31]));
-        assert_eq!(killable_pids(&p, 30, &[30, 1002]), Ok(vec![30]));
-        for agent_side in [1000, 1001, 1002] {
-            let why = killable_pids(&p, agent_side, &[agent_side]).unwrap_err();
-            assert!(why.contains(&format!("pid {agent_side}")), "{why}");
-        }
-    }
-    #[test]
-    fn kill_confirms_a_hung_report_only_on_an_idle_process() {
-        let since = at(-5);
-        assert_eq!(sampled(0).contradicts(30, since, Some(SHELL)), None, "idle");
-        assert_eq!(
-            sampled(0).contradicts(31, since, Some(SHELL)),
-            None,
-            "idle child"
-        );
-        assert_eq!(
-            sampled(50).contradicts(30, since, Some(SHELL)),
-            None,
-            "1% is not over 1%"
-        );
-        let mut s = sampled(0);
-        s.seen.connected.insert(99);
-        assert_eq!(
-            s.contradicts(30, since, Some(SHELL)),
-            None,
-            "another command's connection"
-        );
-        let mut s = sampled(0);
-        s.seen.connected.insert(40);
-        assert_eq!(
-            s.contradicts(30, since, None),
-            None,
-            "no tool shell: only its own tree"
-        );
-
-        let with = |f: &dyn Fn(&mut Sample)| {
-            let mut s = sampled(0);
-            f(&mut s);
-            s
-        };
-        let cases: Vec<(Sample, u32, DateTime<Utc>, &str)> = vec![
-            (
-                sampled(200),
-                30,
-                since,
-                "pid 31 (java) used 200 ms of CPU in 5000 ms",
-            ),
-            (
-                with(&|s| {
-                    s.seen.connected.insert(31);
-                }),
-                30,
-                since,
-                "pid 31 (java) holds a TCP connection",
-            ),
-            (
-                with(&|s| {
-                    s.seen.connected.insert(40);
-                }),
-                30,
-                since,
-                "pid 40 (tail) holds a TCP connection",
-            ),
-            (
-                with(&|s| {
-                    s.seen.listening.insert(30);
-                }),
-                30,
-                since,
-                "pid 30 (bash) listens on a TCP port",
-            ),
-            (
-                with(&|s| {
-                    s.seen.waiting.insert(31, ("sim".into(), at(-1)));
-                }),
-                30,
-                since,
-                "pid 31 (java) waits on the sim lock",
-            ),
-            (
-                with(&|s| {
-                    s.seen.output_at = Some([(30, t0() - Duration::seconds(30))].into());
-                }),
-                30,
-                since,
-                "pid 30 (bash) wrote output at 06:59:30",
-            ),
-            (
-                with(&|s| {
-                    for t in [&mut s.before, &mut s.now] {
-                        let mut p = t.0[&31].clone();
-                        (p.ppid, p.name, p.started) = (31, "sleep".into(), Some(at(-1)));
-                        t.0.insert(32, p);
-                    }
-                }),
-                30,
-                since,
-                "pid 32 (sleep) started 1m ago",
-            ),
-            (
-                sampled(0),
-                30,
-                at(-30),
-                "pid 30 (bash) started after the report: it is not the process that hung",
-            ),
-            (sampled(0), 77, since, "pid 77 is gone"),
-            (
-                sampled(0),
-                SHELL,
-                since,
-                "pid 20 (zsh) is an agent's own child or an MCP server, which the watch never reports",
-            ),
-            (
-                with(&|s| {
-                    s.now.0.get_mut(&31).unwrap().args = Some("npx -y some-mcp".into());
-                }),
-                31,
-                since,
-                "pid 31 (java) is an agent's own child or an MCP server, which the watch never reports",
-            ),
-            (
-                with(&|s| s.seen.output_at = None),
-                30,
-                since,
-                "lsof gave no answer, so nothing shows it idle",
-            ),
-        ];
-        for (s, pid, since, want) in cases {
-            assert_eq!(
-                s.contradicts(pid, since, Some(SHELL)).as_deref(),
-                Some(want)
-            );
-        }
-
-        let s = Sample {
-            before: xctest_tree(0, 18, true),
-            now: xctest_tree(500, 18, true),
-            ms: 5000,
-            at: t0(),
-            seen: Seen {
-                output_at: Some(HashMap::new()),
-                ..Seen::default()
-            },
-        };
-        assert_eq!(
-            s.contradicts(34, since, Some(SHELL)).as_deref(),
-            Some("pid 34 (xcodebuild) simulator test processes used 500 ms of CPU in 5000 ms")
-        );
     }
 
     #[test]

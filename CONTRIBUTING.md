@@ -6,7 +6,7 @@ the shape before you write it.
 ## Set up
 
 You need stable Rust. To run the fleet itself you also need the tools in the guide's
-[Prerequisites](docs/GUIDE.md#prerequisites); the tests do not need herdr, `gh` or a running hub.
+[Prerequisites](docs/GUIDE.md#prerequisites); the default tests do not need a live OpenCode server, `gh` or a running hub.
 
 ```sh
 git clone https://github.com/kirmalyshev/agent-fleet
@@ -39,13 +39,13 @@ worktree its own, from `.agent-fleet/dev.toml` (details in [docs/DEV.md](docs/DE
 ```sh
 ./dev up hub                          # builds this checkout, starts a hub on this worktree's port
 set -a; eval "$(./dev env)"; set +a   # this shell's agent-fleet talks to it
-./dev up host                         # optional, from a herdr pane
+./dev up host                         # optional, set OPENCODE_SERVER_URL to an isolated V2 server first
 ./dev down --release                  # stops them and deletes the throwaway data
 ```
 
-`agent-fleet kill` refuses every `agent-fleet` process, throwaway ones too, and an agent must not
-use a raw `kill`; `./dev down` is how an agent stops the daemons it started. A hub started by hand
-needs a time limit (`timeout 30m agent-fleet hub …`), or only a human can stop it.
+Use `./dev down` only for this worktree's explicitly configured throwaway services. Do not
+configure the shared OpenCode server or another session as a dev service. Process findings and
+hog reports are diagnostic; they do not authorize stopping processes or the shared server.
 
 ## Worktrees
 
@@ -55,9 +55,9 @@ to this repository (see the guide's [Clean up worktrees](docs/GUIDE.md#clean-up-
 branch, PR, commits not in `origin/main`, uncommitted files, and what `clean` would do.
 `./dev agents` and `./dev prs` show the agents in this repository and your open PRs with their
 health.
-`./dev clean` shows which worktrees of merged or closed PRs it would remove (after their `dev down
---release`), the processes it would stop there, and which finished local branches it would
-delete; `--execute` does it. It needs `gh` for PR states.
+`./dev clean` shows candidates and processes without stopping them. `--execute` requests
+individual worktree removal from the owning host and keeps trees with services or processes;
+it skips branch cleanup when any host response is unconfirmed. It needs `gh` for PR states.
 
 ## Code map
 
@@ -69,41 +69,43 @@ One crate, one binary. `docs/PROTOCOL.md` is the spec, `schema/` the generated J
 | `src/event.rs` | The envelope, the event types, strict validation, `api schema`. |
 | `src/state.rs` | The pure reducer: `state = fold(events)`. |
 | `src/pr_lifecycle.rs` | The canonical per-PR lifecycle and its transition table: READY evidence, independent review, verdict, merge, terminal end. |
-| `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and the one kill-permission check. |
+| `src/proof.rs` | The process-attempt proof state machine: orphan proof, report-only visibility, keep and service claims, and process ownership history. |
 | `src/store.rs` | The append-only SQLite log. |
 | `src/tell.rs` | A tell's two state machines: in the fold, and on its recipient's host. |
 | `src/hub.rs` | The hub: sequencer, HTTP, SSE, tokens, following a replaced binary. |
 | `src/client.rs` | Hub client, spool, SSE follower, data directories. |
-| `src/host.rs` | The host agent: herdr presence, replica, doorbells. |
-| `src/pane.rs` | The host's state of each herdr pane, its transition table, and the one ordered writer. |
+| `src/opencode.rs` | OpenCode V2 client, session identity, delivery evidence and Roles RPC. |
+| `src/opencode_fake.rs` | Isolated V2 test server. |
+| `src/host.rs` | The host agent: OpenCode presence, replica, doorbells. |
+| `src/pane.rs` | The host's state of each managed session, its transition table, and the one ordered writer. |
 | `src/presence.rs` | An agent's presence (up or away) and its transition table, and its incarnation's `Life` (the one liveness answer callers match on). |
 | `src/scan.rs` | Processes and worktrees on this machine. |
 | `src/broadcast.rs` | `broadcast`: audience resolution, the role gate, the forward to a lead, the same-text loop guard, lock-grant notices. |
-| `src/hog.rs` | Process-group CPU hogs: sampling, ownership, the three-sample watch. |
+| `src/hog.rs` | Process-group CPU hogs: sampling and diagnostic reporting; no automatic process stop. |
 | `src/watch.rs` | The watch tick: classifies agent-started processes as working, waiting, idle, hung or orphan. |
-| `src/adopt.rs` | `adopt`: re-register a live herdr pane as a named agent (pure plan check; the host's tick that registers it). |
+| `src/adopt.rs` | `adopt`: re-register a live OpenCode session as a named agent (pure plan check; the host's tick that registers it). |
 | `src/idle.rs` | `[idle]`: rings a lead about an idle, held or hand-started agent; retires a finished one. |
 | `src/slow.rs` | `[slow]`: rings `SLOW` when an open task outlives its expected duration. |
 | `src/chores.rs` | `[chores]`: nudges for a stuck agent, the spawn queue, the sweep command. |
-| `src/stuck.rs` | Why a stuck agent is stuck, read off its screen, and the once-per-episode actions. |
+| `src/stuck.rs` | Why a stuck agent is stuck, from session activity, and the once-per-episode actions. |
 | `src/stall.rs` | One up agent's folded stall push/escalation ladder (`Classified -> Pushed -> Escalated`) and never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold -> Reported`, or `Started`), keyed by full agent id and session. |
 | `src/cache.rs` | Legacy agent-named cache dirs under `~/.cache`: spawn-proof attribution, sizing and removal only when no process has one open. |
 | `src/sweep.rs` | Disk cleanup inside the host: extra worktrees attributed per agent (`agent-trees.json` — a cwd sighting, or a linked tree named for the agent alone and made while it was up, which gets the spawn marker), the reap at retire, the orphan sweep under disk pressure and daily, per-agent cargo targets, stale `*-target` caches under disk pressure (`[sweep]`), a connected repo's own `[sweep] clean` from its committed fleet.toml, the retire of a dead agent's own worktree (`[sweep] dead_tree_after`), `uv cache prune`, and the floor pass (#577): under the disk floor, regenerable data goes oldest first with no grace, and one decision card names what is left. |
-| `src/tree.rs` | A worktree's ownership as one explicit state: `Tree`, the transition table `next` (refuses unlisted moves and late results), pure. The host's dead-tree retire and kill scan, and `dev clean`, ask it. |
+| `src/tree.rs` | A worktree's ownership as one explicit state: `Tree`, the transition table `next` (refuses unlisted moves and late results), pure. The host's dead-tree retire and `dev clean` consult it. |
 | `src/tmpdir.rs` | The per-agent scratch dir outside any checkout (`<cache dir>/agent-fleet/tmp/<session>/<name>`): TMPDIR export line, removal, size. |
 | `src/transcripts.rs` | Claude Code transcript leftovers (`[retire] transcripts`): path-to-folder-name encoding, config-dir resolution, the folders a retire takes and the sweep's dead-folder pass. |
 | `src/signal.rs` | `hook signal`: harness hook events become `agent.signal`; `log` writes another hook's event as the hooked agent. |
 | `src/quota.rs` | Each agent program's usage quota and `hook statusline`. |
 | `src/queued.rs` | Spawns refused for host load or disk: the host's retries of `spawn.queued`. |
 | `src/spawn.rs` | `fleet.toml` routing, briefs, the host's spawn executor. |
-| `src/setup.rs` | `init` and `repo add`, `ls`, `rm`: the machine's `fleet.toml`, brief, coordinator and connected repos; `coordinator` prints the layered coordinator prompt, or with a program (`claude`) starts it with the prompt loaded. |
+| `src/setup.rs` | `init` and `repo add`, `ls`, `rm`: the machine's `fleet.toml`, brief, coordinator and connected repos; `coordinator` prints the layered prompt; `coordinator opencode` routes a managed root-coordinator spawn. |
 | `agents/coordinator.md` | The generic coordinator agent `init` installs. Public: no project, host or person names. |
 | `src/dev.rs` | `agent-fleet dev`: per-worktree slots and services from `.agent-fleet/dev.toml`. |
-| `src/kill.rs` | `agent-fleet kill`, `hook bash`, and `limited` — the process-group-timeout runner every timed hook and command goes through. |
+| `src/kill.rs` | Legacy process guard and `limited` timed-command support; V2 process diagnostics do not authorize automatic stopping. |
 | `src/idle_state.rs` | One up agent's idle episode: the ring (quiet / idle / held n), asked-once, unmanaged; its transition table and old wire shape |
 | `src/retire_state.rs` | One `retire.requested` and its one outcome: the states, the only move, which outcomes mean retired. |
 | `src/review.rs` | A profile's `review`: the reviewer the host spawns at a worker's `READY`. |
-| `src/rotate.rs` | `coordinator rotate`: the handover check and the detached swap to a fresh session in the same pane. |
+| `src/rotate.rs` | `coordinator rotate`: the handover, generation checks and proven replacement OpenCode session. |
 | `src/run_mode.rs` | The host's run mode (serving, draining for a replaced binary, exiting): the states, the one transition table, and the work-in-flight list behind the same lock. |
 | `src/tick.rs` | `coordinator tick`: the scheduler-run host/quota snapshot, probes, PR collection and change-only coordinator wake. |
 | `src/merge.rs` | `agent-fleet merge`: the approved-sha merge, its gate or required checks, and the host's side of `merge.requested`. |

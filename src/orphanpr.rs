@@ -900,6 +900,7 @@ mod tests {
         s.roles.insert(
             "agent:h/s/root".into(),
             crate::state::Role {
+                model_role: None,
                 level: crate::event::Level::RootCoordinator,
                 lead: None,
                 domain: None,
@@ -1093,7 +1094,7 @@ esac
                         files: vec![],
                         last_commit: now(),
                         in_main: false,
-                        herdr: false,
+                        fleet_managed: false,
                     },
                     since: now(),
                     orphaned: None,
@@ -1113,7 +1114,7 @@ esac
     #[test]
     fn a_briefly_down_agents_spawn_branch_is_still_live() {
         // #534: the orphan-PR close loses the branch of an agent that is briefly down (a
-        // herdr restart); it may be back, so its spawn's worktree branch is still its own.
+        // OpenCode restart); it may be back, so its spawn's worktree branch is still its own.
         let a = "agent:h/s/a";
         let mut s = state_with(&[(a, Some("/w/agent:h/s/a/src"), Some("s-1"))]);
         s.agents.remove(a);
@@ -1294,6 +1295,7 @@ esac
         s.roles.insert(
             "agent:h/s/root".into(),
             crate::state::Role {
+                model_role: None,
                 level: crate::event::Level::RootCoordinator,
                 lead: None,
                 domain: None,

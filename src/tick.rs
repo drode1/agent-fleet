@@ -417,6 +417,7 @@ mod tests {
         s.roles.insert(
             "agent:h/s/root".into(),
             crate::state::Role {
+                model_role: None,
                 level: Level::RootCoordinator,
                 lead: None,
                 domain: None,

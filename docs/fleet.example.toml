@@ -2,14 +2,10 @@
 #
 # `agent-fleet init` writes this file into the user config dir (~/.config/agent-fleet on Linux,
 # instances/<name> under it for an instance other than `default`; AGENT_FLEET_CONFIG_DIR overrides
-# it), next to brief.md, reduced to the agent programs found on PATH: a profile whose program is
-# missing is dropped, and every reference to it — a fallback, a rule — resolves down the fallback
-# chain to the first program that is there. These are the machine's rules: every connected
-# repository uses them, unless the repository has its own `.agent-fleet/fleet.toml`, which then
-# replaces this file wholesale for that repository ([repos] below is only ever read from the
-# machine's file). A commented-out key shows its default or an example: uncomment it to use it.
+# it), next to brief.md. These are the machine's rules; a repository may instead provide
+# its own .agent-fleet/fleet.toml. [repos] is only read from the machine file.
 
-# session = "work"               # herdr session agents run in; absent = the session the CLI runs in (HERDR_SESSION)
+server = "local"                 # Fleet server label, not a credential
 # base = "origin/main"           # branch point for a new worktree
 # max_load_per_core = 2.0        # refuse/reroute a spawn when the target's 5-minute load per core is higher
 # min_disk_free_gb = 5           # and when its last statvfs sample leaves less free on the worktree volume
@@ -23,16 +19,12 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # retire = "scripts/worktree-retire.sh" # run with a closed agent's worktree as $1, under the retire locks;
 #                                       # `--decide=delete` follows when uncommitted changes were accepted,
 #                                       # and AGENT_FLEET_RETIRE_LOCK_FD names the repo lock it may re-enter;
-#                                       # absent: `agent-fleet retire` runs `git worktree remove`, and a
-#                                       # closed pane leaves its tree
+#                                       # absent: `agent-fleet retire` runs `git worktree remove`, and
+#                                       # an archived session alone does not delete its tree
 # retire_patches = "~/retired-patches"  # where `agent-fleet retire --decide=stash` writes (default: data dir)
 
 # [retire]                            # the table form: `script` is the scalar `retire` above;
 # script = "scripts/worktree-retire.sh"
-# transcripts = "delete"              # "keep" (default) or "delete": a retired claude agent's
-#                                     # Claude Code transcript folder goes with it, and — in the
-#                                     # machine's fleet.toml — the regular sweep takes the dead
-#                                     # leftover folders under its agent-tree roots
 
 # [tells]                        # host-wide doorbell delivery; only this machine file sets it
 # digest_sec = 120               # seconds a calm relayed tell to the coordinator may batch
@@ -59,11 +51,9 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 #                                # as committed on the default branch and run by the disk sweep
 #                                # under pressure — never run from this file)
 
-# [coordinator]                  # the root coordinator's own upkeep; only this machine file sets it
-# rotate_at_tokens = 150000      # context tokens at which the host tells the coordinator to rotate
-#                                # (once per claude session); off when absent
-# model = "opus"                 # the model every Claude coordinator starts on (--model);
-#                                # claude's own default when absent
+# [coordinator]                  # optional machine-only rotation threshold
+# rotate_at_tokens = 150000      # threshold for available session-usage reports
+#                                # select coordinator models via [roles] or the profile
 
 # [coordinator_tick]             # the scheduler-run probe that wakes the coordinator only on change
 # prs = true                     # include open PR state for every connected repository
@@ -80,140 +70,26 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # [vars]                         # extra brief tokens: @@ORG@@ renders "example"
 # ORG = "example"
 
-# Profiles: how to start one agent program. Keys:
-#   kind        the program: claude, codex, devin, agy or omp (agent.start's kind)
-#   args        extra arguments for the program, e.g. ["--model", "opus"]; an agy profile may
-#               not choose --log-file, because the host assigns one it can watch
-#               (a codex spawn always gets -c projects=... trusting its worktree)
-#   unset_env   variables cleared in the pane's shell before the agent starts
-#   env         variables exported there after unset_env, before the agent starts. A `~` exactly or a
-#               leading ~/ in a value expands to the host user's home. Names are shell variable
-#               names; one variable may not appear in both env and unset_env. Values are typed
-#               into the pane and stay visible there, so use env for paths and options, never secrets.
-#               A claude profile with env = { CLAUDE_CONFIG_DIR = "~/.claude-work" } is a separate
-#               account: its quota is read and routed apart from the stock one. A pane herdr restores
-#               after a restart is a fresh shell without these exports. Upgrade every host and CLI
-#               before adding env: an older binary refuses the whole file. TMPDIR, TMP and
-#               TEMP are overridden afterwards by the agent's scratch isolation
-#   prefix      the default agent name is prefix + issue number; profiles never share a prefix
-#   cap         live agents of this profile per repository; absent = no cap
-#   fallback    the profile used when this one's quota is out, and `agent-fleet handoff`'s default
-#   on_quota    the ONLY automatic handoff (host --stuck-act required): a stuck agent whose
-#               quota account is out with a KNOWN reset >30m away moves to this profile, if its
-#               own quota account still has quota on this host
-#   handoff_min minutes a spawned agent has to reach `working` before its lead is told (default 5)
-#   review      a reviewer profile spawned at the agent's READY, only for a program that cannot
-#               run review subagents (devin, codex): it opens in the author's own worktree on the
-#               author's host, never a new one. A claude author reviews with its own subagents
-#   host        pin this profile to one host; strict unless an explicit --host overrides it.
-#               A handoff keeps the old worktree, so a profile pinned elsewhere cannot take it
-#   browser     default true: the agent keeps its browser tools (Claude in Chrome, browser MCP
-#               servers). false: claude starts with --no-chrome and only the non-browser
-#               servers of its .claude.json (--strict-mcp-config), codex with each browser
-#               server of its config.toml disabled; other kinds as is. With false, args may
-#               not set those switches
-#
-# The chain below is devin → sonnet → haiku → codex → agy: the implementer a quota-out or a
-# handoff steps down to. opus stands aside — nothing substitutes for it but itself.
+# Each profile creates an independent OpenCode session. unset_env is unsupported.
+# model is a fallback if the selected role cannot be applied.
+[profiles.impl]
+kind = "opencode"
+agent = "build"
+model = "openai/example#medium"
+# role = "smol"                 # optional override for every Fleet level using this profile
+prefix = "w-"
+# env = { EXAMPLE_OPTION = "value" }
+# permissions = [{ action = "*", resource = "*", effect = "ask" }]
+# quota_account = "primary"     # non-secret label; only distinct explicit accounts may hand off on quota
 
-[profiles.devin]
-kind = "devin"
-args = ["--model", "swe-2-1"]       # Devin's default model here: SWE-2.1
-prefix = "dv-"
-cap = 5                             # the workhorse: most implementer seats are devin's
-fallback = "sonnet"
-
-[profiles.sonnet]
-kind = "claude"
-args = ["--model", "sonnet", "--dangerously-skip-permissions"]  # unattended: nobody answers a permission prompt
-unset_env = ["CLAUDE_CONFIG_DIR"]   # a fleet agent starts from the stock config, not the operator's
-prefix = "s-"
-cap = 3
-fallback = "haiku"
-
-[profiles.haiku]
-kind = "claude"
-args = ["--model", "haiku", "--dangerously-skip-permissions"]
-unset_env = ["CLAUDE_CONFIG_DIR"]
-prefix = "h-"
-cap = 2                             # small and fast: the last claude seat before the chain leaves the kind
-fallback = "codex"
-
-[profiles.codex]
-kind = "codex"
-args = ["--dangerously-bypass-approvals-and-sandbox"]  # unattended, as above
-prefix = "x-"
-cap = 2
-fallback = "agy"
-
-[profiles.agy]
-kind = "agy"
-args = ["--dangerously-skip-permissions"]
-prefix = "g-"
-cap = 2                             # the chain's end: a shared account, so few seats
-# host = "linux-box"                # agy is installed only there in this example; an explicit --host can override
-# Spawning agy is refused when its host has no fresh quota/login report, is logged out, has under
-# 50% of the Gemini 5-hour bucket with a reset over 30m away, or under 15% of the Gemini week.
-# agy (Google Antigravity CLI) asks "Do you trust this folder?" in every new folder and stays
-# blocked until answered: a `ready` script can add the worktree path to the
-# `trustedWorkspaces` list in its settings.json.
-
-[profiles.omp]
-kind = "omp"
-prefix = "omp-"
-# Oh My Pi uses its own settings. Select it with --profile omp; it is outside the fallback
-# chain. When omp is the only program on PATH, init makes it the default.
-
-[profiles.opus]
-kind = "claude"
-args = ["--model", "opus", "--dangerously-skip-permissions"]
-unset_env = ["CLAUDE_CONFIG_DIR"]
-prefix = "o-"
-# No cap, no fallback: research and review wait for opus itself rather than shipping weaker thinking.
-
-# Rules route an issue to a profile: the first rule that matches wins, so the default rule
-# (no `match`) comes last. `match` keywords are OR'd, case-insensitive whole words against the
-# issue's title and labels; `label:x` matches only a label named x. Optional keys:
-#   host   the host to spawn on (default: the host running the CLI), or an ordered list: the first
-#          is preferred, the others may take it when the first is over the load/disk limit
-#   level  the agent.role level of the new agent (default implementer)
-# `profile` may also be a list: ["devin", "sonnet", "haiku"] takes the least-loaded one with a
-# seat (`cap`) and quota; list order breaks ties.
+[roles]
+root-coordinator = "slow"
+domain-lead = "slow"
+implementation-lead = "slow"
+implementer = "smol"
 
 [[rules]]
-# a label pins the program: the asker wants agy itself, not the chain's substitute
-match = ["label:agy"]
-profile = "agy"
-
-[[rules]]
-# a label pins the program, as above
-match = ["label:codex"]
-profile = "codex"
-
-[[rules]]
-# a label pins the program, as above
-match = ["label:sonnet"]
-profile = "sonnet"
-
-[[rules]]
-# a label pins the program, as above
-match = ["label:haiku"]
-profile = "haiku"
-
-[[rules]]
-# a design label is implementation work, not opus thinking work
-match = ["label:design"]
-profile = "devin"
-
-[[rules]]
-# research, audit and review LABELS are thinking work; never the bare words — "review" in a
-# title ("App Review rejected") is implementation work, and a keyword matches titles too
-match = ["label:research", "label:audit", "label:review"]
-profile = "opus"
-
-[[rules]]
-# implementation: the least-loaded of devin, sonnet and haiku with a free seat and quota
-profile = ["devin", "sonnet", "haiku"]
+profile = "impl"
 
 # Pull requests no live agent owns (`agent-fleet doctor`, finding `orphan-pr`).
 # [orphan_pr]
@@ -223,18 +99,14 @@ profile = ["devin", "sonnet", "haiku"]
 # apply = false                  # true: the host watch loop closes superseded PRs and tells the root coordinator of the rest
 
 # The host's housekeeping for this project. Each table is off unless present.
-# [chores.nudge]                 # a stuck agent: Enter for a prompt sitting unsent (twice, then one
-# kinds = ["devin"]              #   esc + the same text if it can be read, else a BLOCKED tell to the
-# unsent_hints = []              #   lead), `continue` after a rate limit lifts or "Something went wrong",
-#                                #   esc esc + continue for a spinner frozen 15 min. Never into a dialog.
+# Terminal-screen nudges from older backends are not a V2 session-control interface.
 # [chores.queue]                 # issues waiting for a seat: `owner/repo#N [scope]` per line; one is spawned
 # file = "~/fleet/queue.txt"     #   (as `agent-fleet spawn`, in this checkout) while `profile` has fewer
 # aliases = { "dv-" = "owner/repo" }  # optional: `dv-12` in the file means owner/repo#12
-# profile = "devin"              #   live agents than its `cap`
+# profile = "impl"               #   live agents than its `cap`
 # on = "build-box"              # optional: only this host drains the queue (`[chores.sweep]` takes `on` too)
 # spawn_host = "build-box"      # optional: where the queued agent starts
 # as = "agent:build-box/session/lead"  # the agent the spawns are written as (their lead); needed: the host has no identity
-#                                # (nudges type into agents: only under `host --stuck-act`)
 # [chores.sweep]                 # a command run in this checkout, without a shell
 # run = ["./scripts/clean"]
 # every_min = 5

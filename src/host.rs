@@ -1,5 +1,4 @@
-//! `agent-fleet host`: one per machine and herdr session. Presence from herdr, disk health, a local replica of the log,
-//! and doorbell delivery into herdr agents.
+//! Fleet host for one machine and OpenCode server: presence, health, replica and mail.
 
 use crate::presence::older;
 use crate::tell::{Delivery, Key, Mail, Move, next_delivery};
@@ -11,83 +10,18 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
+use futures_util::StreamExt;
 use reqwest::StatusCode;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
-use tokio::net::UnixStream;
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::sync::Notify;
 
 use crate::client::{Client, Refused, Sent};
 use crate::event::*;
-use crate::pane::{Local, Pane, PaneMove, PaneStore, PaneWrite};
+use crate::pane::{Local, PaneMove, PaneStore, PaneWrite};
 use crate::scan;
 use crate::state::State;
 use crate::store::{Standing, Store, UnknownCursor};
-
-/// herdr socket protocol this build understands.
-pub const HERDR_PROTOCOL: u64 = 22;
-
-// ---------- herdr socket API: newline-delimited JSON, one request per connection ----------
-
-/// An open herdr subscription. herdr ends it when the client hangs up, so the write half lives here too.
-struct Sub {
-    lines: Lines<BufReader<OwnedReadHalf>>,
-    _wr: OwnedWriteHalf,
-}
-
-/// A request herdr certainly did not act on: never sent, or answered with an error. Any other
-/// failure leaves it unknown.
-#[derive(Debug)]
-struct NotTaken(String);
-
-impl std::fmt::Display for NotTaken {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for NotTaken {}
-
-async fn send(sock: &Path, method: &str, params: Value) -> Result<(Value, Sub)> {
-    let stream = UnixStream::connect(sock)
-        .await
-        .map_err(|e| NotTaken(format!("connect herdr at {}: {e}", sock.display())))?;
-    let (rd, mut wr) = stream.into_split();
-    let req = json!({ "id": "fleet", "method": method, "params": params });
-    wr.write_all(format!("{req}\n").as_bytes()).await?;
-    let mut lines = BufReader::new(rd).lines();
-    let line = lines
-        .next_line()
-        .await?
-        .with_context(|| format!("herdr closed the connection on {method}"))?;
-    let mut res: Value = serde_json::from_str(&line)?;
-    if let Some(err) = res.get("error") {
-        return Err(NotTaken(format!("herdr {method}: {err}")).into());
-    }
-    Ok((res["result"].take(), Sub { lines, _wr: wr }))
-}
-
-/// The agent an `agent.get` reply describes, or `None` when its pane holds none: herdr 0.9.5
-/// omits the inner `agent` key for a named pane back at its shell (#402), and may send `null`.
-pub(crate) fn running_agent(got: &Value) -> Option<&Value> {
-    got.get("agent")
-        .filter(|a| a.get("agent").is_some_and(|k| !k.is_null()))
-}
-
-pub async fn herdr_call(sock: &Path, method: &str, params: Value) -> Result<Value> {
-    Ok(send(sock, method, params).await?.0)
-}
-
-async fn herdr_subscribe(sock: &Path, subscriptions: Value) -> Result<Sub> {
-    Ok(send(
-        sock,
-        "events.subscribe",
-        json!({ "subscriptions": subscriptions }),
-    )
-    .await?
-    .1)
-}
 
 /// Whether `w`, canonicalized, is canonical tree `real_t` or inside it. Removing the tree removes either.
 fn inside_tree(w: &str, real_t: &str) -> bool {
@@ -198,7 +132,7 @@ fn came_alive(
 /// A retire this process runs, keyed by its tree and attempt (`retiring_live`): the entry goes
 /// when this is dropped, on every return and on a panic, and never takes another attempt's
 /// (#505 review E).
-struct LiveRetire<'a> {
+pub(crate) struct LiveRetire<'a> {
     set: &'a Mutex<HashSet<(String, DateTime<Utc>)>>,
     key: (String, DateTime<Utc>),
 }
@@ -236,7 +170,8 @@ fn agent_state(v: &Value) -> AgentState {
 pub struct Config {
     pub host: String,
     pub session: String,
-    pub herdr_socket: PathBuf,
+    /// OpenCode V2 client shared with session lifecycle operations.
+    pub oc: crate::opencode::Oc,
     pub replica: PathBuf,
     pub data_dir: PathBuf,
     /// Repositories whose worktrees to watch besides the ones agents work in.
@@ -295,10 +230,6 @@ pub(crate) struct View {
 /// reaches weeks back — while a hard cap is what bounds the host's RSS (#228).
 const VIEW_EVENTS_MAX: usize = if cfg!(test) { 64 } else { 32_768 };
 
-/// How long a ring waits for its program's `prompt` (`Host::took_turn`): the hook posts to the
-/// hub and the replica follows it.
-const PROMPT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
-
 /// What the dedupe scans keep from the log (`View.events`): `msg.sent` and `msg.delivered`
 /// (`unsent`, `stuck`'s escalation index), `agent.renamed` (`adopt::serve`), `agent.up` /
 /// `agent.state` sightings of `working` (`reached_working`), `agent.signal` `prompt`
@@ -316,56 +247,6 @@ fn dedupe_worthy(e: &Event) -> bool {
     }
 }
 
-/// The herdr session an agent last ran: `agent_session.value`, and its program.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Session {
-    pub(crate) id: String,
-    pub(crate) kind: String,
-}
-
-const SESSIONS: &str = "sessions.json";
-
-/// What `save_sessions` wrote; none (or unreadable: logged) is an empty map.
-fn load_sessions(dir: &Path) -> BTreeMap<String, Session> {
-    let file = dir.join(SESSIONS);
-    let read = match std::fs::read_to_string(&file) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return BTreeMap::new(),
-        r => r.map_err(anyhow::Error::from),
-    };
-    read.and_then(|t| Ok(serde_json::from_str(&t)?))
-        .unwrap_or_else(|e| {
-            // Kept aside, not overwritten by the next save.
-            let bad = dir.join(format!("{SESSIONS}.bad-{}", Utc::now().timestamp()));
-            let kept = std::fs::rename(&file, &bad).map_or_else(
-                |r| format!("not moved aside: {r}"),
-                |()| format!("moved to {}", bad.display()),
-            );
-            eprintln!(
-                "agent-fleet host: {} unreadable, no sessions known ({kept}): {e:#}",
-                file.display()
-            );
-            BTreeMap::new()
-        })
-}
-
-fn save_sessions(dir: &Path, s: &BTreeMap<String, Session>) -> Result<()> {
-    let tmp = dir.join(format!(".{SESSIONS}.tmp"));
-    let mut f = std::fs::File::create(&tmp)?;
-    std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(s)?)?;
-    // A power cut, the restart #404 is about, must not leave an empty file.
-    f.sync_all()?;
-    std::fs::rename(&tmp, dir.join(SESSIONS))?;
-    Ok(())
-}
-
-/// The session herdr reports for a pane's agent (`agent_session.value`); a pane back at its
-/// shell keeps its last one.
-fn session_of(info: &Value) -> Option<&str> {
-    info["agent_session"]["value"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-}
-
 pub(crate) struct Host {
     pub(crate) cfg: Config,
     pub(crate) client: Client,
@@ -375,14 +256,11 @@ pub(crate) struct Host {
     /// The retires this process runs now, by `<host>:<path>` and attempt: one not here is
     /// nobody's (`LiveRetire`).
     retiring_live: Mutex<HashSet<(String, DateTime<Utc>)>>,
-    /// What is in each herdr pane. `PaneStore` hands out one ordered write permit at a time:
+    /// Local session generations. `PaneStore` hands out one ordered write permit at a time:
     /// a report is applied whole before the next one moves a pane (#535).
     panes: PaneStore,
-    /// Agent id → the herdr session it last ran (`sessions.json` in the data dir), so a pane
-    /// herdr restores unnamed on that session is the agent again (#404).
-    sessions: Mutex<BTreeMap<String, Session>>,
     next_epoch: AtomicU64,
-    /// Sequences herdr reports. Every row of one inventory carries its sequence; a detection
+    /// Sequences inventory reports. Every row of one inventory carries its sequence; a detection
     /// applied after it carries a newer one, so the older list cannot remove it.
     next_report: AtomicU64,
     /// Agents that left their pane since the delivery loop's last pass.
@@ -391,15 +269,11 @@ pub(crate) struct Host {
     pub(crate) fs: crate::sweep::FsReader,
     /// Wakes the delivery loop.
     pub(crate) wake: Notify,
-    /// Fires after an `agent.state` is recorded.
-    seen: Notify,
     started: Instant,
     n: Counters,
     /// The run mode (serving, draining for a replaced binary, exiting) with the work in flight
     /// behind its one lock, so a mode change and a guard's registration cannot slip apart.
     run: Mutex<crate::run_mode::Run>,
-    /// The rotation attempt whose dead-child incarnation wait was already logged.
-    rotation_wait_logged: Mutex<Option<u32>>,
 }
 
 /// Held while the host does work a restart would cut short.
@@ -419,7 +293,7 @@ impl Drop for Busy<'_> {
 struct Counters {
     rings: AtomicU64,
     ring_failures: AtomicU64,
-    herdr_errors: AtomicU64,
+    opencode_errors: AtomicU64,
     write_failures: AtomicU64,
     spooled: AtomicU64,
 }
@@ -436,8 +310,6 @@ const SCAN_EVERY: Duration = Duration::from_secs(300);
 
 /// A failed ring is retried at most this often.
 const RETRY_AFTER: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
-/// How long after a queued ring the host waits before it looks for the text on the screen.
-const QUEUE_CHECK: Duration = Duration::from_secs(2);
 /// How often the host reads each agent program's usage quota.
 const QUOTA_EVERY: Duration = Duration::from_secs(60);
 
@@ -485,34 +357,7 @@ fn on_path(name: &str) -> bool {
         .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(name).is_file()))
 }
 
-/// The UDIDs still usable by a device/test tool: anything `devicectl` sees connected plus
-/// every booted simulator. `None` when the toolchain cannot answer — a list that may be
-/// incomplete proves no device gone, so the whole stray pass skips rather than guesses.
-async fn live_devices() -> Option<HashSet<String>> {
-    if !cfg!(target_os = "macos") {
-        return Some(HashSet::new());
-    }
-    async fn out_of(args: &[&str]) -> Option<String> {
-        let out = tokio::process::Command::new("xcrun")
-            .args(args)
-            .output()
-            .await
-            .ok()?;
-        out.status
-            .success()
-            .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-    }
-    let connected = out_of(&["devicectl", "list", "devices"]).await?;
-    let booted = out_of(&["simctl", "list", "devices", "booted"]).await?;
-    Some(
-        scan::udids(&connected)
-            .union(&scan::udids(&booted))
-            .cloned()
-            .collect(),
-    )
-}
-
-/// The build and download caches every toolchain fills, relative to home (#248). With herdr's
+/// The build and download caches every toolchain fills, relative to home (#248). With registered
 /// worktrees and `IOS_CACHE_ROOTS` these are everything the breakdown measures: no other path
 /// in home is ever opened, so no TCC folder or network volume can make macOS ask the user for
 /// access.
@@ -534,51 +379,91 @@ const IOS_CACHE_ROOTS: [&str; 5] = [
     "Library/Application Support/Google/Chrome-headless",
 ];
 
-/// What one breakdown measures: each `<repo>/<name>` worktree under `worktrees` (or a worktree
-/// made straight in it, which has its own `.git`), each served checkout's `.claude/worktrees`
-/// (Claude Code's subagent worktrees), and the
+/// Refuse symlinks in every component, not just the final directory.
+fn plain_directory(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut part = PathBuf::new();
+    for c in path.components() {
+        if matches!(c, std::path::Component::ParentDir) {
+            return false;
+        }
+        part.push(c.as_os_str());
+        if !std::fs::symlink_metadata(&part).is_ok_and(|m| m.is_dir()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn path_without_symlinks(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    let mut part = PathBuf::new();
+    let mut missing = false;
+    for c in path.components() {
+        if matches!(c, std::path::Component::ParentDir) {
+            return false;
+        }
+        part.push(c.as_os_str());
+        if missing {
+            continue;
+        }
+        match std::fs::symlink_metadata(&part) {
+            Ok(m) if m.file_type().is_symlink() => return false,
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => missing = true,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// A missing .worktree is still a protected future root; an unreadable checkout or a
+/// symlinked root makes the whole sweep unsafe rather than silently removing protection.
+fn registered_worktree_roots(checkouts: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut roots = Vec::new();
+    for checkout in checkouts {
+        if !plain_directory(checkout) {
+            bail!(
+                "registered checkout {} is unavailable or contains a symlink",
+                checkout.display()
+            );
+        }
+        let root = checkout.join(".worktree");
+        match std::fs::symlink_metadata(&root) {
+            Ok(m) if m.is_dir() => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(_) => bail!("{} is not a real directory", root.display()),
+            Err(e) => return Err(e).with_context(|| format!("read {}", root.display())),
+        }
+        roots.push(root);
+    }
+    roots.sort();
+    roots.dedup();
+    Ok(roots)
+}
+
+/// What one breakdown measures: each registered checkout's `.worktree` and
+/// `.claude/worktrees` (Claude Code's subagent worktrees), and the
 /// `CACHE_ROOTS` present under `home`, with `IOS_CACHE_ROOTS` when `ios`. A symlink is never a
 /// root (dust follows one handed to it), and nothing on a mount home is not on is (#240).
 fn disk_roots(
     home: &Path,
-    worktrees: &Path,
     checkouts: &[PathBuf],
     mounts: &HashSet<PathBuf>,
     ios: bool,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let real_dir = |p: &Path| {
-        std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) && !foreign(p, home, mounts)
-    };
-    let dirs = |p: &Path| -> Vec<PathBuf> {
-        std::fs::read_dir(p)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| real_dir(p))
-            .collect()
-    };
-    let mut trees: Vec<PathBuf> = if real_dir(worktrees) {
-        dirs(worktrees)
-            .into_iter()
-            .flat_map(|r| {
-                if r.join(".git").exists() {
-                    vec![r]
-                } else {
-                    dirs(&r)
-                }
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
-    trees.extend(
-        checkouts
-            .iter()
-            .map(|c| c.join(".claude").join("worktrees"))
-            .filter(|p| real_dir(p)),
-    );
+    let real_dir = |p: &Path| !foreign(p, home, mounts) && plain_directory(p);
+    let mut trees: Vec<PathBuf> = checkouts
+        .iter()
+        .flat_map(|c| [c.join(".worktree"), c.join(".claude").join("worktrees")])
+        .filter(|p| real_dir(p))
+        .collect();
     trees.sort();
+    trees.dedup();
     let ios_roots: &[&str] = if ios { &IOS_CACHE_ROOTS } else { &[] };
     let mut caches: Vec<PathBuf> = CACHE_ROOTS
         .iter()
@@ -812,7 +697,7 @@ fn scan_order(
     roots
 }
 
-/// The cached answer to "what uses the disk" on `volume`: each herdr worktree, the subagent
+/// The cached answer to "what uses the disk" on `volume`: registered worktrees, the subagent
 /// worktrees in `checkouts`, the declared caches, swap, and `other`. Roots are measured one at a
 /// time — parallel walks only fight over the same kernel metadata work — until `DUST_TIMEOUT`.
 /// Empty when `dust` is absent or nothing was ever measured; free space itself is statvfs and
@@ -831,9 +716,7 @@ async fn dust_breakdown(
         return Vec::new();
     };
     let home = base.home_dir();
-    let worktrees =
-        crate::scan::herdr_worktrees().unwrap_or_else(|| home.join(".herdr").join("worktrees"));
-    let (trees, caches) = disk_roots(home, &worktrees, &checkouts, &mount_points(), ios);
+    let (trees, caches) = disk_roots(home, &checkouts, &mount_points(), ios);
     let roots: Vec<(PathBuf, &str)> = trees
         .into_iter()
         .map(|p| (p, "worktrees"))
@@ -941,157 +824,13 @@ async fn command_output_partial(
     })
 }
 
-/// Everything the sweep knows of the ground a process may stand in: the worktrees the scan
-/// found, who claims them, and the fleet's proof it made each one.
-struct Ground<'a> {
-    /// `(path, linked)` per worktree the scan knows — main checkouts and trees alike.
-    all: &'a [(String, bool)],
-    /// The worktrees live agents are assigned (contain or are contained by the judged path).
-    assigned: &'a [String],
-    /// Worktree → the agents ever spawned on it, from the spawn records.
-    owners: &'a HashMap<String, Vec<String>>,
-    /// Worktrees a spawn still claims — the handoff gap: an unanswered spawn's request
-    /// worktree, a marked tree whose agent has an unanswered spawn, and an answered spawn's
-    /// tree while its agent is not up yet, and a tree named for a live agent here
-    /// (`scan::named_worktrees`). A failed spawn claims nothing.
-    claimed: &'a HashSet<String>,
-    /// Agents that are up.
-    up: &'a HashSet<String>,
-    /// `(path, repo)` per recorded worktree — includes ones already gone from disk.
-    recorded: &'a [(String, String)],
-    /// Worktrees that are on disk (a member of `recorded` missing here is `gone`).
-    on_disk: &'a HashSet<String>,
-    /// Repos whose `worktree list` did not answer — their trees are never `gone`.
-    unanswered: &'a HashSet<String>,
-    /// `scan::fleet_marked` — a test can stub the filesystem check.
-    marked: &'a dyn Fn(&str, Option<&str>) -> bool,
-    /// Each fleet-made tree as retirement reads it (`ground_trees`): the same table state, with
-    /// the time its owner died or its spawn answered.
-    trees: &'a HashMap<String, crate::tree::Tree>,
-    /// When the ground is read: a tree is a grave once it has been dead as long as a retire waits.
-    now: DateTime<Utc>,
-}
-
 /// Whether `agent`'s spawn still holds its tree as the ownership table reads it: claimed, or
-/// booting, and not yet gone stale (`tree_of`). The kill scan and the retire ask this one way.
+/// booting, and not yet gone stale (`tree_of`). Retirement checks the same ownership table.
 fn live_claim(state: &State, agent: &str, now: DateTime<Utc>) -> bool {
     matches!(
         crate::tree::tree_of(state, &[agent.to_string()], now),
         crate::tree::Tree::Claimed { .. } | crate::tree::Tree::Booting { .. }
     )
-}
-
-/// The kill scan's view of this host's spawn records: the trees each names (`owners`), and the
-/// ones a spawn still holds (`claimed`) — an unanswered or booting spawn whose claim is live
-/// (`live_claim`), by the tree it names or the marker (`marked_agent`) it left in one.
-fn spawn_claims(
-    state: &State,
-    host: &str,
-    up: &HashSet<String>,
-    all: &[(String, bool)],
-    now: DateTime<Utc>,
-    marked_agent: &dyn Fn(&str) -> Option<String>,
-) -> (HashMap<String, Vec<String>>, HashSet<String>) {
-    let mut owners: HashMap<String, Vec<String>> = HashMap::new();
-    let mut claimed: HashSet<String> = HashSet::new();
-    for s in state.spawns.values() {
-        if s.request.host != host {
-            continue; // another host's spawn claims trees on its own machine
-        }
-        match s.result() {
-            // Unanswered: a handoff's request names the tree it lands in.
-            None => {
-                if let Some(w) = s.request.worktree.as_deref()
-                    && live_claim(state, &s.request.agent, now)
-                {
-                    claimed.insert(crate::scan::real(w));
-                }
-            }
-            Some(r) if r.ok => {
-                if let Some(w) = r.worktree.as_deref() {
-                    owners
-                        .entry(crate::scan::real(w))
-                        .or_default()
-                        .push(s.request.agent.clone());
-                    // The result landed but the agent is not up yet — a tree its agent
-                    // is still booting into is claimed, never a grave.
-                    if !up.contains(&s.request.agent) && live_claim(state, &s.request.agent, now) {
-                        claimed.insert(crate::scan::real(w));
-                    }
-                }
-            }
-            // A failed spawn keeps no claim — its tree's uncommitted work is for a
-            // retire's --decide, not for holding the ground hostage.
-            Some(_) => {}
-        }
-    }
-    // A fresh spawn's worktree is not in its request — the spawn marks the tree before
-    // the answer lands and the marker names the agent, so a marked tree a landing spawn
-    // owns is claimed the same: unanswered, or answered while the agent is not up.
-    let pending: HashSet<&str> = state
-        .spawns
-        .values()
-        .filter(|s| {
-            s.request.host == host
-                && match s.result() {
-                    None => true,
-                    Some(r) => r.ok && !up.contains(&s.request.agent),
-                }
-                && live_claim(state, &s.request.agent, now)
-        })
-        .map(|s| s.request.agent.as_str())
-        .collect();
-    if !pending.is_empty() {
-        for (path, linked) in all {
-            if *linked
-                && let Some(agent) = marked_agent(path)
-                && pending.contains(agent.as_str())
-            {
-                claimed.insert(path.clone());
-            }
-        }
-    }
-    (owners, claimed)
-}
-
-/// The ownership state of each tree the fleet's spawn records or markers name on `host`: what
-/// `retire_dead` reads (`tree_of`, then `owned`), so the kill scan cannot disagree with it.
-fn ground_trees(
-    state: &State,
-    host: &str,
-    all: &[(String, bool)],
-    now: DateTime<Utc>,
-) -> HashMap<String, crate::tree::Tree> {
-    let mut agents: HashMap<String, Vec<String>> = HashMap::new();
-    let mut add = |path: String, agent: &str| {
-        let e = agents.entry(path).or_default();
-        if !e.iter().any(|a| a == agent) {
-            e.push(agent.to_string());
-        }
-    };
-    for s in state.spawns.values().filter(|s| s.request.host == host) {
-        for w in [
-            s.request.worktree.as_deref(),
-            s.result().and_then(|r| r.worktree.as_deref()),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            add(scan::real(w), &s.request.agent);
-        }
-    }
-    for (path, linked) in all {
-        if *linked && let Some(a) = scan::marked_agent(path) {
-            add(path.clone(), &a);
-        }
-    }
-    agents
-        .into_iter()
-        .map(|(path, os)| {
-            let t = crate::tree::owned(state, host, &path, crate::tree::tree_of(state, &os, now));
-            (path, t)
-        })
-        .collect()
 }
 
 /// A scanned worktree as orphan ground: its canonical path, and whether it is linked rather
@@ -1101,168 +840,6 @@ fn worktree_ground(w: &WorktreeState) -> (String, bool) {
     let path = crate::scan::real(&w.path);
     let linked = path != crate::scan::real(&w.repo);
     (path, linked)
-}
-
-/// The linked worktrees under herdr's worktree directory that no live agent holds and no
-/// spawn claims. `assigned` containment runs both ways, as it does for a grave: a pane first
-/// seen in a subdirectory still holds its tree, and a held nested tree protects the root
-/// around it. A main checkout never appears here — `all` marks it unlinked — because its
-/// processes may be the operator's own. Without herdr's root there is no unheld ground at
-/// all: a person's own linked tree, wherever it sits, is never kill ground this way.
-fn unheld_worktrees(g: &Ground, herdr_root: Option<&str>) -> Vec<String> {
-    let Some(root) = herdr_root.map(crate::scan::real) else {
-        return Vec::new();
-    };
-    let held = |path: &str| {
-        g.assigned
-            .iter()
-            .any(|a| crate::scan::inside(path, a) || crate::scan::inside(a, path))
-            || g.claimed
-                .iter()
-                .any(|c| crate::scan::inside(path, c) || crate::scan::inside(c, path))
-    };
-    let mut out: Vec<String> = g
-        .all
-        .iter()
-        .filter(|(_, linked)| *linked)
-        .map(|(path, _)| path.clone())
-        .filter(|path| crate::scan::inside(path, &root) && !held(path))
-        .collect();
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// The trees under `root` a live agent here made for itself, named for it (`scan::named_worktrees`).
-/// A tree the fleet made (a spawn record in `owners`, or its marker) has its owner on record:
-/// a name match never overrules that, so a retired `dv-12-review` stays a grave while `dv-12`
-/// lives.
-fn named_claims(
-    all: &[(String, bool)],
-    root: &str,
-    names: &[&str],
-    owners: &HashMap<String, Vec<String>>,
-    marked: &dyn Fn(&str, Option<&str>) -> bool,
-) -> Vec<String> {
-    crate::scan::named_worktrees(all, root, names)
-        .into_iter()
-        .filter(|p| !owners.contains_key(p) && !marked(p, None))
-        .collect()
-}
-
-/// The trees under `root` the fleet did not make (no spawn record in `owners`, no marker) whose
-/// directory name `cache::tree_owner` gives to an agent that is up on any host, or whose direct
-/// lead is up: a tree an agent or its worker made by hand, over ssh too, is held while either
-/// lives (#366). The root coordinator holds nothing this way: it leads every worker it spawned
-/// and runs for days, so its leftovers would never be proved.
-fn up_named_claims(
-    all: &[(String, bool)],
-    root: &str,
-    state: &State,
-    owners: &HashMap<String, Vec<String>>,
-    marked: &dyn Fn(&str, Option<&str>) -> bool,
-) -> Vec<String> {
-    all.iter()
-        .filter(|(path, linked)| *linked && path != root && crate::scan::inside(path, root))
-        .filter(|(path, _)| !owners.contains_key(path) && !marked(path, None))
-        .filter(|(path, _)| {
-            Path::new(path)
-                .file_name()
-                .and_then(|f| f.to_str())
-                .and_then(|dir| crate::cache::tree_owner(state, dir))
-                .is_some_and(|id| {
-                    let up = |a: &str| state.agents.contains_key(a);
-                    let lead = state.roles.get(&id).and_then(|r| r.lead.as_deref());
-                    up(&id)
-                        || lead.is_some_and(|l| {
-                            up(l)
-                                && state
-                                    .roles
-                                    .get(l)
-                                    .is_none_or(|r| r.level != Level::RootCoordinator)
-                        })
-                })
-        })
-        .map(|(path, _)| path.clone())
-        .collect()
-}
-
-/// The worktrees dead to the fleet, split from the live ones: `retired` — linked (`all`'s
-/// flag) worktrees on disk — and `gone` — `recorded` worktrees no longer on disk. Either is a
-/// grave only when the fleet provably made it — a spawn record names it (`owners`), or the
-/// marker a spawn left in the tree's git admin dir is there (`fleet_marked` — the record is
-/// pruned 24 h after its answer; the marker is not) — every agent that ever spawned into it
-/// is down, nobody is assigned it, and no unanswered spawn claims it (the gap between a
-/// handoff's old agent closing and its new one landing). A worktree nobody spawned — the
-/// user's own, even under herdr's directory — is `live` ground for these grave proofs, as is
-/// every other worktree the scan knows. An `assigned` path can sit inside its worktree (a
-/// hand-started agent's first cwd is the pane's, not the root), so `inside` in either direction
-/// claims it.
-fn dead_worktrees(g: &Ground) -> (Vec<String>, Vec<String>, Vec<String>) {
-    let is_assigned = |path: &str| {
-        g.assigned
-            .iter()
-            .any(|a| crate::scan::inside(path, a) || crate::scan::inside(a, path))
-    };
-    let repo_of = |path: &str| {
-        g.recorded
-            .iter()
-            .find(|(p, _)| p == path)
-            .map(|(_, r)| r.as_str())
-    };
-    let fleet_made = |path: &str| g.owners.contains_key(path) || (g.marked)(path, repo_of(path));
-    // The ground's tree (`tree.rs`): a kill is on `Dead` ground only. The ground has no clock,
-    // so a dead tree carries the earliest time: it is asked "dead?", never "dead for how long?".
-    let tree_of = |path: &str| {
-        use crate::tree::{Event, Tree};
-        if !fleet_made(path) {
-            Tree::Foreign
-        } else if g.claimed.contains(path) {
-            Tree::Claimed { spawn: path.into() }
-        } else if is_assigned(path) {
-            // A live pane's cwd is in it.
-            Tree::Held {
-                owners: std::collections::BTreeSet::from([path.to_string()]),
-            }
-        } else {
-            // The tree retirement reads, when the scan has one; else the earliest time: asked
-            // "dead?", with nothing to say for how long.
-            let mut t = g.trees.get(path).cloned().unwrap_or(Tree::Dead {
-                since: chrono::DateTime::<Utc>::MIN_UTC,
-            });
-            for a in g.owners.get(path).into_iter().flatten() {
-                if g.up.contains(a) {
-                    let up = Event::AgentUp { agent: a.clone() };
-                    t = crate::tree::next(&t, &up).unwrap_or(t);
-                }
-            }
-            t
-        }
-    };
-    let dead = |path: &str| crate::tree::may_retire(&tree_of(path), g.now, crate::tree::DEAD_AFTER);
-    let retired: Vec<String> = g
-        .all
-        .iter()
-        .filter(|(_, linked)| *linked)
-        .map(|(path, _)| path.clone())
-        .filter(|path| dead(path))
-        .collect();
-    let gone: Vec<String> = g
-        .recorded
-        .iter()
-        .filter(|(path, repo)| {
-            !g.on_disk.contains(path) && !g.unanswered.contains(repo) && dead(path)
-        })
-        .map(|(path, _)| path.clone())
-        .collect();
-    let graves: HashSet<&str> = retired.iter().chain(&gone).map(String::as_str).collect();
-    let live: Vec<String> = g
-        .all
-        .iter()
-        .map(|(p, _)| p.clone())
-        .filter(|p| !graves.contains(p.as_str()))
-        .collect();
-    (retired, gone, live)
 }
 
 /// One `agy -p "/usage"` probe. stdin is /dev/null because a logged-out CLI otherwise waits for
@@ -1306,22 +883,10 @@ async fn agy_probe_cmd(
         .or_else(|| crate::quota::agy_output(&host, &stderr, read_at))
 }
 
-/// A pane `agent.list` shows no agent in — a bare restored shell — with the workspace it
-/// sits in, so a dead owner can be tied to it (#438).
-struct ShellPane {
-    pane: String,
-    workspace: String,
-}
-
-/// Once for all candidates of a dead-tree pass: the state fold, herdr's bare panes, the
-/// pane→agent-name memory, the /proc table `unseen` and `idle_shell` checks take, and the
-/// per-repo `worktree.list` and PR caches every candidate shares.
+/// State, process table and per-repository PR cache shared by a dead-tree pass.
 struct DeadScan<'a> {
     state: &'a crate::state::State,
     now: chrono::DateTime<chrono::Utc>,
-    shells: HashMap<u32, ShellPane>,
-    names: HashMap<String, String>,
-    wtl: HashMap<String, Vec<Value>>,
     procs: scan::Procs,
     prs: HashMap<String, Result<Vec<crate::worktree::Pr>, String>>,
 }
@@ -1345,7 +910,6 @@ struct Candidacy {
 
 impl Host {
     pub(crate) fn new(cfg: Config, client: Client, replica: Store) -> Self {
-        let sessions = Mutex::new(load_sessions(&cfg.data_dir));
         Self {
             cfg,
             client,
@@ -1353,7 +917,6 @@ impl Host {
             view: Mutex::default(),
             retiring_live: Mutex::default(),
             panes: PaneStore::default(),
-            sessions,
             next_epoch: AtomicU64::new(1),
             next_report: AtomicU64::new(1),
             incarnations: Default::default(),
@@ -1363,11 +926,9 @@ impl Host {
                 crate::sweep::real_fs
             },
             wake: Notify::new(),
-            seen: Notify::new(),
             started: Instant::now(),
             n: Counters::default(),
             run: Mutex::default(),
-            rotation_wait_logged: Mutex::default(),
         }
     }
 
@@ -1378,11 +939,6 @@ impl Host {
         let mut run = self.run.lock().unwrap();
         let id = run.guard(what.into())?;
         Some(Busy { run: &self.run, id })
-    }
-
-    /// Counts a failed herdr call, reported in `host.health`.
-    pub(crate) fn herdr_error(&self) {
-        bump(&self.n.herdr_errors);
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -1434,6 +990,7 @@ impl Host {
 
     /// The session (the `agent.up` id) the replica holds for `agent`: what its `agent.down` and
     /// `agent.state` carry, so the fold refuses them for any later session (#455).
+    #[cfg(test)]
     fn session_of(&self, agent: &str) -> Option<String> {
         let view = self.view().ok()?;
         let a = view.state.agents.get(agent)?;
@@ -1500,7 +1057,7 @@ impl Host {
             cpu_ms,
             rings: get(&self.n.rings),
             ring_failures: get(&self.n.ring_failures),
-            herdr_errors: get(&self.n.herdr_errors),
+            opencode_errors: get(&self.n.opencode_errors),
             write_failures: get(&self.n.write_failures),
             spooled: get(&self.n.spooled),
         }
@@ -1566,41 +1123,6 @@ impl Host {
         true
     }
 
-    /// Each herdr pane the fleet knows: its agent and the pane's shell pid. A pane herdr cannot
-    /// describe is skipped.
-    pub(crate) async fn pane_shells(&self) -> Result<Vec<(String, u32)>> {
-        let asked = Instant::now();
-        let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
-        let Some(agents) = list["agents"].as_array() else {
-            bail!("agent.list answered without agents");
-        };
-        let mut out = Vec::new();
-        for a in agents {
-            let pane = a["pane_id"].as_str().unwrap_or_default();
-            let Some(agent) = self.panes.read().running(pane).map(|l| l.agent.clone()) else {
-                continue;
-            };
-            // A session changes inside a running agent (`/clear`): keep the latest.
-            self.note_session(&agent, pane, a, asked);
-            if self.owes_up(&agent) {
-                self.born_again(pane, a).await;
-            }
-            let target = json!({ "pane_id": pane });
-            let info = match herdr_call(&self.cfg.herdr_socket, "pane.process_info", target).await {
-                Ok(info) => info,
-                Err(err) => {
-                    bump(&self.n.herdr_errors);
-                    eprintln!("agent-fleet host: watch: processes of {pane}: {err:#}");
-                    continue;
-                }
-            };
-            if let Some(shell) = info["process_info"]["shell_pid"].as_u64() {
-                out.push((agent, shell as u32));
-            }
-        }
-        Ok(out)
-    }
-
     pub(crate) fn presence(&self, body: Known) -> Envelope<Known> {
         Envelope::new(self.actor(), self.cfg.session.clone(), body)
     }
@@ -1613,6 +1135,7 @@ impl Host {
     }
 
     /// Records the agent in `pane` and publishes `agent.up`. Returns the generation to watch.
+    #[cfg(test)]
     pub(crate) async fn agent_up(&self, pane: &str, info: &Value) -> u64 {
         let report = self.next_report.fetch_add(1, Ordering::Relaxed);
         let mut write = self.panes.write().await;
@@ -1625,14 +1148,14 @@ impl Host {
     /// session (`agent.seen`), not born again (#455). Without the hub's word it is a birth, so
     /// an agent the hub lost (a replaced log, a refused `agent.up`) comes back.
     ///
-    /// `write` is the ordered permit of the herdr report this detection is part of; `report` is
+    /// `write` is the ordered permit of the inventory report this detection is part of; `report` is
     /// that report's sequence. Every publication it makes is inside the permit, so no concurrent
     /// report can move the pane between the decision and the write.
     async fn agent_listed_ordered(
         &self,
         pane: &str,
         info: &Value,
-        hub: Option<&State>,
+        _hub: Option<&State>,
         asked: Instant,
         report: u64,
         write: &mut PaneWrite<'_>,
@@ -1642,44 +1165,49 @@ impl Host {
         if prior.as_ref().is_some_and(|p| report <= p.seen()) {
             return epoch;
         }
-        let named = info["name"].as_str().filter(|n| !n.is_empty());
-        let kept = match named {
-            Some(_) => None,
-            None => {
-                let mem = prior.as_ref().and_then(|p| p.name().map(str::to_string));
-                mem.map(|n| (n, "pane-name-memory"))
-                    .or_else(|| self.resumed(pane, info).map(|n| (n, "session")))
+        // Revalidate under the same short fence used for rotation's generation switch.
+        let dir = self.cfg.config_dir.as_deref().unwrap_or(&self.cfg.data_dir);
+        let _presence = match crate::rotate::rotation_lock(dir).await {
+            Ok(lock) => lock,
+            Err(err) => {
+                eprintln!("agent-fleet host: presence fence: {err:#}");
+                return epoch;
             }
         };
-        let agent = self.agent_id(
-            named
-                .or(kept.as_ref().map(|(n, _)| n.as_str()))
-                .unwrap_or(pane),
-        );
-        if let Some((name, rule)) = &kept {
-            if *rule == "session" {
-                eprintln!(
-                    "agent-fleet host: {pane} runs {name}'s last session: re-adopted as {name}"
-                );
-            }
-            // Say who renamed and why before the `agent.up` that carries the name.
-            self.publish(self.presence(Known::AgentRenamed(AgentRenamed {
-                agent: agent.clone(),
-                pane: pane.into(),
-                from: Some(self.agent_id(pane)),
-                rule: (*rule).into(),
-            })))
-            .await;
-            let params = json!({ "target": pane, "name": name });
-            // Timed: this runs under the one pane write permit.
-            let call = herdr_call(&self.cfg.herdr_socket, "agent.rename", params);
-            let renamed = tokio::time::timeout(Duration::from_secs(10), call).await;
-            if let Err(e) = renamed.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer"))) {
-                bump(&self.n.herdr_errors);
-                eprintln!("agent-fleet host: rename {pane} to {name}: {e:#}");
+        let Some(name) = info["name"].as_str().filter(|n| !n.is_empty()) else {
+            return epoch;
+        };
+        let candidate = self.agent_id(name);
+        match crate::rotate::presence_allowed(dir, &self.client, &self.cfg.oc, &candidate, pane)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => return epoch,
+            Err(err) => {
+                eprintln!("agent-fleet host: presence {pane} not proved: {err:#}");
+                return epoch;
             }
         }
-        self.note_session(&agent, pane, info, asked);
+        // Ignore the snapshot captured before the fence: it may predate a rotation.
+        let authority = match self.client.state().await {
+            Ok(state) => state,
+            Err(err) => {
+                eprintln!("agent-fleet host: presence hub recheck: {err:#}");
+                return epoch;
+            }
+        };
+        if authority
+            .agents
+            .get(&candidate)
+            .is_some_and(|a| a.pane.as_deref() != Some(pane))
+        {
+            return epoch;
+        }
+        let hub = Some(&authority);
+        let agent = candidate;
+        if !self.heard_session(&agent, pane, asked) {
+            return epoch;
+        }
         let state = agent_state(&info["agent_status"]);
         // The same agent re-detected keeps its counter, so a delivery in flight still sees it.
         let held = write
@@ -1687,18 +1215,20 @@ impl Host {
             .filter(|l| l.agent == agent)
             .map(|l| l.working);
         let kind = info["agent"].as_str().map(str::to_string);
-        // A pane this host let go (its `agent.down` may still be in flight) is a birth.
+        // A new OpenCode session invalidates delivery attempts, but a birth for it may
+        // already have been accepted by the hub (for example during a rotation).
         let owed = self.owes_up(&agent);
-        if owed {
-            self.publish_cleared(&agent).await;
-        }
-        let seen_session = hub.filter(|_| held.is_some() && !owed).and_then(|hub| {
+        let seen_session = hub.and_then(|hub| {
             hub.agents
                 .get(&agent)
                 .filter(|a| a.pane.as_deref() == Some(pane) && !a.session.is_empty())
                 .filter(|a| kind.is_none() || a.kind == kind)
                 .map(|a| a.session.clone())
         });
+        // Clearing an already-confirmed incarnation could erase its own ring history.
+        if owed && seen_session.is_none() {
+            self.publish_cleared(&agent).await;
+        }
         let body = match seen_session.clone() {
             Some(session) => Known::AgentSeen(AgentSeen {
                 agent: agent.clone(),
@@ -1719,78 +1249,67 @@ impl Host {
             seen => self.presence(seen),
         };
         let id = event.id.clone();
-        let written = self.publish(event).await;
-        // A session the hub never got would have it refuse every later report of this pane.
-        let session = seen_session
-            .or_else(|| (!written).then(|| self.session_of(&agent)).flatten())
-            .unwrap_or(id);
+        // A deferred birth could resurrect an old session after the fence is released.
+        // Presence-changing births must be accepted by the hub now, never spooled.
+        let written = if born {
+            if let Err(err) = self.client.write_unspooled(&event).await {
+                eprintln!("agent-fleet host: agent.up not published: {err:#}");
+                false
+            } else {
+                let accepted = self
+                    .client
+                    .state()
+                    .await
+                    .ok()
+                    .and_then(|s| s.agents.get(&agent).cloned())
+                    .is_some_and(|a| a.session == id && a.pane.as_deref() == Some(pane));
+                if accepted
+                    && let Err(err) = self
+                        .replica
+                        .lock()
+                        .unwrap()
+                        .append(&event.clone().into_event())
+                {
+                    eprintln!("agent-fleet host: replica append: {err}");
+                }
+                accepted
+            }
+        } else {
+            self.publish(event).await
+        };
+        // Never enable delivery for a generation that the hub did not accept.
+        if !written {
+            return epoch;
+        }
+        if let Some(expected) = seen_session.as_deref()
+            && !self
+                .client
+                .state()
+                .await
+                .ok()
+                .and_then(|s| s.agents.get(&agent).cloned())
+                .is_some_and(|a| a.session == expected && a.pane.as_deref() == Some(pane))
+        {
+            return epoch;
+        }
+        let session = seen_session.unwrap_or(id);
         let local = Local {
             agent: agent.clone(),
             state,
             working: held.unwrap_or(0),
             epoch,
             session,
-            name: named
-                .map(str::to_string)
-                .or(kept.map(|(n, _)| n))
-                .or_else(|| prior.and_then(|p| p.name().map(str::to_string))),
+            name: Some(name.to_owned()),
             seen: report,
         };
         if !write.apply(pane, PaneMove::Detected(local)) {
             return epoch;
         }
-        if written && born {
+        if born || owed {
             self.up_written(&agent);
         }
         self.wake.notify_one();
         epoch
-    }
-
-    /// Tests relist a pane without opening an inventory.
-    #[cfg(test)]
-    async fn agent_listed(
-        &self,
-        pane: &str,
-        info: &Value,
-        hub: Option<&State>,
-        asked: Instant,
-    ) -> u64 {
-        let report = self.next_report.fetch_add(1, Ordering::Relaxed);
-        let mut write = self.panes.write().await;
-        self.agent_listed_ordered(pane, info, hub, asked, report, &mut write)
-            .await
-    }
-
-    /// The name of the known agent whose last session the unnamed agent in `pane` runs, unless
-    /// that agent is up in another pane.
-    fn resumed(&self, pane: &str, info: &Value) -> Option<String> {
-        info["agent"].as_str()?;
-        let id = session_of(info)?;
-        let prefix = self.agent_id("");
-        let agent = self
-            .sessions
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(a, s)| s.id == id && a.starts_with(&prefix))
-            .map(|(a, _)| a.clone())?;
-        let live = self.panes.read().runs_elsewhere(&agent, pane);
-        (!live).then(|| short(&agent).to_string())
-    }
-
-    /// Records the session of the agent `info` describes in `pane`, unless it is a pane-id stub.
-    fn note_session(&self, agent: &str, pane: &str, info: &Value, asked: Instant) {
-        // An older answer: nothing it says is news.
-        if let Some(id) = session_of(info)
-            && !self.heard_session(agent, id, asked)
-        {
-            return;
-        }
-        if agent != self.agent_id(pane)
-            && let (Some(kind), Some(id)) = (info["agent"].as_str(), session_of(info))
-        {
-            self.remember_session(agent, kind, id);
-        }
     }
 
     /// Whether a changed session still waits for its `agent.up` to be written.
@@ -1800,40 +1319,6 @@ impl Host {
 
     fn up_written(&self, agent: &str) {
         self.incarnations.lock().unwrap().owed_up.remove(agent);
-    }
-
-    /// The agent in `pane` changed session in place (`/clear`): a new `agent.up`, so a report
-    /// stamped with the old one is refused.
-    async fn born_again(&self, pane: &str, info: &Value) {
-        let report = self.next_report.fetch_add(1, Ordering::Relaxed);
-        let mut write = self.panes.write().await;
-        let Some(l) = write.running(pane) else {
-            return;
-        };
-        if l.seen >= report {
-            return;
-        }
-        let up = AgentUp {
-            agent: l.agent.clone(),
-            host: self.cfg.host.clone(),
-            kind: info["agent"].as_str().map(str::to_string),
-            state: l.state,
-            pane: Some(pane.to_string()),
-        };
-        self.publish_cleared(&l.agent).await;
-        let event = self.birth(up);
-        if !self.publish(event.clone()).await {
-            return;
-        }
-        self.up_written(&l.agent);
-        write.apply(
-            pane,
-            PaneMove::Adopted {
-                epoch: l.epoch,
-                session: event.id,
-                seen: report,
-            },
-        );
     }
 
     /// An `agent.up` the fold takes: a clock stepped back since the agent's last session (#502)
@@ -1864,215 +1349,29 @@ impl Host {
             .await;
     }
 
-    /// Records `agent`'s session on disk when it changed. A session is one agent's: an agent
-    /// that ran it before (an `adopt` under another name) no longer does.
-    // ponytail: one entry per named agent ever run here, never pruned; prune by age if it grows.
-    fn remember_session(&self, agent: &str, kind: &str, id: &str) {
-        let new = Session {
-            id: id.into(),
-            kind: kind.into(),
-        };
-        let mut s = self.sessions.lock().unwrap();
-        if s.get(agent) == Some(&new) {
-            return;
-        }
-        let before = s.clone();
-        s.retain(|_, v| v.id != id);
-        s.insert(agent.into(), new);
-        if let Err(e) = save_sessions(&self.cfg.data_dir, &s) {
-            eprintln!(
-                "agent-fleet host: save the session of {agent} (the next agent.up retries): {e:#}"
-            );
-            *s = before;
-        }
-    }
-
-    /// `pane` is at its shell (`info` has no `agent`). If it held a known agent the hub had up
-    /// (`was_up`), by its last session or by name, tell that agent's lead how to resume it;
-    /// nothing is started. The root coordinator's report goes to every domain lead that is up.
-    /// An agent that left its pane on purpose was taken down then, so it is not reported.
-    #[cfg(test)]
-    pub(crate) async fn at_shell(&self, pane: &str, info: &Value, was_up: &HashSet<String>) {
-        let report = self.next_report.fetch_add(1, Ordering::Relaxed);
-        let mut write = self.panes.write().await;
-        self.at_shell_ordered(pane, info, was_up, report, &mut write)
-            .await;
-    }
-
-    /// `at_shell` inside the ordered permit of its report.
-    async fn at_shell_ordered(
-        &self,
-        pane: &str,
-        info: &Value,
-        was_up: &HashSet<String>,
-        report: u64,
-        write: &mut PaneWrite<'_>,
-    ) {
-        if !info["agent"].is_null() {
-            return;
-        }
-        let prefix = self.agent_id("");
-        let found = {
-            let s = self.sessions.lock().unwrap();
-            let by_session = session_of(info)
-                .and_then(|id| s.iter().find(|(a, v)| v.id == id && a.starts_with(&prefix)));
-            let by_name = || {
-                let name = info["name"].as_str().filter(|n| !n.is_empty())?;
-                s.get_key_value(&self.agent_id(name))
-            };
-            by_session
-                .or_else(by_name)
-                .map(|(a, v)| (a.clone(), v.clone()))
-        };
-        let Some((agent, sess)) = found else { return };
-        let owed = matches!(
-            write.get(pane),
-            Some(Pane::AtShell { agent: ref a, reported: false, .. }) if *a == agent
-        );
-        if write.runs_elsewhere(&agent, pane) || !(owed || was_up.contains(&agent)) {
-            return;
-        }
-        if !write.apply(
-            pane,
-            PaneMove::ShellOwed {
-                agent: agent.clone(),
-                seen: report,
-            },
-        ) {
-            return;
-        }
-        // After a herdr restart the shell is in a new pane: the program ended all the same.
-        self.ended(&agent);
-        self.publish_cleared(&agent).await;
-        let resume = match sess.kind.as_str() {
-            "codex" => format!("codex resume {}", sess.id),
-            k => format!("{k} --resume {}", sess.id),
-        };
-        let name = short(&agent);
-        let text = format!(
-            "{name} is back at its shell in {pane} after a herdr restart; nothing was started. Resume it with: herdr pane run {pane} '{resume}'"
-        );
-        eprintln!("agent-fleet host: {text}");
-        let leads = self.at_shell_leads(&agent);
-        if leads.is_empty() {
-            eprintln!(
-                "agent-fleet host: nobody is up to hear that {name} is at its shell; the next inventory tries again"
-            );
-            return;
-        }
-        let mut all = true;
-        for to in leads {
-            let m = Known::MsgSent(MsgSent {
-                to,
-                kind: "BLOCKED".into(),
-                reference: name.into(),
-                text: text.clone(),
-                closes: Vec::new(),
-                group: None,
-            });
-            if !self.publish(self.presence(m)).await {
-                eprintln!(
-                    "agent-fleet host: the at-shell report of {name} was not written; the next inventory tries again"
-                );
-                all = false;
-            }
-        }
-        if all {
-            write.apply(pane, PaneMove::ShellReported { agent });
-        }
-    }
-
-    /// Who hears that `agent` is at its shell: every up domain lead for the root coordinator,
-    /// else its lead (its spawn's, else its role's, else the coordinator). None without a view:
-    /// the coordinator may be the very agent at its shell.
-    fn at_shell_leads(&self, agent: &str) -> Vec<String> {
-        let v = match self.view() {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("agent-fleet host: who hears that {agent} is at its shell: {e:#}");
-                return Vec::new();
-            }
-        };
-        let s = &v.state;
-        if s.roles
-            .get(agent)
-            .is_some_and(|r| r.level == Level::RootCoordinator)
-        {
-            return s
-                .roles
-                .iter()
-                .filter(|(id, r)| r.level == Level::DomainLead && s.agents.contains_key(id))
-                .map(|(id, _)| id.clone())
-                .collect();
-        }
-        let lead = crate::spawn::find_spawn(s, agent)
-            .map(crate::spawn::lead_of)
-            .or_else(|| s.roles.get(agent).and_then(|r| r.lead.clone()));
-        vec![lead.unwrap_or_else(|| COORDINATOR.into())]
-    }
-
-    /// `agent-fleet adopt` renamed `pane` in herdr: register its agent under the new name.
+    /// Reconcile an adopted OpenCode session only after checking its metadata.
     pub(crate) async fn adopt(self: &Arc<Self>, pane: &str) {
-        match herdr_call(
-            &self.cfg.herdr_socket,
-            "agent.get",
-            json!({ "target": pane }),
-        )
-        .await
-        {
-            Ok(info) => self.adopted(pane, &info["agent"]).await,
-            Err(e) => {
-                bump(&self.n.herdr_errors);
-                eprintln!("agent-fleet host: adopt {pane}: {e:#}");
+        match self.cfg.oc.get(pane).await {
+            Ok(Some(info))
+                if !info.archived
+                    && info.fleet.as_ref().is_some_and(|m| {
+                        m.instance == self.cfg.oc.instance
+                            && m.host == self.cfg.host
+                            && m.server == self.cfg.session
+                    }) =>
+            {
+                if let Err(err) = self.inventory().await {
+                    eprintln!("agent-fleet host: adopt {pane}: {err:#}");
+                }
             }
+            Ok(_) => {
+                eprintln!("agent-fleet host: adopt {pane}: session is missing, archived or foreign")
+            }
+            Err(err) => eprintln!("agent-fleet host: adopt {pane}: {err}"),
         }
     }
 
-    /// Up under the name `info` carries; the record it had in this pane (the pane-id stub, or
-    /// any other) goes down, `adopted as <name>`, unless another pane still holds that agent.
-    pub(crate) async fn adopted(self: &Arc<Self>, pane: &str, info: &Value) {
-        // The agent quit since `adopt` ran (or the event is replayed after a restart): a bare
-        // shell is not an agent, and nothing would ever take the phantom down.
-        if info["agent"].is_null() {
-            return;
-        }
-        let report = self.next_report.fetch_add(1, Ordering::Relaxed);
-        let mut write = self.panes.write().await;
-        let ran = write.running(pane);
-        let old = ran
-            .as_ref()
-            .map_or_else(|| self.agent_id(pane), |l| l.agent.clone());
-        let epoch = self
-            .agent_listed_ordered(pane, info, None, Instant::now(), report, &mut write)
-            .await;
-        let new = write.running(pane).map(|l| l.agent.clone());
-        let held = write.agents().iter().any(|(_, l)| l.agent == old);
-        if let Some(new) = &new
-            && *new != old
-            && let Some(ran) = &ran
-        {
-            self.hand_over_ordered(ran, report, &mut write);
-        }
-        // With no record of its own, only a session the hub has up in this very pane.
-        let session = ran.map(|l| l.session).or_else(|| {
-            let view = self.view().ok()?;
-            let a = view.state.agents.get(&old)?;
-            (a.pane.as_deref() == Some(pane)).then(|| a.session.clone())
-        });
-        if let Some(new) = new.filter(|n| *n != old && !held) {
-            self.publish(self.presence(Known::AgentDown(AgentDown {
-                agent: old,
-                reason: Some(format!("adopted as {}", crate::spawn::short(&new))),
-                session,
-            })))
-            .await;
-        }
-        drop(write);
-        self.watch_pane(pane.to_string(), epoch);
-    }
-
-    /// Forgets `pane`. `agent.down` is published only if that agent is not alive in another pane
-    /// (a moved pane, or herdr restored with the agent elsewhere).
+    #[cfg(test)]
     pub(crate) async fn agent_down(self: &Arc<Self>, pane: &str, reason: &str) {
         self.agent_down_of(pane, None, reason).await;
     }
@@ -2104,16 +1403,11 @@ impl Host {
             return;
         }
         let Some(l) = ran else { return };
-        if write.agents().iter().any(|(_, o)| o.agent == l.agent) {
-            self.hand_over_ordered(&l, report, &mut write);
-            return;
-        }
-        // Every attempt made on it is an older one now.
-        self.ended(&l.agent);
+        // Another OpenCode session with the same name cannot inherit this birth.
+        // Publish the exact generation; the hub fold ignores a late down for a replacement.
         // Read before `agent.down` is applied: it drops the agent, and its spawn record with it
-        // once that is 24 h old. Only a real close retires; a pane its agent merely left, or a
-        // herdr listing gap, leaves a live shell in the tree.
-        let closed = matches!(reason, "pane closed" | "workspace closed");
+        // once that is 24 h old. Inventory passes an epoch only on confirmed closure.
+        let closed = epoch.is_some() || matches!(reason, "pane closed" | "workspace closed");
         let target = closed.then(|| self.retire_target(&l.agent)).flatten();
         let written = self
             .publish(self.presence(Known::AgentDown(AgentDown {
@@ -2123,10 +1417,10 @@ impl Host {
             })))
             .await;
         // A written down the fold did not take: a newer incarnation holds the name.
-        if written
-            && self
+        if !written
+            || !self
                 .view()
-                .is_ok_and(|v| v.state.agents.contains_key(&l.agent))
+                .is_ok_and(|v| !v.state.agents.contains_key(&l.agent))
         {
             eprintln!(
                 "agent-fleet host: {} is up in a newer session: nothing cleaned",
@@ -2134,7 +1428,20 @@ impl Host {
             );
             return;
         }
-        // A closed pane's agent is gone, so is any use of its scratch dir: remove it now,
+        // A spooled down is durable but does not authorize any local deletion.
+        // Check the exact last birth even if a replacement has already come and gone.
+        let Ok(hub) = self.client.state().await else {
+            return;
+        };
+        if hub.agents.contains_key(&l.agent)
+            || hub.agents.last_session(&l.agent) != Some(l.session.as_str())
+            || crate::cache::respawning(&hub, &l.agent)
+        {
+            return;
+        }
+        // Invalidate attempts only after the hub confirms this exact incarnation ended.
+        self.ended(&l.agent);
+        // A closed agent is gone, so is any use of its scratch dir: remove it now,
         // not in the retire that may follow. That one can end minutes later, when a respawn
         // under the same name already uses the dir; and none follows for a handoff's old
         // agent, a tree already removed or, on a close alone, a repo without a `retire` hook.
@@ -2149,33 +1456,6 @@ impl Host {
         }
         if let Some((repo, wt, issue)) = target {
             self.retire_closed(l.agent, repo, wt, issue);
-        }
-    }
-
-    /// `closed` no longer runs its agent but other panes of that name do. If the hub holds the
-    /// agent in `closed`'s session, they speak for it from now: else nobody could end it.
-    fn hand_over_ordered(&self, closed: &Local, report: u64, write: &mut PaneWrite<'_>) {
-        if self.session_of(&closed.agent).as_ref() != Some(&closed.session) {
-            return;
-        }
-        let others: Vec<(String, u64)> = write
-            .agents()
-            .into_iter()
-            .filter(|(_, l)| l.agent == closed.agent)
-            .map(|(p, l)| (p, l.epoch))
-            .collect();
-        for (pane, epoch) in others {
-            let adopted = PaneMove::Adopted {
-                epoch,
-                session: closed.session.clone(),
-                seen: report,
-            };
-            if !write.apply(&pane, adopted) {
-                eprintln!(
-                    "agent-fleet host: {pane} did not take {}'s session",
-                    closed.agent
-                );
-            }
         }
     }
 
@@ -2235,7 +1515,16 @@ impl Host {
                     return;
                 }
             };
-            let done = match crate::spawn::retire_in(&host, &repo, &wt, &agent).await {
+            let lease = crate::retire::Lease {
+                host: &host,
+                tree: &t,
+                attempt,
+                marker: marked.as_deref(),
+                owner: "",
+                request: None,
+            };
+            let done = match crate::spawn::retire_in(&host, &repo, &wt, &agent, Some(&lease)).await
+            {
                 Ok(()) => !Path::new(&wt).exists(),
                 Err(e) => {
                     host.retire_refused(&agent, &repo, issue, &wt, &e).await;
@@ -2337,15 +1626,13 @@ impl Host {
         self.tell_ref(to, kind, "disk-sweep", text).await
     }
 
-    /// Attribute extra trees to agents (inline: in memory plus one git call per cwd), then hand
-    /// the removals to a spawned task, so `lsof`, git and `uv cache prune` never block the scan
-    /// loop. At most one task runs at a time; its result is applied by a later scan.
+    /// Schedule disk work without inferring ownership from names or directory sightings.
     async fn sweep_once(
         self: &Arc<Self>,
         sw: &mut Sweeps,
-        tops: &BTreeMap<String, BTreeSet<String>>,
+        _tops: &BTreeMap<String, BTreeSet<String>>,
         repos: &[String],
-        named: &BTreeMap<String, Option<String>>,
+        _named: &BTreeMap<String, Option<String>>,
         state: &crate::state::State,
     ) {
         if sw.job.as_ref().is_some_and(|j| j.is_finished())
@@ -2379,55 +1666,40 @@ impl Host {
                 Err(e) => eprintln!("agent-fleet host: repo clean task: {e}"),
             }
         }
-        let herdr_root = scan::herdr_worktrees().map(|r| scan::real(&r.to_string_lossy()));
+        let checkouts: Vec<(String, PathBuf)> = match self.cfg.checkouts_now() {
+            Ok(c) => c.into_iter().collect(),
+            Err(e) => {
+                eprintln!("agent-fleet host: disk sweep deferred: connected repos: {e:#}");
+                return;
+            }
+        };
+        let dirs: Vec<PathBuf> = checkouts.iter().map(|(_, p)| p.clone()).collect();
+        let worktree_roots = match registered_worktree_roots(&dirs) {
+            Ok(roots) => roots,
+            Err(e) => {
+                eprintln!("agent-fleet host: disk sweep deferred: {e:#}");
+                return;
+            }
+        };
         let spawned_trees: HashSet<String> = state
             .spawns
             .values()
-            .filter_map(|s| s.result()?.worktree.as_deref().map(scan::real))
+            .flat_map(|s| {
+                s.result()
+                    .and_then(|r| r.worktree.as_deref())
+                    .into_iter()
+                    .chain(s.request.worktree.as_deref())
+            })
+            .map(str::to_string)
             .collect();
-        let now = Utc::now();
-        for (agent, tops) in tops {
-            let own = crate::spawn::find_spawn(state, agent)
-                .and_then(|s| s.result()?.worktree.as_deref().map(scan::real));
-            // Another agent's herdr worktree, or any tree under herdr's directory, is never an
-            // agent's "extra": only scratch trees and other checkouts' worktrees are.
-            let tops: Vec<String> = tops
-                .iter()
-                .filter(|t| !is_herdr_tree(t, herdr_root.as_deref(), &spawned_trees))
-                .cloned()
-                .collect();
-            sw.dirty |= crate::sweep::record(&mut sw.attr, agent, own.as_deref(), &tops);
-            // A sighting alone never writes the marker — a worker may only have `cd`'d in:
-            // it lands when the tree was provably made while this agent was up, never for a
-            // lead. The record above stands either way.
-            for t in &tops {
-                if scan::marked_agent(t).is_none()
-                    && sw.attr.get(agent).is_some_and(|s| s.contains(t))
-                    && crate::sweep::markable(state, agent, t, now)
-                {
-                    crate::sweep::mark(t, agent);
-                }
-            }
-        }
-        // The other attribution of #442: a linked worktree of a scanned repo with no fleet
-        // marker, whose directory or branch names exactly one of this host's agents and whose
-        // gitdir was made while it was up, is that agent's extra tree — recorded like a cwd
-        // sighting and marked so every later path treats it as fleet-made. A herdr worktree
-        // or a spawn's is nobody's extra, as the cwd sighting above filters them.
-        for (t, branch) in named {
-            if is_herdr_tree(t, herdr_root.as_deref(), &spawned_trees)
-                || sw.attr.values().any(|s| s.contains(t))
-                || scan::marked_agent(t).is_some()
-            {
-                continue;
-            }
-            if let Some(agent) =
-                crate::sweep::claim(state, &self.cfg.host, t, branch.as_deref(), now)
-            {
-                sw.dirty |=
-                    crate::sweep::record(&mut sw.attr, &agent, None, std::slice::from_ref(t));
-                crate::sweep::mark(t, &agent);
-            }
+        if spawned_trees
+            .iter()
+            .any(|p| !path_without_symlinks(Path::new(p)))
+        {
+            eprintln!(
+                "agent-fleet host: disk sweep deferred: spawn tree path is unreadable or contains a symlink"
+            );
+            return;
         }
         // Dirty until a save lands, so a failed one is retried on the next scan.
         if sw.dirty {
@@ -2494,7 +1766,7 @@ impl Host {
                 self.cfg.data_dir.clone(),
             ])
             .chain(repos.iter().map(PathBuf::from))
-            .chain(herdr_root.iter().map(PathBuf::from))
+            .chain(worktree_roots.iter().cloned())
             .collect();
         let short = crate::sweep::short_filesystems(
             &fleet_roots,
@@ -2542,14 +1814,6 @@ impl Host {
         if gone.is_empty() && why.is_none() {
             return;
         }
-        let checkouts: Vec<(String, PathBuf)> = self
-            .cfg
-            .checkouts_now()
-            .map(|c| c.into_iter().collect())
-            .unwrap_or_else(|e| {
-                eprintln!("agent-fleet host: disk sweep: connected repos: {e:#}");
-                Vec::new()
-            });
         // The repos' own `[sweep] clean` joins a due sweep under pressure, at most once an
         // interval (#430); nobody to run it, or a clean still running, spends no claim. It
         // goes on its own task: 15 minutes of it must not hold the reaping below.
@@ -2581,7 +1845,7 @@ impl Host {
             })
             .collect();
         // Leftover transcripts sit under the roots the fleet's trees grow in (#443): the
-        // fleet roots, the scratch root, herdr's worktree dir and every parent a recorded
+        // fleet roots, the scratch root, registered worktree dirs and every parent a recorded
         // spawn created — or was asked to create — its tree in: the backlog dead folders
         // gather under.
         let mut transcript_roots: Vec<PathBuf> = spawned_trees
@@ -2595,7 +1859,7 @@ impl Host {
             )
             .filter_map(|t| Path::new(t).parent().map(Path::to_path_buf))
             .collect();
-        transcript_roots.extend(herdr_root.iter().map(PathBuf::from));
+        transcript_roots.extend(worktree_roots.iter().cloned());
         transcript_roots.sort();
         transcript_roots.dedup();
         // And a folder name a live agent's tree still claims is never a leftover: its
@@ -2609,12 +1873,7 @@ impl Host {
                     .and_then(|r| r.worktree.as_deref())
                     .or(s.request.worktree.as_deref())
             })
-            .flat_map(|w| {
-                [
-                    crate::transcripts::encode(w),
-                    crate::transcripts::encode(&scan::real(w)),
-                ]
-            })
+            .map(crate::transcripts::encode)
             .chain(
                 sw.attr
                     .iter()
@@ -2646,19 +1905,8 @@ impl Host {
             asked,
             free_before: crate::sweep::free_by_fs(&fleet_roots, self.fs),
             roots: fleet_roots,
-            // herdr's and every spawn's trees are never orphans, however their HEAD stands:
-            // a lead's tree may be detached (#226).
-            not_orphans: herdr_root,
-            spawn_trees: spawned_trees
-                .iter()
-                .cloned()
-                .chain(
-                    state
-                        .spawns
-                        .values()
-                        .filter_map(|s| s.request.worktree.as_deref().map(scan::real)),
-                )
-                .collect(),
+            worktree_roots,
+            spawn_trees: spawned_trees,
         };
         let host = self.clone();
         sw.job = Some(tokio::spawn(async move {
@@ -2679,7 +1927,22 @@ impl Host {
             // Its attributed extra trees retire under its own tree's guards (#442), its
             // cargo target as before; both land in the one report.
             let mut rep = crate::sweep::Report::default();
-            self.reap_extras(&mut rep, &job.attr, &job.live, agent)
+            let mut safe_attr = job.attr.clone();
+            if let Some(trees) = safe_attr.get_mut(agent) {
+                trees.retain(|tree| {
+                    let protected = !path_without_symlinks(Path::new(tree))
+                        || is_protected_tree(tree, &job.worktree_roots, &job.spawn_trees);
+                    if protected {
+                        rep.kept.push((
+                            tree.clone(),
+                            0,
+                            "registered or unverified tree; not an extra".into(),
+                        ));
+                    }
+                    !protected
+                });
+            }
+            self.reap_extras(&mut rep, &safe_attr, &job.live, agent)
                 .await;
             let trep =
                 crate::sweep::reap_retired(agent, &job.live_names, cache.as_deref(), probe).await;
@@ -2732,7 +1995,13 @@ impl Host {
             let mut trees = Vec::new();
             let mut made = Vec::new();
             for repo in &job.repos {
+                if !plain_directory(Path::new(repo)) {
+                    continue;
+                }
                 for t in crate::sweep::linked_trees(repo).await {
+                    if !path_without_symlinks(&t) {
+                        continue;
+                    }
                     trees.push(t.clone());
                     made.push((t, repo.clone()));
                 }
@@ -2752,22 +2021,33 @@ impl Host {
                 .as_ref()
                 .map(|c| c.detached_tree_globs.clone())
                 .unwrap_or_default();
+            let eligible: Vec<PathBuf> = trees
+                .into_iter()
+                .filter(|t| {
+                    path_without_symlinks(t)
+                        && !is_protected_tree(
+                            &t.to_string_lossy(),
+                            &job.worktree_roots,
+                            &job.spawn_trees,
+                        )
+                })
+                .collect();
             let trees = crate::sweep::orphan_candidates(
-                &trees,
+                &eligible,
                 Path::new(&scan::real(&job.scratch.to_string_lossy())),
                 &temp,
                 &globs,
-                job.not_orphans.as_deref(),
+                None,
                 &job.spawn_trees,
             );
-            let mut rep = crate::sweep::sweep_orphans(
+            let mut rep = crate::sweep::sweep_orphans_with_host(
+                self,
                 &trees,
                 &job.attr,
                 &job.live,
                 &job.live_names,
                 cache.as_deref(),
-                probe,
-                crate::sweep::real_pr_head,
+                (probe, crate::sweep::real_pr_head),
             )
             .await;
             rep.short = job.short.clone();
@@ -2996,51 +2276,11 @@ impl Host {
         Some(text)
     }
 
-    /// The bare panes herdr keeps — restored shells with no agent in them — as shell pid →
-    /// pane. A failure means none are proved: every tree a holder sits in is kept.
-    async fn shell_panes(&self) -> HashMap<u32, ShellPane> {
-        let mut out = HashMap::new();
-        let Ok(list) = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await else {
-            return out;
-        };
-        for a in list["agents"].as_array().into_iter().flatten() {
-            if !a["agent"].is_null() {
-                continue;
-            }
-            let Some(pane) = a["pane_id"].as_str() else {
-                continue;
-            };
-            let info = herdr_call(
-                &self.cfg.herdr_socket,
-                "pane.process_info",
-                json!({ "pane_id": pane }),
-            )
-            .await;
-            if let Some(pid) = info
-                .ok()
-                .and_then(|i| i["process_info"]["shell_pid"].as_u64())
-            {
-                out.insert(
-                    pid as u32,
-                    ShellPane {
-                        pane: pane.to_string(),
-                        workspace: a["workspace_id"].as_str().unwrap_or_default().to_string(),
-                    },
-                );
-            }
-        }
-        out
-    }
-
     /// The shared read a guarded dead-tree retire takes once for all candidates (#438, #442).
     async fn dead_scan<'a>(&self, state: &'a crate::state::State) -> DeadScan<'a> {
-        let names = self.panes.read().names();
         DeadScan {
             state,
             now: Utc::now(),
-            shells: self.shell_panes().await,
-            names,
-            wtl: HashMap::new(),
             procs: tokio::task::spawn_blocking(scan::Procs::read)
                 .await
                 .unwrap_or_default(),
@@ -3049,8 +2289,8 @@ impl Host {
     }
 
     /// One claimed tree's guarded retire (#438, #442): `claim` proves it dead-owned, then
-    /// commits must sit on a remote or a merged or closed PR's tip, `open_in` may find only
-    /// idle shells of panes tied to an owner — closed first — and the same `assess`/`finish`
+    /// commits must sit on a remote or a merged or closed PR's tip, `open_in` must
+    /// find no holders, and the same `assess`/`finish`
     /// a `retire --worktree` runs removes it, `stash` writing the uncommitted work. A kept
     /// tree's reason lands in `rep.kept`; with `claim.stash_kept` its work leaves as patches
     /// first, so a kept tree is never the only copy.
@@ -3063,6 +2303,10 @@ impl Host {
         repo: &str,
         claim: &Candidacy,
     ) {
+        if let Err(e) = crate::retire::creation_proven(cx.state, &self.cfg.host, t) {
+            rep.kept.push((t.into(), 0, format!("{e:#}")));
+            return;
+        }
         // A kept extra tree's work leaves as patches before its reason lands (#442): every
         // refusal goes through `keep`, so the tree is never the only copy.
         let keep = |rep: &mut crate::sweep::Report, ahead: Option<u64>, why: String| {
@@ -3120,59 +2364,8 @@ impl Host {
                 return;
             }
         };
-        // `unseen` counts only same-uid processes the probe could not read — other
-        // uids' hardened daemons never land in it, as the orphan `judge` ignores.
-        if !cx.wtl.contains_key(repo) {
-            let v = herdr_call(
-                &self.cfg.herdr_socket,
-                "worktree.list",
-                json!({ "cwd": repo }),
-            )
-            .await
-            .ok()
-            .and_then(|w| w["worktrees"].as_array().cloned())
-            .unwrap_or_default();
-            cx.wtl.insert(repo.to_string(), v);
-        }
-        // The label an owner's spawn wrote on this worktree at `worktree.create`.
-        let wants: HashSet<String> = cx
-            .state
-            .spawns
-            .values()
-            .filter(|s| {
-                claim.os.contains(&s.request.agent)
-                    && (s
-                        .request
-                        .worktree
-                        .as_deref()
-                        .is_some_and(|w| scan::real(w) == t)
-                        || s.result()
-                            .and_then(|r| r.worktree.as_deref())
-                            .is_some_and(|w| scan::real(w) == t))
-            })
-            .map(|s| crate::spawn::label_of(&s.request))
-            .collect();
-        let owned_ws = cx.wtl[repo]
-            .iter()
-            .find(|w| w["path"].as_str().is_some_and(|p| scan::real(p) == t))
-            .filter(|w| w["label"].as_str().is_some_and(|l| wants.contains(l)))
-            .and_then(|w| w["open_workspace_id"].as_str());
-        let shorts: HashSet<&str> = claim.os.iter().map(|o| crate::spawn::short(o)).collect();
-        // An idle shell counts only in a pane tied to a dead owner — the pane-name
-        // memory, or the worktree's label on the workspace it sits in. A shell in any
-        // other pane is a stranger's: the tree stays.
-        let tied: HashMap<u32, &str> = cx
-            .shells
-            .iter()
-            .filter(|(_, p)| {
-                cx.names
-                    .get(&p.pane)
-                    .is_some_and(|n| shorts.contains(n.as_str()))
-                    || owned_ws.is_some_and(|ws| !p.workspace.is_empty() && ws == p.workspace)
-            })
-            .map(|(pid, p)| (*pid, p.pane.as_str()))
-            .collect();
-        let shell_panes: BTreeSet<u32> = tied.keys().copied().collect();
+        // V2 cannot attribute shell PIDs to a session. All holders count.
+        let shell_panes = BTreeSet::new();
         // A same-uid unreadable pid keeps the tree only when it started at or
         // after its birth — session daemons older than it cannot have entered.
         // Under the floor (#577) an unreadable process keeps no tree whose
@@ -3267,11 +2460,6 @@ impl Host {
         } else {
             Vec::new()
         };
-        let slug = crate::spawn::slug_of(Path::new(repo));
-        let merged = |sha: &str| {
-            slug.as_deref()
-                .is_some_and(|r| crate::retire::merged_head(r, sha))
-        };
         let reviewer = cx
             .state
             .spawns
@@ -3307,10 +2495,8 @@ impl Host {
             decide_cmd: &decide_cmd,
             cache: &cache,
             extra: &extra,
-            merged: &merged,
             reviewer,
             transcripts: &transcripts,
-            protect: Some(crate::retire::protect_for(cx.state, &self.cfg.host, None)),
         };
         // Nothing is resolved or closed unless the read itself says the retire goes.
         match crate::retire::assess(&plan, t, Some(crate::retire::Decide::Stash)) {
@@ -3321,11 +2507,6 @@ impl Host {
             crate::retire::Ready::Go => {}
             _ => return,
         }
-        let panes: Vec<String> = probe
-            .holders
-            .iter()
-            .filter_map(|p| tied.get(p).map(|s| s.to_string()))
-            .collect();
         // The table owns the move: a retire starts only on a dead tree, and ends in one of
         // its two listed exits.
         let start = crate::tree::Event::RetireStart {
@@ -3358,13 +2539,24 @@ impl Host {
                 return;
             }
         };
+        let recheck =
+            || crate::retire::claim_recheck(self, t, attempt, claim.marked.as_deref(), "");
+        let lease = crate::retire::Lease {
+            host: self,
+            tree: t,
+            attempt,
+            marker: claim.marked.as_deref(),
+            owner: "",
+            request: None,
+        };
         let outcome = crate::retire::guarded_panes(
             &plan,
             t,
             Some(crate::retire::Decide::Stash),
             crate::retire::WAIT,
-            &panes,
-            &self.cfg.herdr_socket,
+            &[],
+            &recheck,
+            &lease,
         )
         .await;
         let ended = match &outcome {
@@ -3431,7 +2623,7 @@ impl Host {
     /// of the log gives it to this attempt, resolves the stale spawn claims on it, and checks
     /// nothing came alive meanwhile. `Ok` holds the tree live here until dropped; `Err` says
     /// why not, after ending the claim if one was written.
-    async fn claim_tree(
+    pub(crate) async fn claim_tree(
         &self,
         t: &str,
         attempt: DateTime<Utc>,
@@ -3439,32 +2631,84 @@ impl Host {
         os: &[String],
         after: Duration,
     ) -> Result<LiveRetire<'_>, &'static str> {
+        self.claim_tree_for_request(t, attempt, marked, os, after, None)
+            .await
+    }
+
+    pub(crate) async fn claim_tree_for_request(
+        &self,
+        t: &str,
+        attempt: DateTime<Utc>,
+        marked: Option<&str>,
+        os: &[String],
+        after: Duration,
+        request: Option<&str>,
+    ) -> Result<LiveRetire<'_>, &'static str> {
         let key = crate::state::worktree_key(&self.cfg.host, t);
         let live = LiveRetire::new(&self.retiring_live, key.clone(), attempt);
-        let wrote = self
-            .publish(self.presence(Known::WorktreeRetiring(WorktreeRetiring {
-                host: self.cfg.host.clone(),
-                path: t.to_string(),
-                by: self.cfg.host.clone(),
-                at: attempt,
-                agent: marked.map(str::to_string),
-            })))
-            .await;
+        // A destructive lease must never be acknowledged only by the local spool.
+        let event = self.presence(Known::WorktreeRetiring(WorktreeRetiring {
+            host: self.cfg.host.clone(),
+            path: t.to_string(),
+            by: self.cfg.host.clone(),
+            at: attempt,
+            agent: marked.map(str::to_string),
+        }));
+        let event = if let Some(id) = request {
+            event.re(id)
+        } else {
+            event
+        };
+        if self.client.write_exclusive(&event).await.is_err() {
+            // A lost response can still have committed this exact attempt on the hub.
+            if self.client.state().await.is_ok_and(|s| {
+                s.retiring.get(&key).is_some_and(|r| {
+                    r.by == self.cfg.host && r.at == attempt && r.agent.as_deref() == marked
+                })
+            }) {
+                self.end_retire(t, attempt, false).await;
+            }
+            return Err("hub did not accept the retire claim");
+        }
+        let event = event.into_event();
+        let appended = { self.replica.lock().unwrap().append(&event).is_ok() };
+        if !appended {
+            self.end_retire(t, attempt, false).await;
+            return Err("retire claim could not be recorded locally");
+        }
         let mine = |s: &State| {
-            s.retiring
-                .get(&key)
-                .is_some_and(|r| r.by == self.cfg.host && r.at == attempt)
+            s.retiring.get(&key).is_some_and(|r| {
+                r.by == self.cfg.host && r.at == attempt && r.agent.as_deref() == marked
+            }) && request.is_none_or(|id| {
+                s.path_retires.get(id).is_some_and(|r|
+                matches!(r.phase, crate::state::PathRetirePhase::Running { at } if at == attempt))
+            })
         };
         let view = |what: &str| {
             self.view()
                 .inspect_err(|e| eprintln!("agent-fleet host: retire of {t}: {what}: {e:#}"))
         };
-        if !(wrote && view("its claim is unread").is_ok_and(|v| mine(&v.state))) {
-            // An end names its attempt: one that is not current changes nothing.
-            if wrote {
-                self.end_retire(t, attempt, false).await;
-            }
+        if !self.client.state().await.is_ok_and(|s| {
+            mine(&s) && crate::retire::creation_proven(&s, &self.cfg.host, t).is_ok()
+        }) || !view("its claim is unread").is_ok_and(|v| mine(&v.state))
+        {
+            self.end_retire(t, attempt, false).await;
             return Err("its retire claim was not taken");
+        }
+        // MAX is the explicit manual-retire mode. Its sole exempt occupant is the
+        // agent the operator requested; all other occupants and in-flight spawns veto.
+        if after == Duration::MAX {
+            let owner = os.first().map(String::as_str).unwrap_or("");
+            let valid = self.client.state().await.is_ok_and(|s| {
+                mine(&s)
+                    && crate::retire::creation_proven(&s, &self.cfg.host, t).is_ok()
+                    && crate::retire::new_occupant(&s, &self.cfg.host, t, owner).is_none()
+            });
+            if !valid {
+                self.end_retire(t, attempt, false).await;
+                return Err("manual retire ownership or occupancy is unproven");
+            }
+            return Ok(live);
         }
         // A stale spawn record of an agent that is gone stops claiming the path: written now,
         // from the log as it is after the claim. A spawn still in flight keeps the tree.
@@ -3490,6 +2734,7 @@ impl Host {
                     pane: None,
                     worktree: None,
                     error: Some("the agent is gone; its stale claim is resolved".into()),
+                    detail: None,
                 }))
                 .re(&id),
             )
@@ -3510,19 +2755,19 @@ impl Host {
     /// Writes the end of this process's retire of `t` (attempt `at`), trying a few times: a
     /// write that fails is not left unnoticed. When all fail, the retire is no longer live here
     /// and `recover_retires` ends it on a later pass.
-    async fn end_retire(&self, t: &str, at: DateTime<Utc>, done: bool) {
+    pub(crate) async fn end_retire(&self, t: &str, at: DateTime<Utc>, done: bool) {
         for _ in 0..3 {
-            let sent = self
-                .publish(
-                    self.presence(Known::WorktreeRetireEnded(WorktreeRetireEnded {
-                        host: self.cfg.host.clone(),
-                        path: t.to_string(),
-                        done,
-                        at,
-                    })),
-                )
-                .await;
-            if sent {
+            let event = self.presence(Known::WorktreeRetireEnded(WorktreeRetireEnded {
+                host: self.cfg.host.clone(),
+                path: t.to_string(),
+                done,
+                at,
+            }));
+            if self.client.write_exclusive(&event).await.is_ok() {
+                let event = event.into_event();
+                if let Err(err) = self.replica.lock().unwrap().append(&event) {
+                    eprintln!("agent-fleet host: retire end replica append: {err}");
+                }
                 return;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
@@ -3752,7 +2997,7 @@ impl Host {
     /// The extra worktrees `agent-trees.json` attributes to a retiring agent (#442): each one
     /// provably fleet-made — the marker names it, or it sits under the scratch roots an
     /// agent's own `git worktree add` lands in — retires under its own tree's guards
-    /// (`retire_tree`): a tied idle pane shell is no holder, its commits must sit on a remote
+    /// (`retire_tree`): any process holding the tree blocks removal, its commits must sit on a remote
     /// or a merged or closed PR's tip, uncommitted work is stashed. What still cannot go keeps
     /// its work in patches and is reported, never silently dropped.
     async fn reap_extras(
@@ -3860,190 +3105,309 @@ impl Host {
         }
     }
 
-    /// herdr's current list, reconciled against what the hub believes about this session: agents
-    /// it has but herdr does not are marked down. Returns the panes to watch.
+    /// Reconcile only sessions owned by this host. An incomplete list, a failed
+    /// lookup or a failed status read never proves that an agent disappeared.
     async fn inventory(self: &Arc<Self>) -> Result<Vec<(String, u64)>> {
-        // One sequence for every row of this list. A detection applied after it has a newer one,
-        // so this older answer cannot take it down (#535).
         let report = self.next_report.fetch_add(1, Ordering::Relaxed);
         let asked = Instant::now();
-        // The hub's view, not the replica's: at start the replica may not have synced yet. Read
-        // before the list so no session it names can be newer than the panes it is paired with.
-        let hub = self.client.state().await.ok();
-        let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
-        let entries: Vec<&Value> = list["agents"].as_array().into_iter().flatten().collect();
-        // A pane at its shell holds no agent (#402): it is not up, only maybe reported below.
-        let running: HashSet<&str> = entries
-            .iter()
-            .filter(|a| !a["agent"].is_null())
-            .filter_map(|a| a["pane_id"].as_str())
-            .collect();
-        let known = match &hub {
-            Some(s) => s.clone(),
-            None => self.view()?.state.clone(),
-        };
-        // Panes herdr lists with no program in them: what ran there ended.
-        let shells: HashSet<&str> = entries
-            .iter()
-            .filter(|a| a["agent"].is_null())
-            .filter_map(|a| a["pane_id"].as_str())
-            .collect();
-
-        // The whole reconciliation is one ordered report: absence, detections, downs and shell
-        // reports are decided against one pane state, with no watcher or adoption in between.
-        let mut write = self.panes.write().await;
-        let mut gone: Vec<(String, Local)> = Vec::new();
-        for pane in write.ids() {
-            if running.contains(pane.as_str()) {
+        let hub = self
+            .client
+            .state()
+            .await
+            .ok()
+            .or_else(|| self.view().ok().map(|v| v.state.clone()));
+        let sessions = self.cfg.oc.list().await?;
+        let listed: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
+        let mut rows = Vec::new();
+        for session in sessions {
+            let Some(meta) = session.fleet.as_ref() else {
+                continue;
+            };
+            if meta.host != self.cfg.host
+                || meta.server != self.cfg.session
+                || meta.agent != self.agent_id(&meta.name)
+                || session.archived
+            {
                 continue;
             }
-            let ran = write.running(&pane);
-            let listed = entries.iter().any(|a| a["pane_id"] == pane.as_str());
-            if write.apply(
-                &pane,
-                PaneMove::Unlisted {
-                    listed,
-                    seen: report,
-                },
-            ) && let Some(l) = ran
-            {
-                gone.push((pane, l));
-            }
-        }
-
-        let mut watch = Vec::new();
-        for a in entries.iter().filter(|a| !a["agent"].is_null()) {
-            let pane = a["pane_id"].as_str().unwrap_or_default().to_string();
-            let epoch = self
-                .agent_listed_ordered(&pane, a, hub.as_ref(), asked, report, &mut write)
-                .await;
-            watch.push((pane, epoch));
-        }
-        let live: HashSet<String> = write.agents().into_iter().map(|(_, l)| l.agent).collect();
-        let prefix = self.agent_id("");
-        let at_shell = gone
-            .iter()
-            .map(|(p, l)| (p.as_str(), &l.agent))
-            .chain(
-                known
-                    .agents
-                    .iter()
-                    .filter_map(|(id, a)| Some((a.pane.as_deref()?, id))),
-            )
-            .filter(|(p, a)| shells.contains(p) && a.starts_with(&prefix) && !live.contains(*a))
-            .map(|(_, a)| a.clone())
-            .collect::<BTreeSet<String>>();
-        for agent in &at_shell {
-            self.ended(agent);
-        }
-        // The down of a pane that was removed carries the session that pane held. A hub-known
-        // agent with no such pane carries only the hub's own session when that session is not a
-        // newer replacement already up elsewhere (#531 round 3).
-        let mut down: BTreeMap<String, Option<String>> = BTreeMap::new();
-        for (_, l) in &gone {
-            if live.contains(&l.agent) {
-                self.hand_over_ordered(l, report, &mut write);
-            } else if l.agent.starts_with(&prefix) {
-                let held = self.session_of(&l.agent).as_ref() == Some(&l.session);
-                let session = down.entry(l.agent.clone()).or_default();
-                if held || session.is_none() {
-                    *session = Some(l.session.clone());
+            let registered = hub
+                .as_ref()
+                .and_then(|h| h.agents.get(&meta.agent))
+                .is_some_and(|agent| agent.pane.as_deref() == Some(session.id.as_str()));
+            if !registered {
+                // Creation alone is not presence. Bind the first generation to the
+                // recorded spawn and its actual brief before publishing agent.up.
+                let Some(spawn) = meta.spawn.as_deref() else {
+                    continue;
+                };
+                let valid_spawn = hub
+                    .as_ref()
+                    .and_then(|h| h.spawns.get(spawn))
+                    .is_some_and(|s| s.request.agent == meta.agent && s.request.host == meta.host);
+                if !valid_spawn {
+                    continue;
+                }
+                let brief = crate::spawn::brief_id(spawn);
+                if self.cfg.oc.turn_proven(&session.id, &brief).await != Ok(true) {
+                    continue;
                 }
             }
+            let state = match self.cfg.oc.status(&session.id).await {
+                Ok(crate::opencode::Status::Idle) => "idle",
+                Ok(crate::opencode::Status::Working) => "working",
+                Ok(crate::opencode::Status::Blocked(_)) => "blocked",
+                Err(err) => {
+                    eprintln!("agent-fleet host: status {} unknown: {err}", session.id);
+                    continue;
+                }
+            };
+            let info = json!({"name":meta.name,"agent":session.agent,
+                "agent_status":state,"agent_session":{"value":session.id}});
+            rows.push((session.id, info));
         }
-        for (id, a) in &known.agents {
-            if id.starts_with(&prefix) && !live.contains(id) {
-                down.entry(id.clone())
-                    .or_insert_with(|| (!a.session.is_empty()).then(|| a.session.clone()));
+        let mut known: Vec<_> = self
+            .panes
+            .read()
+            .agents()
+            .map(|(id, l)| (id.clone(), l.epoch, l.agent.clone()))
+            .collect();
+        // A session may have been closed while this host was offline. Only a
+        // hub-confirmed birth in our namespace can supply the missing generation.
+        let mut recovery = HashMap::new();
+        if let Some(snapshot) = hub.as_ref() {
+            let prefix = self.agent_id("");
+            for (agent, birth) in snapshot.agents.iter() {
+                let Some(id) = birth.pane.as_deref() else {
+                    continue;
+                };
+                if birth.host != self.cfg.host
+                    || !agent.starts_with(&prefix)
+                    || !id.starts_with("ses_")
+                    || birth.session.is_empty()
+                    || listed.contains(id)
+                    || known.iter().any(|(known, _, _)| known == id)
+                {
+                    continue;
+                }
+                let epoch = self.next_epoch.fetch_add(1, Ordering::Relaxed);
+                recovery.insert(
+                    id.to_owned(),
+                    Local {
+                        agent: agent.clone(),
+                        epoch,
+                        session: birth.session.clone(),
+                        state: birth.state,
+                        working: 0,
+                        seen: report,
+                        name: agent.strip_prefix(&prefix).map(str::to_owned),
+                    },
+                );
+                known.push((id.to_owned(), epoch, agent.clone()));
             }
         }
-        for (agent, session) in down {
-            // A shell where the program was proves it ended; a listing gap proves nothing.
-            if at_shell.contains(&agent) {
-                self.publish_cleared(&agent).await;
+        let mut ended = Vec::new();
+        for (id, epoch, agent) in known {
+            if listed.contains(&id) {
+                continue;
             }
-            self.publish(self.presence(Known::AgentDown(AgentDown {
-                session,
-                agent,
-                reason: Some("gone from herdr".into()),
-            })))
-            .await;
+            // A successful explicit 404 or an archived session is proof; an error,
+            // a filtered or foreign session is not.
+            match self.cfg.oc.get(&id).await {
+                Ok(None) => ended.push((id, epoch)),
+                Ok(Some(info))
+                    if info.archived
+                        && info.fleet.as_ref().is_some_and(|m| {
+                            m.instance == self.cfg.oc.instance
+                                && m.server == self.cfg.session
+                                && m.host == self.cfg.host
+                                && m.agent == agent
+                                && self.agent_id(&m.name) == agent
+                        })
+                        && self.cfg.oc.status(&id).await.is_ok_and(|s| s.stopped()) =>
+                {
+                    ended.push((id, epoch))
+                }
+                Ok(Some(_)) | Err(_) => {}
+            }
         }
-        // After every pane is up: a domain lead listed after the pane hears it too.
-        let was_up: HashSet<String> = known.agents.keys().cloned().collect();
-        for a in entries.iter().filter(|a| a["agent"].is_null()) {
-            let pane = a["pane_id"].as_str().unwrap_or_default();
-            self.at_shell_ordered(pane, a, &was_up, report, &mut write)
+        let mut watch = Vec::new();
+        {
+            let mut write = self.panes.write().await;
+            for (id, info) in rows {
+                let epoch = self
+                    .agent_listed_ordered(&id, &info, hub.as_ref(), asked, report, &mut write)
+                    .await;
+                watch.push((id, epoch));
+            }
+        }
+        for (id, epoch) in ended {
+            if let Some(local) = recovery.remove(&id) {
+                let mut write = self.panes.write().await;
+                if write.running(&id).is_some()
+                    || !self.client.state().await.is_ok_and(|s| {
+                        s.agents.get(&local.agent).is_some_and(|birth| {
+                            birth.session == local.session && birth.pane.as_deref() == Some(&id)
+                        })
+                    })
+                    || !write.apply(&id, PaneMove::Detected(local))
+                {
+                    continue;
+                }
+            }
+            self.agent_down_of(&id, Some(epoch), "OpenCode session archived or deleted")
                 .await;
         }
         Ok(watch)
     }
 
-    /// One status watcher per agent generation (herdr scopes `pane.agent_status_changed` to a
-    /// pane). It re-subscribes with backoff whenever herdr drops it, and stops once the pane
-    /// closes or holds a newer agent.
-    fn watch_pane(self: &Arc<Self>, pane: String, epoch: u64) {
-        let host = self.clone();
-        tokio::spawn(async move {
-            let mut wait = Duration::from_secs(1);
-            while host.current(&pane, epoch) {
-                match host.watch(&pane, epoch).await {
-                    Ok(()) => return,
-                    Err(why) => {
-                        bump(&host.n.herdr_errors);
-                        eprintln!("agent-fleet host: watch {pane}: {why:#}; again in {wait:?}");
-                        tokio::time::sleep(wait).await;
-                        wait = backoff(wait);
+    /// Read through the captured watermark before advancing the per-session cursor.
+    /// `/api/event` only wakes this reconciliation; it is not a durable source.
+    async fn reconcile_oc_log(
+        &self,
+        pane: &str,
+        epoch: u64,
+        cursors: &crate::opencode::CursorStore,
+    ) -> Result<()> {
+        let after = cursors.get(&self.cfg.oc.server, pane)?;
+        let mut stream = self.cfg.oc.log(pane, after, false).await?;
+        let mut last = after;
+        let mut compactions = Vec::new();
+        let mut synced = false;
+        let watermark_key = format!("opencode.watermark/{}/{pane}", self.cfg.oc.server);
+        while let Some(event) = stream.next().await {
+            let event = event?;
+            if event["type"] == "log.synced" {
+                if event["aggregateID"].as_str() != Some(pane) {
+                    bail!("session log synchronization identity mismatch");
+                }
+                // Rune may advance the aggregate sequence without persisting
+                // event payloads. A watermark is not a replay cursor: keep the
+                // last actually observed event and reconcile live state below.
+                if let Some(seq) = event["seq"].as_u64() {
+                    if last.is_some_and(|prev| seq < prev) {
+                        bail!("session log watermark regressed");
+                    }
+                    if last != after && last != Some(seq) {
+                        bail!("session log watermark disagrees with received events");
+                    }
+                    let replica = self.replica.lock().unwrap();
+                    let previous = replica
+                        .meta(&watermark_key)?
+                        .map(|value| value.parse::<u64>())
+                        .transpose()?;
+                    if previous.is_some_and(|value| seq < value) {
+                        bail!("session log watermark regressed");
+                    }
+                    if previous != Some(seq) {
+                        replica.set_meta(&watermark_key, &seq.to_string())?;
                     }
                 }
+                synced = true;
+                break;
             }
-        });
-    }
-
-    /// `Ok` when the watch is over for good (agent gone, or superseded); `Err` when it was lost.
-    async fn watch(self: &Arc<Self>, pane: &str, epoch: u64) -> Result<()> {
-        let sub = json!([{ "type": "pane.agent_status_changed", "pane_id": pane }]);
-        let mut sub = herdr_subscribe(&self.cfg.herdr_socket, sub).await?;
-        // Catch up on whatever changed before the subscription existed.
-        let info = herdr_call(
-            &self.cfg.herdr_socket,
-            "agent.get",
-            json!({ "target": pane }),
-        )
-        .await?;
-        if running_agent(&info).is_none() {
-            self.agent_down_of(pane, Some(epoch), "agent left the pane")
-                .await;
+            if event
+                .pointer("/durable/aggregateID")
+                .and_then(Value::as_str)
+                != Some(pane)
+                || event.pointer("/data/sessionID").and_then(Value::as_str) != Some(pane)
+            {
+                bail!("session log identity mismatch");
+            }
+            let seq = event
+                .pointer("/durable/seq")
+                .and_then(Value::as_u64)
+                .context("session log event without sequence")?;
+            if last.is_some_and(|prev| seq <= prev) {
+                bail!("session log sequence is not increasing");
+            }
+            if let Some(kind) = match event["type"].as_str() {
+                Some("session.compaction.ended") => Some("compacted"),
+                Some("session.compaction.failed") => Some("compaction_failed"),
+                _ => None,
+            } {
+                let source = event["id"]
+                    .as_str()
+                    .context("compaction without event ID")?;
+                let created = event["created"]
+                    .as_f64()
+                    .context("compaction without timestamp")?;
+                compactions.push((source.to_owned(), kind, created as i64));
+            }
+            last = Some(seq);
+        }
+        if !synced {
+            bail!("session log ended before synchronization");
+        }
+        // Recheck all three independently after reconnect; empty inbox is not delivery.
+        let _ = self.cfg.oc.inbox(pane).await?;
+        let state = match self.cfg.oc.status(pane).await? {
+            crate::opencode::Status::Idle => AgentState::Idle,
+            crate::opencode::Status::Working => AgentState::Working,
+            crate::opencode::Status::Blocked(_) => AgentState::Blocked,
+        };
+        if !self.current(pane, epoch) {
             return Ok(());
         }
-        self.observe(pane, epoch, agent_state(&info["agent"]["agent_status"]))
-            .await;
-        while let Some(line) = sub.lines.next_line().await? {
-            if !self.current(pane, epoch) {
-                return Ok(());
-            }
-            let Ok(ev) = serde_json::from_str::<Value>(&line) else {
-                eprintln!("agent-fleet host: unreadable herdr event: {line}");
-                continue;
-            };
-            if ev["event"] != "pane.agent_status_changed" {
-                continue;
-            }
-            if ev["data"]["agent"].is_null() {
-                self.agent_down_of(pane, Some(epoch), "agent left the pane")
-                    .await;
-                return Ok(());
-            }
-            self.observe(pane, epoch, agent_state(&ev["data"]["agent_status"]))
-                .await;
+        if !self.observe(pane, epoch, state).await {
+            bail!("session status was not durably recorded");
         }
-        bail!("herdr ended the subscription")
+        let local = self.panes.read().running(pane).cloned();
+        let Some(local) = local.filter(|l| l.epoch == epoch) else {
+            return Ok(());
+        };
+        let recorded = self
+            .view()?
+            .state
+            .agents
+            .get(&local.agent)
+            .is_some_and(|agent| {
+                agent.pane.as_deref() == Some(pane)
+                    && agent.session == local.session
+                    && agent.state == state
+            });
+        if !recorded {
+            bail!("session status is not in the replica");
+        }
+        // On reconnect a completion can be missing from the live plugin. Never
+        // re-apply an earlier generation's events or replay transient start signals.
+        for (source, kind, created) in compactions {
+            let view = self.view()?;
+            let Some(birth) = view.state.agents.get(&local.agent) else {
+                return Ok(());
+            };
+            if birth.session != local.session || !self.current(pane, epoch) {
+                return Ok(());
+            }
+            let Some(ts) = chrono::DateTime::from_timestamp_millis(created) else {
+                bail!("invalid compaction timestamp");
+            };
+            if ts < birth.since {
+                continue;
+            }
+            let payload = json!({"signal":kind, "source_id":source}).to_string();
+            let mut signal = crate::signal::session_event(
+                &view.state,
+                pane,
+                &self.cfg.host,
+                &self.cfg.session,
+                &local.agent,
+                &self.cfg.session,
+                &payload,
+            )?
+            .context("ambiguous compaction owner")?;
+            signal.ts = ts;
+            self.client.write_unspooled(&signal).await?;
+        }
+        if let Some(last) = last {
+            cursors.advance(&self.cfg.oc.server, pane, last)?;
+        }
+        Ok(())
     }
 
     /// Publishes a state change, then records it: a waiter that sees the record can rely on the
     /// event being in the log.
-    async fn observe(&self, pane: &str, epoch: u64, state: AgentState) {
-        self.observe_from(pane, epoch, None, state).await;
+    async fn observe(&self, pane: &str, epoch: u64, state: AgentState) -> bool {
+        self.observe_from(pane, epoch, None, state).await
     }
 
     /// `observe`; a screen verdict names the `was` it was reached from and is dropped when the
@@ -4054,12 +3418,17 @@ impl Host {
         epoch: u64,
         was: Option<AgentState>,
         state: AgentState,
-    ) {
+    ) -> bool {
         let report = self.next_report.fetch_add(1, Ordering::Relaxed);
         let mut write = self.panes.write().await;
-        let Some(l) = write.running(pane) else { return };
-        if l.epoch != epoch || l.state == state || was.is_some_and(|w| w != l.state) {
-            return;
+        let Some(l) = write.running(pane) else {
+            return false;
+        };
+        if l.epoch != epoch || was.is_some_and(|w| w != l.state) {
+            return false;
+        }
+        if l.state == state {
+            return true;
         }
         let logged = self
             .publish(self.presence(Known::AgentState(AgentStateChanged {
@@ -4068,6 +3437,9 @@ impl Host {
                 state,
             })))
             .await;
+        if !logged {
+            return false;
+        }
         write.apply(
             pane,
             PaneMove::Status {
@@ -4078,18 +3450,17 @@ impl Host {
             },
         );
         drop(write);
-        self.seen.notify_waiters();
         self.wake.notify_one();
+        true
     }
 
-    /// Presence is push. If herdr goes away, restarts or speaks another protocol, presence
-    /// retries with backoff; replica sync and delivery keep running meanwhile.
+    /// Reconnect independently of replica sync and mail delivery.
     async fn presence_loop(self: Arc<Self>) {
         let mut wait = Duration::from_secs(1);
         loop {
             let started = Instant::now();
             if let Err(err) = self.presence_once().await {
-                bump(&self.n.herdr_errors);
+                bump(&self.n.opencode_errors);
                 eprintln!("agent-fleet host: presence: {err:#}; again in {wait:?}");
             }
             if started.elapsed() > Duration::from_secs(60) {
@@ -4101,63 +3472,35 @@ impl Host {
     }
 
     async fn presence_once(self: &Arc<Self>) -> Result<()> {
-        let pong = herdr_call(&self.cfg.herdr_socket, "ping", json!({})).await?;
-        if pong["protocol"].as_u64() != Some(HERDR_PROTOCOL) {
-            bail!(
-                "herdr speaks protocol {} but this agent-fleet build knows {HERDR_PROTOCOL}; presence is off",
-                pong["protocol"]
-            );
-        }
-        let subs = json!([
-            { "type": "pane.agent_detected" }, { "type": "pane.closed" },
-            { "type": "pane.exited" }, { "type": "workspace.closed" }
-        ]);
-        let mut sub = herdr_subscribe(&self.cfg.herdr_socket, subs).await?;
-        for (pane, epoch) in self.inventory().await? {
-            self.watch_pane(pane, epoch);
-        }
-        // One bad line or one failed lookup is logged and skipped.
-        while let Some(line) = sub.lines.next_line().await? {
-            let Ok(ev) = serde_json::from_str::<Value>(&line) else {
-                eprintln!("agent-fleet host: unreadable herdr event: {line}");
-                continue;
+        self.cfg.oc.ping().await?;
+        let cursors = crate::opencode::CursorStore::open(&self.cfg.data_dir)?;
+        // Subscribe before inventory so a change during the snapshot wakes a second pass.
+        let mut events = self.cfg.oc.events().await?;
+        loop {
+            for (pane, epoch) in self.inventory().await? {
+                if let Err(err) = self.reconcile_oc_log(&pane, epoch, &cursors).await {
+                    eprintln!("agent-fleet host: session {pane} reconciliation: {err:#}");
+                }
+            }
+            // Token deltas from all server sessions share this stream. They must
+            // neither trigger a fleet-wide scan nor postpone the periodic snapshot.
+            let next_change = async {
+                while let Some(event) = events.next().await {
+                    let event = event?;
+                    // Discovery needs a snapshot; changes to unrelated sessions do not.
+                    if matches!(event, crate::opencode::OcEvent::Created(_))
+                        || crate::opencode::event_session(&event)
+                            .is_some_and(|id| self.panes.read().running(id).is_some())
+                    {
+                        return Ok(());
+                    }
+                }
+                bail!("OpenCode event stream ended")
             };
-            let data = &ev["data"];
-            let pane = data["pane_id"].as_str().unwrap_or_default().to_string();
-            match ev["event"].as_str().unwrap_or_default() {
-                "pane_agent_detected" => {
-                    let target = json!({ "target": pane });
-                    match herdr_call(&self.cfg.herdr_socket, "agent.get", target).await {
-                        // Gone again before the read: nothing to bring up.
-                        Ok(info) if running_agent(&info).is_none() => {}
-                        Ok(info) => {
-                            let epoch = self.agent_up(&pane, &info["agent"]).await;
-                            self.watch_pane(pane, epoch);
-                        }
-                        Err(err) => {
-                            bump(&self.n.herdr_errors);
-                            eprintln!("agent-fleet host: agent in {pane}: {err}");
-                        }
-                    }
-                }
-                "pane_closed" | "pane_exited" => self.agent_down(&pane, "pane closed").await,
-                "workspace_closed" => {
-                    let ws = format!("{}:", data["workspace_id"].as_str().unwrap_or("?"));
-                    let panes: Vec<String> = self
-                        .panes
-                        .read()
-                        .ids()
-                        .filter(|p| p.starts_with(&ws))
-                        .cloned()
-                        .collect();
-                    for p in panes {
-                        self.agent_down(&p, "workspace closed").await;
-                    }
-                }
-                _ => {}
+            if let Ok(result) = tokio::time::timeout(Duration::from_secs(30), next_change).await {
+                result?;
             }
         }
-        bail!("herdr ended the event subscription")
     }
 
     async fn health_loop(self: Arc<Self>) {
@@ -4165,9 +3508,6 @@ impl Host {
         let start = tokio::time::Instant::now() + Duration::from_secs(5);
         let every = Duration::from_secs(crate::stats::HEALTH_EVERY_S as u64);
         let mut tick = tokio::time::interval_at(start, every);
-        let worktree_volume = crate::scan::herdr_worktrees()
-            .and_then(|p| p.ancestors().find(|a| a.exists()).map(Path::to_path_buf))
-            .unwrap_or_else(|| self.cfg.data_dir.clone());
         let mut disk: Option<(u64, u64, DateTime<Utc>)> = None;
         let breakdown = Arc::new(Mutex::new(None::<(DateTime<Utc>, Vec<DiskEntry>)>));
         let breakdown_running = Arc::new(AtomicBool::new(false));
@@ -4175,6 +3515,21 @@ impl Host {
         let mut breakdown_sampled: Option<Instant> = None;
         loop {
             tick.tick().await;
+            // Use a registered checkout's filesystem, falling back to the host data volume.
+            // Re-read the registry: checkouts can be connected while the host is running.
+            let worktree_volume = self
+                .cfg
+                .checkouts_now()
+                .ok()
+                .and_then(|c| c.into_values().find(|p| plain_directory(p)))
+                .or_else(|| {
+                    self.cfg
+                        .repos
+                        .iter()
+                        .map(PathBuf::from)
+                        .find(|p| plain_directory(p))
+                })
+                .unwrap_or_else(|| self.cfg.data_dir.clone());
             match rustix::fs::statvfs(&worktree_volume) {
                 Ok(s) => {
                     disk = Some((s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize, Utc::now()));
@@ -4265,7 +3620,7 @@ impl Host {
             tokio::select! {
                 _ = tick.tick() => {
                     if let Err(err) = self.scan_once(&mut prev, &mut hogwatch, &mut clones, &mut sweeps).await {
-                        bump(&self.n.herdr_errors);
+                        bump(&self.n.opencode_errors);
                         eprintln!("agent-fleet host: scan: {err:#}");
                     }
                 }
@@ -4360,13 +3715,103 @@ impl Host {
     }
 
     /// Every `QUOTA_EVERY`: nudge the root coordinator on this host to rotate when it is due
-    /// (`rotate::due`): its claude context snapshot reached the machine fleet.toml's
+    /// (`rotate::due_v2`): its OpenCode context reached the machine fleet.toml's
     /// `[coordinator] rotate_at_tokens`, or it was compacted 3 times this incarnation and its turn
     /// is over (#458). Never while a rotation is in flight.
     async fn rotate_once(&self, cfg_warned: &mut bool) {
         let Some(dir) = self.cfg.config_dir.as_deref() else {
             return;
         };
+        // The durable request survives both the originating session and host restarts.
+        match crate::rotate::read_job(dir) {
+            Ok(Some(job))
+                if !job.completed
+                    && job.host == self.cfg.host
+                    && job.server == self.cfg.session =>
+            {
+                let run = async {
+                    let checkout = self
+                        .cfg
+                        .checkouts_now()?
+                        .remove(&job.spawn.repo)
+                        .ok_or_else(|| crate::spawn::no_checkout(&job.spawn.repo))?;
+                    let (_, profile) =
+                        crate::spawn::host_profile(&checkout, Some(dir), &job.spawn)?;
+                    if !profile.unset_env.is_empty() {
+                        anyhow::bail!("profile requires unsupported unset_env");
+                    }
+                    let profile_model = profile
+                        .model
+                        .as_deref()
+                        .map(|value| -> Result<crate::opencode::ModelRef> {
+                            let (model, variant) = value
+                                .split_once('#')
+                                .map_or((value, None), |(m, v)| (m, Some(v.to_owned())));
+                            let (provider, id) = model
+                                .split_once('/')
+                                .context("model must be provider/model[#variant]")?;
+                            if provider.is_empty()
+                                || id.is_empty()
+                                || variant.as_deref() == Some("")
+                            {
+                                anyhow::bail!("model must be provider/model[#variant]");
+                            }
+                            Ok(crate::opencode::ModelRef {
+                                provider: provider.into(),
+                                id: id.into(),
+                                variant,
+                            })
+                        })
+                        .transpose()?;
+                    let mut environment = profile.env;
+                    if let Some(home) =
+                        directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
+                    {
+                        for value in environment.values_mut() {
+                            if value == "~" {
+                                *value = home.to_string_lossy().into_owned();
+                            } else if let Some(rest) = value.strip_prefix("~/") {
+                                *value = home.join(rest).to_string_lossy().into_owned();
+                            }
+                        }
+                    }
+                    let result = crate::rotate::rotate_v2(crate::rotate::V2RotationRequest {
+                        oc: &self.cfg.oc,
+                        client: &self.client,
+                        actor: self.actor(),
+                        project: &job.project,
+                        session_project: crate::spawn::task_project(&job.spawn.repo),
+                        data_dir: &self.cfg.data_dir,
+                        config_dir: dir,
+                        attempt: job.attempt,
+                        agent: &job.agent,
+                        old_session: &job.old_session,
+                        old_generation: &job.old_generation,
+                        environment,
+                        profile_model,
+                        brief: &job.brief,
+                        timeout: Duration::ZERO,
+                    })
+                    .await?;
+                    crate::rotate::complete_job(dir, &job).await?;
+                    eprintln!(
+                        "agent-fleet host: coordinator rotated to {}",
+                        result.session
+                    );
+                    Ok::<(), anyhow::Error>(())
+                }
+                .await;
+                if let Err(err) = run {
+                    eprintln!("agent-fleet host: rotation pending: {err:#}");
+                }
+                return;
+            }
+            Ok(_) => {}
+            Err(err) => {
+                eprintln!("agent-fleet host: read rotation request: {err:#}");
+                return;
+            }
+        }
         let threshold = match crate::setup::coordinator_rotate_at_tokens(dir) {
             Ok(t) => t,
             Err(err) => {
@@ -4377,7 +3822,7 @@ impl Host {
                 None
             }
         };
-        let mut local = match crate::rotate::read_rotation(dir).await {
+        let local = match crate::rotate::read_rotation(dir).await {
             Ok(local) => local,
             Err(err) => {
                 eprintln!("agent-fleet host: read the coordinator rotation: {err:#}");
@@ -4385,146 +3830,10 @@ impl Host {
             }
         };
         self.republish_unheard_failure(&local).await;
-        if let crate::rotate::Rotation::Rotating {
-            attempt,
-            pid,
-            pid_started,
-            started,
-            pane,
-            session,
-            step,
-            ..
-        } = &local
-        {
-            if let Ok(view) = self.view()
-                && let Some(current) = self.local_coordinator_session(&view)
-                && crate::rotate::is_replacement_incarnation(&local, &current)
-            {
-                let event = crate::rotate::RotationEvent::NewIncarnation { session: current };
-                match crate::rotate::update_rotation(dir, &event).await {
-                    Ok(_) => crate::rotate::mark_handover_used(dir),
-                    Err(err) => {
-                        eprintln!("agent-fleet host: record the rotated coordinator: {err:#}")
-                    }
-                }
-                return;
-            }
-            if crate::rotate::rotation_holder_alive(*pid, *pid_started, *started) {
-                return;
-            }
-            // `OldGone` is durable before the replacement may start. Once it is recorded, an
-            // agent in that pane is the replacement even when its `agent.up` has not folded yet.
-            if matches!(
-                step,
-                crate::rotate::Step::OldGone | crate::rotate::Step::Starting { .. }
-            ) && matches!(
-                crate::rotate::holds_agent(&self.cfg.herdr_socket, pane).await,
-                Ok(true)
-            ) {
-                let event = crate::rotate::RotationEvent::Finish {
-                    attempt: *attempt,
-                    session: session.clone(),
-                    new_session: None,
-                };
-                match crate::rotate::update_rotation(dir, &event).await {
-                    Ok(_) => crate::rotate::mark_handover_used(dir),
-                    Err(err) => eprintln!(
-                        "agent-fleet host: record the finished coordinator rotation: {err:#}"
-                    ),
-                }
-                return;
-            }
-            let at_shell = crate::rotate::pane_at_shell(&self.cfg.herdr_socket, pane).await;
-            // Past the old session's exit with the pane unreadable, the dead child's work
-            // may already be the new session starting in it: the NewIncarnation observation
-            // completes the rotation, and a failure declared now would punish a success.
-            // That wait is bounded by the file's last step write; after it, a pane that
-            // never proved itself the coordinator is a dead rotation, not a silent wedge.
-            let last_step = std::fs::metadata(crate::rotate::rotation_path(dir))
-                .and_then(|m| m.modified())
-                .ok();
-            let grace_over = last_step.is_some_and(|at| {
-                at.elapsed().unwrap_or_default() > crate::rotate::INCARNATION_GRACE
-            });
-            if matches!(
-                step,
-                crate::rotate::Step::OldGone | crate::rotate::Step::Starting { .. }
-            ) && !at_shell
-                && !grace_over
-            {
-                let mut logged = self.rotation_wait_logged.lock().unwrap();
-                if *logged != Some(*attempt) {
-                    eprintln!(
-                        "agent-fleet host: coordinator rotation attempt {attempt} waits for its new incarnation: finish process {pid} is gone and {pane} cannot be read"
-                    );
-                    *logged = Some(*attempt);
-                }
-                return;
-            }
-            match crate::rotate::recover_dead_rotation(dir, at_shell).await {
-                Ok(Some(recovered)) => {
-                    let reason = recovered.reason.clone();
-                    eprintln!("agent-fleet host: coordinator rotation recovery: {reason}");
-                    // Files written before the attempt carried its agent id fall back to the
-                    // current holder; new files never misattribute a role that moved meanwhile.
-                    let agent = match recovered.agent.as_str() {
-                        "" => self
-                            .view()
-                            .ok()
-                            .and_then(|v| v.state.root_coordinator_holder().map(str::to_string)),
-                        _ => Some(recovered.agent.clone()),
-                    };
-                    if let Some(agent) = agent {
-                        let fact = self.presence(Known::RotateFailed(crate::event::RotateFailed {
-                            agent: agent.clone(),
-                            reason: reason.clone(),
-                            session: Some(recovered.session.clone()),
-                            attempt: Some(recovered.attempt),
-                            at_shell: Some(recovered.at_shell),
-                        }));
-                        if !self.publish(fact).await {
-                            eprintln!("agent-fleet host: write rotate.failed failed");
-                        }
-                        let how = if recovered.at_shell {
-                            format!(
-                                "start it with: agent-fleet coordinator claude --pane {}",
-                                recovered.pane
-                            )
-                        } else {
-                            "inspect the rotation and start it again".into()
-                        };
-                        let text = format!(
-                            "coordinator rotation of {agent} attempt {} failed: {reason}; {how}",
-                            recovered.attempt
-                        );
-                        let leads = self
-                            .view()
-                            .map(|v| {
-                                crate::rotate::failure_recipients(&v.state, recovered.at_shell)
-                            })
-                            .unwrap_or_else(|_| vec![COORDINATOR.into()]);
-                        for to in leads {
-                            if !self
-                                .tell_ref(to, "BLOCKED", "coordinator-rotate", text.clone())
-                                .await
-                            {
-                                eprintln!("agent-fleet host: the rotation failure was not told");
-                            }
-                        }
-                    } else {
-                        eprintln!(
-                            "agent-fleet host: coordinator rotation attempt {} failed, but no agent is known to report it as: {reason}",
-                            recovered.attempt
-                        );
-                    }
-                    return;
-                }
-                Ok(None) => return,
-                Err(err) => {
-                    eprintln!("agent-fleet host: recover the coordinator rotation: {err:#}");
-                    return;
-                }
-            }
+        if matches!(&local, crate::rotate::Rotation::Rotating { .. }) {
+            // A new presence generation alone does not prove that the replacement
+            // accepted its brief; leave recovery to the verified handoff path.
+            return;
         }
         let stale_incarnation = match &local {
             crate::rotate::Rotation::Nudged { session, .. }
@@ -4543,7 +3852,7 @@ impl Host {
         {
             let event = crate::rotate::RotationEvent::NewIncarnation { session: current };
             match crate::rotate::update_rotation(dir, &event).await {
-                Ok(new) => local = new,
+                Ok(_) => {}
                 Err(err) => {
                     eprintln!("agent-fleet host: reset the stale coordinator rotation: {err:#}");
                     return;
@@ -4551,13 +3860,73 @@ impl Host {
             }
         }
         let Ok(view) = self.view() else { return };
-        let Some(due) = crate::rotate::due(
+        let Some(coord) = view.state.coordinator() else {
+            return;
+        };
+        let Some(agent) = view.state.agents.get(coord) else {
+            return;
+        };
+        if agent.host != self.cfg.host {
+            return;
+        }
+        let Some(session_id) = agent.pane.as_deref() else {
+            return;
+        };
+        let Some(generation) = view.state.session_of(coord) else {
+            return;
+        };
+        let (coord, session_id) = (coord.to_owned(), session_id.to_owned());
+        let info = match self.cfg.oc.get(&session_id).await {
+            Ok(Some(info)) => info,
+            _ => return,
+        };
+        if info.archived
+            || !info.fleet.as_ref().is_some_and(|fleet| {
+                fleet.instance == self.cfg.oc.instance
+                    && fleet.server == self.cfg.oc.server
+                    && fleet.host == self.cfg.host
+                    && fleet.agent == coord
+            })
+        {
+            return;
+        }
+        let usage = match crate::rotate::v2_usage(&self.cfg.oc, &session_id).await {
+            Ok(usage) => usage,
+            Err(err) => {
+                eprintln!("agent-fleet host: coordinator context unavailable: {err:#}");
+                return;
+            }
+        };
+        let idle = match self.cfg.oc.status(&session_id).await {
+            Ok(status) => matches!(status, crate::opencode::Status::Idle),
+            Err(err) => {
+                eprintln!("agent-fleet host: coordinator status unavailable: {err:#}");
+                return;
+            }
+        };
+        let Ok(view) = self.view() else { return };
+        if view.state.coordinator() != Some(coord.as_str())
+            || view.state.session_of(&coord).as_deref() != Some(generation.as_str())
+            || view
+                .state
+                .agents
+                .get(&coord)
+                .and_then(|a| a.pane.as_deref())
+                != Some(session_id.as_str())
+        {
+            return;
+        }
+        let Ok(local) = crate::rotate::read_rotation(dir).await else {
+            return;
+        };
+        let Some(due) = crate::rotate::due_v2(
             &view.state,
             &self.cfg.host,
-            &self.cfg.data_dir,
             &local,
             threshold,
             Utc::now(),
+            &usage,
+            idle,
         ) else {
             return;
         };
@@ -4702,18 +4071,8 @@ impl Host {
         }
     }
 
-    /// The `since` a scan proof keeps on republish: only the same process attempt's first
-    /// proof. A reused pid's proof starts its own evidence window.
-    fn orphan_since(
-        known: Option<&crate::state::Orphan>,
-        started: Option<chrono::DateTime<chrono::Utc>>,
-        now: chrono::DateTime<chrono::Utc>,
-    ) -> chrono::DateTime<chrono::Utc> {
-        known
-            .filter(|o| Some(o.started) == started)
-            .map_or(now, |o| o.since)
-    }
-
+    /// Scan only what V2 can actually attribute. A failed or unavailable PID
+    /// association must not clear unmanaged/orphan records or authorize cleanup.
     async fn scan_once(
         self: &Arc<Self>,
         prev: &mut HashMap<String, (u64, Instant)>,
@@ -4721,657 +4080,160 @@ impl Host {
         clones: &mut CloneScan,
         sweeps: &mut Sweeps,
     ) -> Result<()> {
-        // The pane records before the list answers: a replacement meanwhile gets none of a
-        // sample taken across it.
+        let sessions = self.cfg.oc.list().await?;
         let panes: HashMap<String, Local> = self
             .panes
             .read()
             .agents()
-            .map(|(p, l)| (p.clone(), l.clone()))
+            .map(|(id, local)| (id.clone(), local.clone()))
             .collect();
-        let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
-        // Two snapshots a second apart, so CPU is known from the first scan on. Both reads run
-        // off the runtime (a /proc walk or lsof blocks); the second needs cwds — `table` fills
-        // them from lsof where `ps` has none (macOS) — or the proofs below see nothing.
-        let (before, t0) = (
-            tokio::task::spawn_blocking(scan::Procs::read)
-                .await
-                .unwrap_or_default(),
-            Instant::now(),
-        );
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        // A process started after the table read begins may be missing from it: no clear
-        // below may judge it gone, and legacy proof cannot name it the scan's process.
-        let read_at = Utc::now();
-        let procs = scan::table_wait().await.unwrap_or_else(scan::Procs::read);
-        if !scan::clear_safe(&procs) {
-            anyhow::bail!(
-                "process table empty or without working directories: no scan fact is safe to clear"
-            );
-        }
-        let gap = t0.elapsed().as_millis() as u64;
         let mut repos: BTreeSet<String> = self.cfg.repos.iter().cloned().collect();
         match self.cfg.checkouts_now() {
-            Ok(c) => repos.extend(c.values().map(|d| d.to_string_lossy().into_owned())),
-            Err(e) => eprintln!("agent-fleet host: connected repos: {e:#}"),
+            Ok(checkouts) => repos.extend(
+                checkouts
+                    .into_values()
+                    .map(|p| p.to_string_lossy().into_owned()),
+            ),
+            Err(err) => eprintln!("agent-fleet host: connected repos: {err:#}"),
         }
-        let mut agent_pids: HashSet<u32> = HashSet::new();
-        let mut sampled = HashSet::new();
-        // Each agent's process cwds' git toplevels, for the extra-tree attribution (#424).
-        let mut tops: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for a in list["agents"].as_array().into_iter().flatten() {
-            let pane = a["pane_id"].as_str().unwrap_or_default();
-            let cwd = a["foreground_cwd"]
-                .as_str()
-                .or(a["cwd"].as_str())
-                .map(str::to_string);
-            let target = json!({ "pane_id": pane });
-            let info = match herdr_call(&self.cfg.herdr_socket, "pane.process_info", target).await {
-                Ok(info) => info,
-                Err(err) => {
-                    bump(&self.n.herdr_errors);
-                    eprintln!("agent-fleet host: processes of {pane}: {err:#}");
-                    continue;
-                }
-            };
-            let Some(shell) = info["process_info"]["shell_pid"].as_u64() else {
+        let mut session_dirs = BTreeSet::new();
+        let mut seen_sessions = HashSet::new();
+        let mut sessions_consistent = true;
+        for session in sessions {
+            let Some(meta) = session.fleet.as_ref() else {
                 continue;
             };
-            let tree = procs.tree(shell as u32);
-            // Every pane herdr reports is managed, whether or not the fleet knows its agent yet.
-            agent_pids.extend(&tree);
-            let Some(local) = panes.get(pane) else {
-                continue;
-            };
-            if !self.panes.read().running(pane).is_some_and(|l| {
-                l.epoch == local.epoch && l.agent == local.agent && l.session == local.session
-            }) {
-                continue;
-            }
-            let agent = local.agent.clone();
-            for dir in tree
-                .iter()
-                .filter_map(|p| procs.0.get(p))
-                .filter(|p| !p.deleted)
-                .filter_map(|p| p.cwd.clone())
-                .collect::<BTreeSet<_>>()
+            if session.archived
+                || meta.instance != self.cfg.oc.instance
+                || meta.host != self.cfg.host
+                || meta.server != self.cfg.session
             {
-                if let Some(t) = crate::sweep::toplevel(&dir).await {
-                    tops.entry(agent.clone()).or_default().insert(t);
-                }
+                continue;
             }
-            if let Some(repo) = match &cwd {
-                Some(c) => scan::repo_of(c).await,
-                None => None,
-            } {
+            let Some(local) = panes.get(&session.id) else {
+                sessions_consistent = false;
+                continue;
+            };
+            if meta.agent != local.agent || !self.current(&session.id, local.epoch) {
+                sessions_consistent = false;
+                continue;
+            }
+            seen_sessions.insert(session.id.clone());
+            let cwd = session.directory.to_string_lossy().into_owned();
+            if let Some(repo) = scan::repo_of(&cwd).await {
                 repos.insert(repo);
             }
-            if tree.is_empty() {
-                // No process tree: where the agent works still places it in a worktree.
-                if cwd.is_some() {
-                    self.publish(self.presence(Known::AgentUsage(AgentUsage {
-                        agent,
-                        rss_kb: None,
-                        cpu_pct: None,
-                        procs: None,
-                        cwd,
-                        session: Some(local.session.clone()),
-                    })))
-                    .await;
-                }
-                continue;
+            if let Some(top) = crate::sweep::toplevel(&cwd).await {
+                session_dirs.insert(top);
             }
-            let (rss_kb, cpu_ms) = procs.sum(&tree);
-            let now = Instant::now();
-            // CPU over the whole interval since the last scan when there was one.
-            let cpu_pct = match prev.insert(agent.clone(), (cpu_ms, now)) {
-                Some((was, at)) => {
-                    (cpu_ms.saturating_sub(was) * 100
-                        / now.duration_since(at).as_millis().max(1) as u64)
-                        as u32
-                }
-                None => procs.cpu_pct(&before, &tree, gap),
-            };
-            sampled.insert(agent.clone());
             self.publish(self.presence(Known::AgentUsage(AgentUsage {
-                agent,
-                rss_kb: Some(rss_kb),
-                cpu_pct: Some(cpu_pct),
-                procs: Some(tree.len() as u32),
-                cwd,
+                agent: local.agent.clone(),
+                rss_kb: None,
+                cpu_pct: None,
+                procs: None,
+                cwd: Some(cwd),
                 session: Some(local.session.clone()),
             })))
             .await;
         }
-        prev.retain(|a, _| sampled.contains(a));
-        // Hogs are judged by ownership, never command names: every descendant of a herdr pane
-        // shell is an agent's work; a merge/build gate is the tree of the lock holder. An
-        // `agent-fleet` process itself holds the merge gate lock, so its tree is owned too.
-        let lock_holders: Vec<u32> = self
-            .cfg
-            .locks
+        // A V2 session has no shell PID; never reuse an old CPU sample for it.
+        prev.clear();
+        let before = tokio::task::spawn_blocking(scan::Procs::read).await?;
+        let start = Instant::now();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let read_at = Utc::now();
+        let procs = scan::table_wait()
+            .await
+            .context("process table unavailable")?;
+        if !scan::clear_safe(&procs) {
+            bail!("incomplete process scan");
+        }
+        let gap = start.elapsed().as_millis() as u64;
+        self.scan_view().await?;
+        // A stale local replica is not evidence that a session or spawn is gone.
+        let confirmed = self.client.state().await?;
+        let state = &confirmed;
+        sessions_consistent &= panes.iter().all(|(id, local)| {
+            seen_sessions.contains(id)
+                && state
+                    .agents
+                    .get(&local.agent)
+                    .is_some_and(|a| a.pane.as_deref() == Some(id))
+        });
+        let prefix = self.agent_id("");
+        sessions_consistent &= state
+            .agents
             .iter()
-            .filter_map(|(_, dir)| scan::read_lock(dir).holder)
-            .map(|h| h.pid)
-            .collect();
-        let mut hog_owned = crate::hog::owned_pids(&procs, &agent_pids, &lock_holders);
-        let view = self.scan_view().await?;
-        let state = &view.state;
-        let known = &state.worktrees;
-        let mine = |w: &&crate::state::Worktree| w.state.host == self.cfg.host;
-        repos.extend(known.values().filter(mine).map(|w| w.state.repo.clone()));
-        // A gate run here over ssh leaves an agent-named linked tree of a second clone under
-        // /tmp or the cache root: its clone joins, so doctor and a retire's sweep see the tree.
+            .filter(|(id, a)| a.host == self.cfg.host && id.starts_with(&prefix))
+            .all(|(_, a)| a.pane.as_ref().is_some_and(|id| seen_sessions.contains(id)));
+        repos.extend(
+            state
+                .worktrees
+                .values()
+                .filter(|w| w.state.host == self.cfg.host)
+                .map(|w| w.state.repo.clone()),
+        );
         repos.extend(clones.get(state, &agent_tree_roots()).await.iter().cloned());
         let repo_list: Vec<String> = repos.iter().cloned().collect();
         let mut all = Vec::new();
-        // Every linked worktree of a scanned repo, for the name-claiming attribution (#442).
-        let mut named: BTreeMap<String, Option<String>> = BTreeMap::new();
-        let mut unanswered: HashSet<String> = HashSet::new();
-        let herdr = scan::herdr_worktrees();
-        for repo in repos {
-            let found = scan::worktrees(&self.cfg.host, &repo, herdr.as_deref()).await;
-            let ours = known
-                .values()
-                .filter(mine)
-                .filter(|k| k.state.repo == repo)
-                .map(|k| k.state.path.as_str());
-            let listed: Option<Vec<&str>> = found
-                .as_ref()
-                .map(|f| f.iter().map(|w| w.path.as_str()).collect());
-            for path in scan::gone_trees(ours, listed.as_deref()) {
-                self.publish(self.presence(Known::WorktreeGone(WorktreeGone {
-                    host: self.cfg.host.clone(),
-                    path,
-                })))
-                .await;
-            }
-            let Some(found) = found else {
-                // A repo that did not answer cannot prove its other trees gone: `gone` below
-                // must not count them (a transient git error is not `rm -rf`).
-                unanswered.insert(repo);
+        for repo in &repos {
+            // Only an answered git inventory supplies state. Its individual entries can fail
+            // inspection, so absence from that inventory alone is not proof a tree is gone.
+            let Some(found) = scan::worktrees(&self.cfg.host, repo, None).await else {
                 continue;
             };
             for w in &found {
                 let key = crate::state::worktree_key(&w.host, &w.path);
-                if known.get(&key).map(|k| &k.state) != Some(w) {
+                if state.worktrees.get(&key).map(|k| &k.state) != Some(w) {
                     self.publish(self.presence(Known::WorktreeState(w.clone())))
                         .await;
                 }
+                all.push(worktree_ground(w));
             }
-            all.extend(found.iter().map(worktree_ground));
-            for w in &found {
-                let (p, linked) = worktree_ground(w);
-                if linked {
-                    named.insert(p, w.branch.clone());
+            for w in state
+                .worktrees
+                .values()
+                .filter(|w| w.state.host == self.cfg.host && w.state.repo == *repo)
+            {
+                if !found.iter().any(|f| f.path == w.state.path)
+                    && matches!(Path::new(&w.state.path).try_exists(), Ok(false))
+                {
+                    self.publish(self.presence(Known::WorktreeGone(WorktreeGone {
+                        host: self.cfg.host.clone(),
+                        path: w.state.path.clone(),
+                    })))
+                    .await;
                 }
             }
         }
-        let mut groups = scan::by_worktree(&procs, &agent_pids, &all, |d| {
+        // Cwd grouping is diagnostic only. Do not emit orphaned/killable groups or clear
+        // old records: V2 does not tell us which processes belong to its sessions.
+        let groups = scan::by_worktree(&procs, &HashSet::new(), &all, |d| {
             Path::new(d).try_exists().ok()
         });
-        // Agent programs outside every herdr pane tree: every agent runs in herdr. Managed =
-        // any ancestor is `herdr`; the host's own tree (its `devin auth status` refresh) is
-        // out, and so is a program's own infrastructure — an `app-server`/`daemon`
-        // subcommand process and everything under it.
-        let own: HashSet<u32> = procs.tree(std::process::id()).into_iter().collect();
-        let infra: HashSet<u32> = procs
-            .0
-            .iter()
-            .filter(|(_, p)| crate::kill::AGENTS.contains(&p.name.as_str()))
-            .filter(|&(&pid, _)| crate::scan::daemonish(pid))
-            .map(|(&pid, _)| pid)
-            .collect();
-        let mut seen = HashSet::new();
-        for (&pid, p) in &procs.0 {
-            if !crate::kill::AGENTS.contains(&p.name.as_str())
-                || own.contains(&pid)
-                || procs.under(pid, "herdr")
-                || procs.under_any(pid, &infra)
-            {
-                continue;
-            }
-            seen.insert(pid);
-            let key = format!("{}:{pid}", self.cfg.host);
-            let known = state.unmanaged.get(&key);
-            if known.is_none_or(|u| u.program != p.name || u.cwd != p.cwd) {
-                self.publish(self.presence(Known::AgentUnmanaged(AgentUnmanaged {
-                    host: self.cfg.host.clone(),
-                    pid,
-                    program: Some(p.name.clone()),
-                    cwd: p.cwd.clone(),
-                    since: Some(chrono::Utc::now()),
-                })))
-                .await;
-            }
-        }
-        for u in state.unmanaged.values() {
-            if u.host == self.cfg.host && !seen.contains(&u.pid) {
-                self.publish(self.presence(Known::AgentUnmanaged(AgentUnmanaged {
-                    host: self.cfg.host.clone(),
-                    pid: u.pid,
-                    program: None,
-                    cwd: None,
-                    since: None,
-                })))
-                .await;
-            }
-        }
-        // A linked tree under herdr's worktree directory is orphan ground even when its
-        // repository is not served any more. It joins only here, after `worktree.procs`:
-        // an orphan proof must not make an unserved tree a reported worktree.
-        if let Some(root) = &herdr {
-            for path in scan::linked_worktrees_under(root) {
-                if !all.iter().any(|(p, _)| *p == path) {
-                    all.push((path, true));
-                }
-            }
-        }
-        // Orphans only this host can prove: a reparented device/test tool whose group
-        // leader is dead (or, the older proof, whose device is gone), a lock's recorded
-        // holder alive under init after its owner died, and every member of the dead
-        // owner's group. A dead leader needs no device list, so a toolchain that cannot
-        // answer narrows the proofs, never blocks them.
-        // Device tools are the `ios` preset's: with it off, nothing is one.
-        let mut proved: HashMap<u32, String> = HashMap::new();
-        if self.cfg.ios() {
-            let live = if procs.0.values().any(scan::may_be_stray) {
-                live_devices().await
-            } else {
-                None
-            };
-            for &pid in procs.0.keys() {
-                if let Some(why) = scan::stray(&procs, pid, live.as_ref(), chrono::Utc::now()) {
-                    proved.insert(pid, why.to_string());
-                }
-            }
-        }
-        for (name, dir) in &self.cfg.locks {
-            for pid in scan::lock_orphan(dir, &procs) {
-                proved
-                    .entry(pid)
-                    .or_insert_with(|| format!("{name} lock owner dead"));
-            }
-        }
-        // A worktree its agent retired, or that is gone from disk, can no longer stop what it
-        // left: a reparented (or leader-dead) process rooted there, idle or ORPHAN_MIN old, is
-        // an orphan the coordinator can kill. Below, the same proof in a linked worktree no
-        // live agent holds is killable too; a main checkout and a live agent's tree never
-        // prove one.
-        let assigned: Vec<String> = state
-            .assigned_worktrees(&self.cfg.host)
-            .into_iter()
-            .filter_map(|(_, t)| t)
-            .map(|t| crate::scan::real(&t))
-            .collect();
-        let up: HashSet<String> = state.agents.keys().cloned().collect();
-        let now = Utc::now();
-        let (owners, mut claimed) =
-            spawn_claims(state, &self.cfg.host, &up, &all, now, &scan::marked_agent);
-        let recorded: Vec<(String, String)> = known
-            .values()
-            .filter(mine)
-            .map(|k| &k.state)
-            .filter(|w| w.path != w.repo)
-            .map(|w| (crate::scan::real(&w.path), w.repo.clone()))
-            .collect();
-        let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
-        let herdr_root = herdr
-            .as_ref()
-            .map(|root| crate::scan::real(&root.to_string_lossy()));
-        // A scratch tree a live agent here made itself (`<name>-check`) is its own (#317).
-        if let Some(root) = &herdr_root {
-            let names: Vec<&str> = state
-                .agents
-                .iter()
-                .filter(|(_, a)| a.host == self.cfg.host)
-                .map(|(id, _)| short(id))
-                .collect();
-            claimed.extend(named_claims(
-                &all,
-                root,
-                &names,
-                &owners,
-                &scan::fleet_marked,
-            ));
-            claimed.extend(up_named_claims(
-                &all,
-                root,
-                state,
-                &owners,
-                &scan::fleet_marked,
-            ));
-        }
-        let trees = ground_trees(state, &self.cfg.host, &all, now);
-        let (retired, gone, live, unheld) = {
-            let ground = Ground {
-                trees: &trees,
-                now,
-                all: &all,
-                assigned: &assigned,
-                owners: &owners,
-                claimed: &claimed,
-                up: &up,
-                recorded: &recorded,
-                on_disk: &on_disk,
-                unanswered: &unanswered,
-                marked: &crate::scan::fleet_marked,
-            };
-            let (retired, gone, live) = dead_worktrees(&ground);
-            (
-                retired,
-                gone,
-                live,
-                unheld_worktrees(&ground, herdr_root.as_deref()),
-            )
-        };
-        let in_deleted: HashSet<u32> = groups
-            .values()
-            .filter(|g| g.orphaned)
-            .flat_map(|g| g.pids.iter().copied())
-            .collect();
-        let mut exclude = agent_pids.clone();
-        exclude.extend(&own);
-        // Attribution (#449): the env markers a detached process inherited, a `run --detach`
-        // group record, or a cwd inside the agent's own linked tree still name its owner.
-        // While the owner is up that vetoes every orphan proof below; once it is gone the
-        // attribution is itself the proof. Only linked trees attribute by cwd — a shared
-        // main checkout is nobody's, so an in-place agent's unattributed leftovers stay
-        // "unattributed, kept", never orphans.
-        let mut attrib_trees: Vec<(String, String)> = Vec::new();
-        // The trees a live agent holds: their `worktree.procs` records keep their counts,
-        // while a forgotten or orphaned tree's published pids drop anything a live owner
-        // still claims — `doctor::killable` offers a forgotten tree's record too (#449).
-        let mut held: HashSet<String> = HashSet::new();
-        {
-            let mut add = |path: &str, agent: &str| {
-                if up.contains(agent) {
-                    held.insert(path.to_string());
-                }
-                if !attrib_trees.iter().any(|(p, _)| p == path) {
-                    attrib_trees.push((path.to_string(), agent.to_string()));
-                }
-            };
-            for (path, agents) in &owners {
-                // A spawn's worktree names the shared main checkout for an in-place agent:
-                // only linked trees attribute by cwd (#449).
-                if !all.iter().any(|(p, l)| *l && crate::scan::inside(path, p)) {
-                    continue;
-                }
-                for a in agents {
-                    add(path, a);
-                }
-            }
-            for (agent, t) in state.assigned_worktrees(&self.cfg.host) {
-                if let Some(t) = t {
-                    let t = crate::scan::real(&t);
-                    if all.iter().any(|(p, l)| *l && crate::scan::inside(&t, p)) {
-                        add(&t, &agent);
-                    }
-                }
-            }
-            // A scratch tree a live agent here named for itself is its own too (#317).
-            let names: Vec<(&str, &str)> = state
-                .agents
-                .iter()
-                .filter(|(_, a)| a.host == self.cfg.host)
-                .map(|(id, _)| (short(id), id.as_str()))
-                .collect();
-            for (path, linked) in &all {
-                if !linked {
-                    continue;
-                }
-                if let Some(a) = scan::marked_agent(path) {
-                    add(path, &a);
-                }
-                if let Some(root) = &herdr_root
-                    && crate::scan::inside(path, root)
-                    && path != root
-                    && let Some(n) = Path::new(path)
-                        .file_name()
-                        .and_then(|f| f.to_str())
-                        .and_then(|d| scan::owner_name(d, names.iter().map(|(s, _)| *s)))
-                    && let Some((_, id)) = names.iter().find(|(s, _)| *s == n)
-                {
-                    add(path, id);
-                }
-            }
-        }
-        let attrib = scan::Attrib::of(state, &self.cfg.host, &procs, attrib_trees, scan::env_mark);
-        // The published `worktree.procs` record is also the kill line's source — every
-        // consumer (doctor's findings and `killable`, the hub's json, the tui, `kill`'s
-        // `still_orphaned` proof) reads it as "the pids the fleet may act on". A pid
-        // attribution still gives to a live agent — its own detached job, however it
-        // leaked into a deleted worktree — is nobody's to signal (#449).
-        let group_now = chrono::Utc::now();
-        // A keep's cover is kill evidence too: in a deleted-worktree group, a descendant
-        // inside its tree never joins the kill line merely because the keep was written
-        // after the group's scan proof. An unreadable cwd cannot disprove that cover.
-        for g in groups.values_mut().filter(|g| g.orphaned) {
-            g.pids.retain(|pid| {
-                !scan::keep_covers_for_automation(state, &procs, &self.cfg.host, *pid, group_now)
-                    && !scan::keep_cover_unknown_for_automation(
-                        state,
-                        &procs,
-                        &self.cfg.host,
-                        *pid,
-                        group_now,
-                    )
-            });
-        }
-        scan::drop_live_owned(&mut groups, &procs, &attrib, &up, &held);
-        for (path, g) in &groups {
-            let (rss_kb, _) = procs.sum(&g.pids);
-            let names: BTreeSet<&str> = g
+        for (path, group) in groups.iter().filter(|(_, g)| !g.orphaned) {
+            let (rss_kb, _) = procs.sum(&group.pids);
+            let names: BTreeSet<&str> = group
                 .pids
                 .iter()
-                .filter_map(|p| Some(procs.0.get(p)?.name.as_str()))
+                .filter_map(|p| procs.0.get(p).map(|p| p.name.as_str()))
                 .collect();
             self.publish(self.presence(Known::WorktreeProcs(WorktreeProcs {
                 host: self.cfg.host.clone(),
                 path: path.clone(),
-                procs: g.pids.len() as u32,
+                procs: group.pids.len() as u32,
                 rss_kb,
-                cpu_pct: procs.cpu_pct(&before, &g.pids, gap),
+                cpu_pct: procs.cpu_pct(&before, &group.pids, gap),
                 names: names.into_iter().take(8).map(str::to_string).collect(),
-                pids: g.pids.iter().take(20).copied().collect(),
-                orphaned: g.orphaned,
+                pids: group.pids.iter().take(20).copied().collect(),
+                orphaned: false,
                 read_at: Some(read_at),
             })))
             .await;
         }
-        for p in state.worktree_procs.values() {
-            if p.procs.host == self.cfg.host && !groups.contains_key(&p.procs.path) {
-                self.publish(self.presence(Known::WorktreeProcs(WorktreeProcs {
-                    procs: 0,
-                    rss_kb: 0,
-                    cpu_pct: 0,
-                    names: Vec::new(),
-                    pids: Vec::new(),
-                    ..p.procs.clone()
-                })))
-                .await;
-            }
-        }
-        // The dead-owner half of attribution: a reparented process a marker, a `run
-        // --detach` group or an own-tree cwd still names a retired agent's is proved
-        // like a dead worktree's — "its agent <name> gone". Runs before `descendants`
-        // so the proof carries the whole subtree under the attributed root.
-        for (pid, why) in scan::attributed_strays(
-            &procs,
-            &before,
-            &attrib,
-            &up,
-            &exclude,
-            chrono::Utc::now(),
-            scan::ORPHAN_MIN,
-        ) {
-            proved.entry(pid).or_insert(why);
-        }
-        // A live agent's attributed processes — its detached jobs' — are its own work:
-        // the hog scan never blames them, just as it never blames a pane's.
-        hog_owned.extend(
-            procs
-                .0
-                .keys()
-                .copied()
-                .filter(|&pid| attrib.owner(&procs, pid).is_some_and(|a| up.contains(&a))),
-        );
-        for (pid, why) in scan::worktree_orphans(
-            &procs,
-            &before,
-            &scan::Graves {
-                retired: &retired,
-                gone: &gone,
-                live: &live,
-                in_deleted: &in_deleted,
-            },
-            &exclude,
-            chrono::Utc::now(),
-            scan::ORPHAN_MIN,
-        ) {
-            proved.entry(pid).or_insert_with(|| why.to_string());
-        }
-        // A linked worktree under herdr's root that nothing holds — no live agent assigned, no
-        // spawn in flight, no up agent or lead it is named for — can no longer clean up after
-        // itself. The same proof there is killable, once a stray is `UNHELD_MIN` old,
-        // idle or not.
-        for (pid, why) in
-            scan::unheld_strays(&procs, &before, &unheld, &exclude, chrono::Utc::now())
-        {
-            proved.entry(pid).or_insert_with(|| why.to_string());
-        }
-        // The same leak inside a tree an agent still runs: reported (`LIVE_WHY`) so it is
-        // visible, but `doctor::killable` skips it — a live agent's tree is its own business.
-        // Only linked trees report: the shared main checkout is nobody's ground (#449).
-        let linked_assigned: Vec<String> = assigned
-            .iter()
-            .filter(|a| {
-                all.iter()
-                    .any(|(p, l)| *l && (crate::scan::inside(a, p) || crate::scan::inside(p, a)))
-            })
-            .cloned()
-            .collect();
-        for (pid, why) in scan::live_strays(
-            &procs,
-            &before,
-            &linked_assigned,
-            &exclude,
-            chrono::Utc::now(),
-            scan::ORPHAN_MIN,
-        ) {
-            proved.entry(pid).or_insert_with(|| why.to_string());
-        }
-        scan::descendants(&procs, &mut proved);
-        scan::spare_detached(&procs, &mut proved);
-        scan::spare_fleet_waits(&procs, &mut proved);
-        // A service manager's own process is intentional however it reparents: it
-        // carries no orphan proof, and `proc.service` names its unit for the views.
-        let serviced = scan::spare_services(&procs, &mut proved);
-        // A zombie has exited: nothing to prove orphaned or to kill. No live start, no
-        // proof: the scan cannot name the process attempt a later kill would have to match.
-        proved.retain(|p, _| {
-            procs
-                .0
-                .get(p)
-                .is_some_and(|x| !x.zombie && x.started.is_some())
-        });
-        let now = chrono::Utc::now();
-        // What a live keep covers — or may cover while its cwd is unreadable — is no orphan:
-        // the kept pid, or a descendant inside its declared cwd tree that started at or
-        // after it. It carries no proof, so the
-        // reports skip it, no hot-group stop can prove it killable, and a stale record
-        // clears below.
-        proved.retain(|pid, _| {
-            // A standing keep record refuses any proof of its pid; publishing one each scan
-            // would only be refused again.
-            state.keep(&self.cfg.host, *pid).is_none()
-                && !scan::keep_covers_for_automation(state, &procs, &self.cfg.host, *pid, now)
-                && !scan::keep_cover_unknown_for_automation(
-                    state,
-                    &procs,
-                    &self.cfg.host,
-                    *pid,
-                    now,
-                )
-        });
-        // A live agent's own — by env marker, `run --detach` group, or a cwd inside its
-        // tree, its own or any attributed ancestor's — is never an orphan, whatever the
-        // scans above proved (#449).
-        scan::spare_live(&mut proved, &procs, &attrib, &up);
-        let mut seen_strays = HashSet::new();
-        for (&pid, why) in &proved {
-            let cwd = procs.0.get(&pid).and_then(|p| p.cwd.clone());
-            let started = procs.0.get(&pid).and_then(|p| p.started);
-            seen_strays.insert(pid);
-            let known = state.orphan(&self.cfg.host, pid);
-            if known
-                .is_none_or(|o| o.why != why.as_str() || o.cwd != cwd || Some(o.started) != started)
-            {
-                self.publish(self.presence(Known::ProcessOrphaned(ProcessOrphaned {
-                    host: self.cfg.host.clone(),
-                    pid,
-                    cwd,
-                    why: Some(why.clone()),
-                    since: Some(Self::orphan_since(known, started, now)),
-                    started,
-                })))
-                .await;
-            }
-        }
-        for o in state.orphans() {
-            if o.host == self.cfg.host && !seen_strays.contains(&o.pid) {
-                self.publish(self.presence(Known::ProcessOrphaned(ProcessOrphaned {
-                    host: self.cfg.host.clone(),
-                    pid: o.pid,
-                    cwd: None,
-                    why: None,
-                    since: None,
-                    started: Some(o.started),
-                })))
-                .await;
-            }
-        }
-        let mut seen_services = HashSet::new();
-        for (&pid, unit) in &serviced {
-            let started = procs.0.get(&pid).and_then(|p| p.started);
-            seen_services.insert(pid);
-            // A standing keep refuses a service report of its pid: it would be refused again.
-            if started.is_none() || state.keep(&self.cfg.host, pid).is_some() {
-                continue;
-            }
-            if state
-                .service(&self.cfg.host, pid)
-                .is_none_or(|s| s.unit != *unit || Some(s.started) != started)
-            {
-                self.publish(self.presence(Known::ProcessService(ProcessService {
-                    host: self.cfg.host.clone(),
-                    pid,
-                    unit: Some(unit.clone()),
-                    started,
-                })))
-                .await;
-            }
-        }
-        for s in state.services() {
-            if s.host == self.cfg.host && !seen_services.contains(&s.pid) {
-                self.publish(self.presence(Known::ProcessService(ProcessService {
-                    host: self.cfg.host.clone(),
-                    pid: s.pid,
-                    unit: None,
-                    started: Some(s.started),
-                })))
-                .await;
-            }
-        }
-        // A keep ends when its process is gone or a zombie. Another start on its pid is
-        // not proof of an end: on Linux the start is boot time plus ticks, and a stepped
-        // wall clock moves boot time, so the kept process itself reads another start. A
-        // reused pid stays kept (fail closed) until that process exits too. A keep written
-        // just after this table was read is not judged gone.
         for k in state.kepts().filter(|k| k.host == self.cfg.host) {
-            let ended = procs.0.get(&k.pid).is_none_or(|p| p.zombie);
-            if ended && !scan::after_read(k.started, read_at) {
+            if procs.0.get(&k.pid).is_none_or(|p| p.zombie) && !scan::after_read(k.started, read_at)
+            {
                 self.publish(self.presence(Known::ProcessUnkept(ProcessUnkept {
                     host: self.cfg.host.clone(),
                     pid: k.pid,
@@ -5380,148 +4242,73 @@ impl Host {
                 .await;
             }
         }
-        // A `run --detach` record outlives the job it names: the leader gone — or its pid
-        // reused by another process — clears it. Only this host may write the clear; the
-        // group's surviving members stay attributed by the env marker they inherited.
-        for d in state.detached.values() {
-            if d.host != self.cfg.host {
-                continue;
-            }
-            let alive = procs
-                .0
-                .get(&d.pid)
-                .is_some_and(|p| p.started == Some(d.started));
-            if !alive && !scan::after_read(d.started, read_at) {
-                self.publish(self.presence(Known::ProcessDetached(ProcessDetached {
-                    host: self.cfg.host.clone(),
-                    pid: d.pid,
-                    agent: d.agent.clone(),
-                    cmd: None,
-                    started: None,
-                    sid: None,
-                })))
-                .await;
-            }
-        }
-        // A detached job's session ends when no live process holds it: from then on its number
-        // may be reused, so the record must not outlive it (#470).
-        for (sid, agent) in scan::ended_sessions(state, &self.cfg.host, &procs, read_at) {
-            self.publish(self.presence(Known::ProcessDetached(ProcessDetached {
-                host: self.cfg.host.clone(),
-                pid: sid,
-                agent,
-                cmd: None,
-                started: None,
-                sid: Some(sid),
-            })))
+        for (id, pid) in gone_blockers(state, &self.cfg.host, &procs) {
+            self.publish(
+                self.presence(Known::BlockerResolved(BlockerResolved {
+                    note: Some(format!("pid {pid} is gone")),
+                }))
+                .re(id),
+            )
             .await;
         }
-        // Only now, with the orphan proofs in hand, judge hot groups. Three scans and fifteen
-        // minutes make a report; automatic stopping stays narrower than the report — every
-        // member must carry a proof, then the same identity-checked TERM/KILL path as a
-        // worktree sweep stops exactly those processes.
-        let hot = crate::hog::hot_groups(&procs, &before, gap, &hog_owned);
-        let qualified = hogwatch.scan(&hot, now);
-        let mut active: HashSet<u32> = HashSet::new();
-        for hog in qualified {
-            active.insert(hog.pgid);
-            let report = ProcessHog {
+        let lock_holders: Vec<u32> = self
+            .cfg
+            .locks
+            .iter()
+            .filter_map(|(_, dir)| scan::read_lock(dir).holder)
+            .map(|h| h.pid)
+            .collect();
+        let mut owned = crate::hog::owned_pids(&procs, &HashSet::new(), &lock_holders);
+        // Exclude processes in confirmed active session directories. Other ownership remains
+        // unknown, so a hog is only an observation, never an automatic stop.
+        owned.extend(
+            procs
+                .0
+                .iter()
+                .filter(|(_, p)| {
+                    p.cwd
+                        .as_ref()
+                        .is_some_and(|cwd| session_dirs.iter().any(|top| scan::inside(cwd, top)))
+                })
+                .map(|(&pid, _)| pid),
+        );
+        let hot = crate::hog::hot_groups(&procs, &before, gap, &owned);
+        for hog in hogwatch.scan(&hot, Utc::now()) {
+            let fresh = !state
+                .hogs
+                .contains_key(&format!("{}:{}", self.cfg.host, hog.pgid));
+            self.publish(self.presence(Known::ProcessHog(ProcessHog {
                 host: self.cfg.host.clone(),
                 pgid: hog.pgid,
                 procs: hog.pids.len() as u32,
                 pids: crate::hog::report_pids(&hog.pids),
                 cpu_pct: Some(hog.cpu_pct),
-                chain: hog.chain.clone(),
+                chain: hog.chain,
                 started: hog.started,
                 since: Some(hog.since),
                 stopped: None,
                 stopped_at: None,
-            };
-            self.publish(self.presence(Known::ProcessHog(report))).await;
-            // A member still named by a `proc.kept` record is never stopped: a keep
-            // lapsed only by its owner going down — the owner may return — is no
-            // license to kill what it covered.
-            if !crate::hog::orphan_group(&hog, &proved)
-                || hog.pids.iter().any(|pid| {
-                    state
-                        .kepts()
-                        .any(|k| k.host == self.cfg.host && k.pid == *pid)
-                })
-            {
-                continue;
-            }
-            let targets: Vec<scan::Leftover> = hog
-                .pids
-                .iter()
-                .filter_map(|pid| {
-                    procs.0.get(pid).map(|p| scan::Leftover {
-                        pid: *pid,
-                        started: p.started,
-                        command: p.args.clone().unwrap_or_else(|| p.name.clone()),
-                    })
-                })
-                .collect();
-            if targets.len() != hog.pids.len() {
-                continue;
-            }
-            let host = self.cfg.host.clone();
-            let protect = |table: &scan::Procs, pid: u32| {
-                let at = Utc::now();
-                scan::keep_covers_for_automation(state, table, &host, pid, at)
-                    || scan::keep_cover_unknown_for_automation(state, table, &host, pid, at)
-            };
-            match scan::stop_identified_guarded(&targets, scan::GRACE, &protect).await {
-                Ok(how) => {
-                    self.publish(self.presence(Known::ProcessHog(ProcessHog {
-                        host: self.cfg.host.clone(),
-                        pgid: hog.pgid,
-                        procs: hog.pids.len() as u32,
-                        pids: crate::hog::report_pids(&hog.pids),
-                        cpu_pct: Some(hog.cpu_pct),
-                        chain: hog.chain.clone(),
-                        started: hog.started,
-                        since: Some(hog.since),
-                        stopped: Some(how),
-                        stopped_at: Some(Utc::now()),
-                    })))
-                    .await;
-                }
-                Err(err) => eprintln!(
-                    "agent-fleet host: hog group {} not stopped: {err}",
-                    hog.pgid
-                ),
+            })))
+            .await;
+            if fresh {
+                self.tell(crate::event::COORDINATOR.into(), "INFO",
+                    format!("High CPU process group {}; ownership is unconfirmed; no processes stopped.", hog.pgid)).await;
             }
         }
-        for h in state.hogs.values() {
-            if h.hog.host == self.cfg.host
-                && h.hog.stopped.is_none()
-                && !active.contains(&h.hog.pgid)
-            {
-                self.publish(self.presence(Known::ProcessHog(ProcessHog {
-                    host: self.cfg.host.clone(),
-                    pgid: h.hog.pgid,
-                    procs: 0,
-                    pids: Vec::new(),
-                    cpu_pct: None,
-                    chain: Vec::new(),
-                    started: h.hog.started,
-                    since: None,
-                    stopped: None,
-                    stopped_at: None,
-                })))
-                .await;
-            }
-        }
-        for (id, pid) in gone_blockers(state, &self.cfg.host, &procs) {
-            let note = Some(format!("pid {pid} is gone"));
-            self.publish(
-                self.presence(Known::BlockerResolved(BlockerResolved { note }))
-                    .re(id),
+        // A session directory or a matching branch name does not prove creation/ownership.
+        // Keep existing attribution, but do not infer or mark additional trees.
+        if sessions_consistent {
+            self.sweep_once(
+                sweeps,
+                &BTreeMap::new(),
+                &repo_list,
+                &BTreeMap::new(),
+                state,
             )
             .await;
+        } else {
+            eprintln!("agent-fleet host: disk sweep deferred: session inventory is not reconciled");
         }
-        self.sweep_once(sweeps, &tops, &repo_list, &named, state)
-            .await;
         Ok(())
     }
 
@@ -5707,23 +4494,21 @@ impl Host {
         Ok(())
     }
 
-    /// Rings doorbells for this host's agents. `msg.delivered` is written only after this host
-    /// has itself logged the agent turning `working` after the prompt; herdr accepting the prompt
-    /// proves nothing. The exception is a busy claude agent, which queues the input: that ring is
-    /// logged on submission.
+    /// Record `msg.delivered` only after observing a turn attributable to the exact
+    /// synthetic input. Queue acceptance and a working session alone are not proof.
     async fn delivery_loop(self: Arc<Self>) {
         // Where each tell's ring is (`tell::Delivery`), and the counters beside it.
-        let mut rings: HashMap<String, Ring> = load_unseen(&self.cfg.data_dir);
+        let mut rings = match load_unseen(&self.cfg.data_dir) {
+            Ok(rings) => rings,
+            Err(err) => {
+                eprintln!("agent-fleet host: mail suspended: {UNSEEN}: {err}");
+                return;
+            }
+        };
         let mut saved = Vec::new();
         let mut digest_cfg_warned = false;
-        // No mail survives from a previous run (`Mailed` is not persisted): a doorbell a previous run left would never be taken back, and
-        // could reach the pane's next agent or one already read. Pending tells are posted anew.
-        let root = self.paths().mail_root();
-        if let Err(err) = std::fs::remove_dir_all(&root)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            eprintln!("agent-fleet host: clearing {}: {err}", root.display());
-        }
+        // Do not remove the old mailbox on startup: it may still belong to an
+        // older host during migration. V2 delivery uses only synthetic input.
         loop {
             tokio::select! {
                 _ = self.wake.notified() => {}
@@ -5737,9 +4522,7 @@ impl Host {
                 }
             };
             let now = chrono::Utc::now();
-            // Recipients whose ring drew no `prompt` this pass: their further rings are not
-            // waited on again, so one wedged pane holds the loop `PROMPT_WAIT` once per pass.
-            let mut no_turn: HashSet<String> = HashSet::new();
+
             // Expired, or its recipient gone: handed to the coordinator, never rung. The dead
             // letter's id comes from the tell's, so a retry or a second writer is the same event.
             let dead = view.state.dead_letters(&self.cfg.host, now);
@@ -5782,16 +4565,7 @@ impl Host {
             let dead: HashSet<&String> = dead.iter().map(|(id, _)| id).collect();
             let (pending, unread) = (view.state.msgs(), view.state.unread());
             let live = |id: &String| view.state.mail.get(id).is_some_and(Mail::queued);
-            rings.retain(|id, r| {
-                if !live(id)
-                    && let Delivery::Mailed { file, .. } = &r.state
-                    && let Err(err) = std::fs::remove_file(file)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    eprintln!("agent-fleet host: {id}: mailbox: {err}");
-                }
-                live(id)
-            });
+            rings.retain(|id, _| live(id));
             self.save_unseen(&rings, &mut saved);
             // Relayed tells to the coordinator are one digest per window, never one ring each.
             // A pass that just dead-lettered one waits for the fold rather than closing it into
@@ -5831,13 +4605,6 @@ impl Host {
                 if self.publish(e).await {
                     for id in &ids {
                         let ring = rings.entry(id.clone()).or_default();
-                        // Its doorbell leaves the mailbox: the digest stands for it now.
-                        if let Delivery::Mailed { file, .. } = &ring.state
-                            && let Err(err) = std::fs::remove_file(file)
-                            && err.kind() != std::io::ErrorKind::NotFound
-                        {
-                            eprintln!("agent-fleet host: {id}: mailbox: {err}");
-                        }
                         ring.apply(id, Move::Hand);
                     }
                     eprintln!(
@@ -5887,307 +4654,251 @@ impl Host {
                     panes
                         .agents()
                         .find(|(_, l)| l.agent == to)
-                        .map(|(p, l)| (p.clone(), l.state, l.working))
+                        .map(|(p, l)| (p.clone(), l.epoch, l.session.clone()))
                 };
-                let key = self.key_of(to);
-                let ring = rings.entry(id.clone()).or_default();
-                // A busy agent that cannot take typed input finds its doorbell in its pane's
-                // mailbox, which `hook mail` hands it at its next tool call: taken (gone from
-                // there) is the delivery. Not taken while the agent is working in that pane, it
-                // is taken back and rung as usual.
-                let mailbox = target
-                    .as_ref()
-                    .filter(|(_, state, _)| {
-                        *state == AgentState::Working
-                            && !crate::state::queues_input(
-                                view.state.agents.get(to).and_then(|a| a.kind.as_deref()),
-                            )
-                    })
-                    .map(|(pane, ..)| self.paths().mailbox(pane, short(to)).join(id));
-                // A doorbell mailed to an older attempt is withdrawn: whoever took it, it was
-                // not this recipient.
-                if let Delivery::Mailed {
-                    key: k,
-                    cycle: c,
-                    file,
-                    ..
-                } = &ring.state
-                    && (!k.same(&key) || *c != cycle)
-                    && let Err(err) = std::fs::remove_file(file)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    eprintln!("agent-fleet host: {id}: mailbox: {err}");
+                let Some((pane, epoch, generation)) = target else {
+                    continue;
+                };
+                let mut key = self.key_of(to);
+                key.generation = Some(generation.clone());
+                // A wildcard/unknown generation must never authorize an input or a delivery.
+                if key.session.is_empty() || key.session != pane || generation.is_empty() {
+                    continue;
                 }
-                ring.apply(
-                    id,
-                    Move::Aim {
-                        key: key.clone(),
-                        cycle,
-                    },
-                );
-                if let Delivery::Mailed { file, at, .. } = ring.state.clone() {
-                    let waits = mailbox.as_ref() == Some(&file);
-                    // Only NotFound is a take: any other error (an unreadable dir) proves nothing.
-                    let res = if waits {
-                        file.try_exists().map(|there| !there)
-                    } else {
-                        match std::fs::remove_file(&file) {
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-                            r => r.map(|()| false),
-                        }
+                // A new hub generation can reuse the same OpenCode session. Its
+                // different message ID must not bypass an unresolved older input.
+                let prior = rings.get(id).and_then(|ring| match &ring.state {
+                    Delivery::Unseen {
+                        key: old,
+                        cycle: old_cycle,
+                    } if old.to == key.to
+                        && (old.session.is_empty() || old.session == pane)
+                        && *old_cycle == cycle
+                        && !old.same(&key) =>
+                    {
+                        Some(if old.session.is_empty() {
+                            None
+                        } else {
+                            old.generation.clone()
+                        })
+                    }
+                    _ => None,
+                });
+                if let Some(prior_generation) = prior {
+                    let Some(prior_generation) = prior_generation else {
+                        // Legacy intents do not identify the input to reconcile.
+                        continue;
                     };
-                    let taken = res.unwrap_or_else(|err| {
-                        eprintln!("agent-fleet host: {id}: mailbox: {err}; will retry");
-                        false
-                    });
-                    if taken {
-                        let delivered = MsgDelivered {
-                            to: to.to_string(),
-                            observed: AgentState::Working,
-                            rung: Some(at),
-                            attempts: Some(ring.attempts),
-                            ack: true,
-                            session: None,
-                        };
-                        let how = format!("{} to {} at a tool call", how(cycle), msg.to);
-                        self.deliver(ring, id, key, cycle, delivered, &how).await;
-                        continue;
-                    }
-                    if waits || file.exists() {
-                        continue;
-                    }
-                    ring.apply(id, Move::TakeBack);
-                }
-                match &ring.state {
-                    Delivery::Handed => continue,
-                    // Said already, and the fold does not show it yet: write it again only after
-                    // `RETRY_AFTER` (a lost or refused write); never type it again.
-                    Delivery::Delivered { written, .. } => {
-                        if written.is_none_or(|t| t.elapsed() >= RETRY_AFTER) {
-                            let how = format!("{} to {}", how(cycle), msg.to);
-                            self.write_ring(ring, id, &how).await;
-                        }
-                        continue;
-                    }
-                    // Typed once and not seen: acknowledged if it shows, never typed again.
-                    // A retransmit's id is there already (its first ring): no proof.
-                    Delivery::Unseen { cycle: Some(_), .. } => continue,
-                    Delivery::Unseen { .. } => {
-                        let Some((pane, ..)) = &target else {
-                            continue;
-                        };
-                        let shown = crate::stuck::screen_of(&self, pane).await;
-                        if shown.as_deref().is_some_and(|t| has_id(t, id)) && self.still(&key) {
-                            self.ack_seen(ring, id, key, cycle, &msg.to).await;
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-                if let Some(file) = mailbox {
-                    let text =
-                        doorbell(&msg.from, &msg.to, &msg.kind, &msg.reference, &msg.text, id);
-                    match post_mail(&file, &text) {
-                        Ok(()) => {
-                            let at = chrono::Utc::now();
-                            ring.apply(
-                                id,
-                                Move::Post {
-                                    key,
-                                    cycle,
-                                    file,
-                                    at,
-                                },
-                            );
-                            ring.attempts += 1;
-                            bump(&self.n.rings);
-                            eprintln!(
-                                "agent-fleet host: {id} to {}: working, left in its mailbox for its next tool call",
-                                msg.to
-                            );
-                        }
-                        Err(err) => eprintln!("agent-fleet host: {id}: mailbox: {err}; will retry"),
-                    }
-                    continue;
-                }
-                let Some((pane, state, before)) = target else {
-                    continue;
-                };
-                // Never type into a blocked agent, or a busy one that cannot queue input; retry a
-                // failed ring at most once a minute.
-                let queue = state == AgentState::Working
-                    && crate::state::queues_input(
-                        view.state.agents.get(to).and_then(|a| a.kind.as_deref()),
+                    let prior_id = format!(
+                        "fleet-ring-{id}-{}-{pane}-{prior_generation}",
+                        cycle.unwrap_or(0)
                     );
-                if !queue && !matches!(state, AgentState::Idle | AgentState::Done) {
-                    if ring.apply(id, Move::Block) {
-                        eprintln!("agent-fleet host: {id} waits: {} is {state:?}", msg.to);
-                    }
-                    continue;
-                }
-                if ring.tried.is_some_and(|t| t.elapsed() < RETRY_AFTER) {
-                    continue;
-                }
-                ring.tried = Some(Instant::now());
-                // A queued ring types into a pane that may have turned blocked since the snapshot,
-                // and herdr's state lags a dialog: read the screen, and never ring over one.
-                if queue {
-                    if self
-                        .panes
-                        .read()
-                        .running(&pane)
-                        .is_none_or(|l| l.state != AgentState::Working)
+                    if self.cfg.oc.find_message(&pane, &prior_id).await
+                        != Ok(Some(crate::opencode::MsgState::Delivered))
+                        || self.cfg.oc.turn_proven(&pane, &prior_id).await != Ok(true)
                     {
                         continue;
                     }
-                    let shown = crate::stuck::screen_of(&self, &pane).await;
-                    if shown.as_deref().is_none_or(crate::stuck::dialog_open) {
-                        if ring.apply(id, Move::Block) {
-                            eprintln!(
-                                "agent-fleet host: {id} to {}: blocked on a dialog (or screen unreadable); not rung",
-                                msg.to
-                            );
-                        }
-                        continue;
-                    }
-                    // Already on the screen (a retry after a missed check, or a lost
-                    // `msg.delivered`): acknowledge, never type it twice.
-                    if !again && shown.as_deref().is_some_and(|t| has_id(t, id)) && self.still(&key)
-                    {
-                        self.ack_seen(ring, id, key, cycle, &msg.to).await;
-                        continue;
-                    }
                 }
-                let devin =
-                    view.state.agents.get(to).and_then(|a| a.kind.as_deref()) == Some("devin");
-                let text = doorbell(&msg.from, &msg.to, &msg.kind, &msg.reference, &msg.text, id);
-                // A queued ring is already `working`: there is no new turn to wait for.
-                let params = if queue {
-                    json!({ "target": pane, "text": text })
-                } else {
-                    json!({ "target": pane, "text": text, "wait": { "until": ["working"], "timeout_ms": 20000 } })
-                };
-                // The pane may have changed hands while the screen was read.
-                let holds =
-                    self.panes.read().running(&pane).is_some_and(|l| {
-                        l.agent == to && (!queue || l.state == AgentState::Working)
-                    });
-                // As may the role.
-                let role = self
-                    .view()
-                    .is_ok_and(|v| v.state.recipient(&msg.to) == Some(to));
-                if !holds || !role || !self.still(&key) {
-                    ring.tried = None;
-                    continue;
-                }
-                // The type and its record are work a restart would cut short; in `Draining`
-                // the new process rings it again, as no `msg.delivered` was written.
-                let Some(_busy) = self.busy_guard(format!("doorbell {id}")) else {
-                    continue;
-                };
-                ring.attempts += 1;
-                let attempt = ring.attempts;
-                bump(&self.n.rings);
-                let rung = chrono::Utc::now();
-                // A queued ring is written down before it is typed: a host that stops before
-                // it has seen it must not type it again.
-                if queue {
+                {
+                    let ring = rings.entry(id.clone()).or_default();
                     ring.apply(
                         id,
-                        Move::Unsee {
+                        Move::Aim {
                             key: key.clone(),
                             cycle,
                         },
                     );
-                    if !self.save_unseen(&rings, &mut saved) {
-                        if let Some(ring) = rings.get_mut(id) {
-                            ring.apply(id, Move::Untyped);
-                        }
-                        eprintln!("agent-fleet host: {id}: not typed, it cannot be saved first");
-                        continue;
-                    }
-                }
-                let answer = herdr_call(&self.cfg.herdr_socket, "agent.prompt", params).await;
-                let Some(ring) = rings.get_mut(id) else {
-                    continue;
-                };
-                match answer {
-                    // A retransmit's id is on the screen already (its first ring): seeing it proves
-                    // nothing, so a retyped one counts as rung and waits for its `msg.read`.
-                    Ok(_)
-                        if queue
-                            && !again
-                            && self.queued_visible(&pane, id).await != Some(true) =>
-                    {
-                        bump(&self.n.ring_failures);
-                        eprintln!(
-                            "agent-fleet host: ALERT {id} to {}: typed into a busy pane, not seen in its input after {}s (or its screen was unreadable); left pending, not typed again",
-                            msg.to,
-                            QUEUE_CHECK.as_secs()
-                        );
-                    }
-                    // herdr may keep a Devin pane `working` throughout (#310): its doorbell in
-                    // the transcript is the delivery, never a second typing.
-                    Ok(_)
-                        if queue
-                            || self.saw_working(&pane, before).await
-                            || (devin && self.queued_visible(&pane, id).await == Some(true)) =>
-                    {
-                        // herdr's `working` after a ring may be only the typing's redraw: a
-                        // wedged codex pane flips back to `done` with no turn (#349). Recorded as
-                        // seen; still acked, so it stays unread and is retransmitted.
-                        let kind = view.state.agents.get(to).and_then(|a| a.kind.as_deref());
-                        let observed = if queue
-                            || (!no_turn.contains(to) && self.took_turn(to, kind, rung).await)
-                        {
-                            AgentState::Working
-                        } else {
-                            no_turn.insert(to.to_string());
-                            bump(&self.n.ring_failures);
-                            eprintln!(
-                                "agent-fleet host: {id} to {}: `working` seen but no `prompt` from its program in {}s; recorded as done",
-                                msg.to,
-                                PROMPT_WAIT.as_secs()
-                            );
-                            AgentState::Done
-                        };
-                        // Replaced while the ring was being confirmed: what was seen is
-                        // the new program's, and it is rung itself.
-                        if !self.still(&key) {
+                    match &ring.state {
+                        Delivery::Handed => continue,
+                        Delivery::Delivered { written, .. } => {
+                            if written.is_none_or(|t| t.elapsed() >= RETRY_AFTER) {
+                                self.write_ring(ring, id, &format!("{} to {}", how(cycle), msg.to))
+                                    .await;
+                            }
                             continue;
                         }
-                        let delivered = MsgDelivered {
-                            to: to.to_string(),
-                            observed,
-                            rung: Some(rung),
-                            attempts: Some(attempt),
-                            ack: true,
-                            session: None,
-                        };
-                        let how = format!("{} to {}", how(cycle), msg.to);
-                        self.deliver(ring, id, key, cycle, delivered, &how).await;
-                        self.save_unseen(&rings, &mut saved);
+                        _ => {}
                     }
-                    Ok(_) => {
-                        bump(&self.n.ring_failures);
-                        eprintln!(
-                            "agent-fleet host: {id}: prompted, but no `working` seen; will retry"
-                        )
+                    // An event can prove delivery long before a safe retry. Throttle
+                    // reads separately; a wake-up must not make enqueue repeat early.
+                    if ring
+                        .checked
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(500))
+                    {
+                        continue;
                     }
+                    ring.checked = Some(Instant::now());
+                    ring.attempts = cycle.unwrap_or(0).saturating_add(1);
+                }
+                let input_id =
+                    format!("fleet-ring-{id}-{}-{pane}-{generation}", cycle.unwrap_or(0));
+                let current = || {
+                    self.current(&pane, epoch)
+                        && self.still(&key)
+                        && self
+                            .panes
+                            .read()
+                            .running(&pane)
+                            .is_some_and(|l| l.agent == to && l.session == generation)
+                        && self.view().is_ok_and(|v| {
+                            let same_cycle = match cycle {
+                                None => v.state.msgs().contains_key(id),
+                                Some(n) => v.state.unread().get(id).is_some_and(|u| u.rings == n),
+                            };
+                            same_cycle
+                                && v.state.agents.get(to).is_some_and(|agent| {
+                                    agent.session == generation
+                                        && agent.pane.as_deref() == Some(pane.as_str())
+                                })
+                                && v.state.recipient(&msg.to) == Some(to)
+                                && v.state.mail.get(id).is_some_and(Mail::queued)
+                        })
+                };
+                if !current() {
+                    continue;
+                }
+                let state = match self.cfg.oc.find_message(&pane, &input_id).await {
+                    Ok(state) => state,
                     Err(err) => {
-                        bump(&self.n.ring_failures);
-                        if queue && err.downcast_ref::<NotTaken>().is_none() {
-                            eprintln!(
-                                "agent-fleet host: {id}: {err}; herdr may have it, not typed again"
-                            );
-                        } else {
-                            eprintln!("agent-fleet host: {id}: {err}; will retry");
-                            if queue {
-                                ring.apply(id, Move::Untyped);
-                                self.save_unseen(&rings, &mut saved);
+                        eprintln!("agent-fleet host: {id}: input reconciliation: {err}");
+                        continue;
+                    }
+                };
+                match state {
+                    Some(crate::opencode::MsgState::Cancelled) => continue,
+                    Some(crate::opencode::MsgState::Queued) => continue,
+                    Some(crate::opencode::MsgState::Delivered) => {}
+                    None => {
+                        // Rune can accept a cancelled ID again. Unseen is a
+                        // durable submission fence, even if the log has no events.
+                        if matches!(rings[id].state, Delivery::Unseen { .. })
+                            || rings[id].tried.is_some_and(|t| t.elapsed() < RETRY_AFTER)
+                        {
+                            continue;
+                        }
+                        // A recorded limit remains authoritative until the episode is cleared,
+                        // not merely until its estimated reset time. Re-read just before a new
+                        // submission; reconciling an existing input must remain possible.
+                        let limited = || {
+                            self.view().map_or(true, |v| {
+                                v.state.episodes.get(to).is_some_and(|stop| {
+                                    (stop.session.is_empty() || stop.session == generation)
+                                        && (matches!(
+                                            stop.cause,
+                                            crate::state::EpisodeCause::Quota { .. }
+                                                | crate::state::EpisodeCause::RateLimit { .. }
+                                        ) || stop.program.as_ref().is_some_and(|p| {
+                                            matches!(
+                                                p.cause,
+                                                crate::state::EpisodeCause::Quota { .. }
+                                                    | crate::state::EpisodeCause::RateLimit { .. }
+                                            )
+                                        }))
+                                })
+                            })
+                        };
+                        if limited() {
+                            continue;
+                        }
+                        let delivery = match self.cfg.oc.status(&pane).await {
+                            Ok(crate::opencode::Status::Idle) => crate::opencode::Delivery::Steer,
+                            Ok(crate::opencode::Status::Working) => {
+                                crate::opencode::Delivery::Queue
                             }
+                            Ok(crate::opencode::Status::Blocked(_)) | Err(_) => continue,
+                        };
+                        // Metadata can be replaced between two inventories. Do not send
+                        // even a single doorbell to an archived or reassigned session.
+                        let owned = self.cfg.oc.get(&pane).await.is_ok_and(|info| {
+                            info.is_some_and(|s| {
+                                !s.archived
+                                    && s.fleet.is_some_and(|meta| {
+                                        meta.instance == self.cfg.oc.instance
+                                            && meta.server == self.cfg.session
+                                            && meta.host == self.cfg.host
+                                            && meta.agent == to
+                                            && self.agent_id(&meta.name) == to
+                                    })
+                            })
+                        });
+                        if !owned || !current() || limited() {
+                            continue;
+                        }
+                        let Some(_busy) = self.busy_guard(format!("doorbell {id}")) else {
+                            continue;
+                        };
+                        let text =
+                            doorbell(&msg.from, &msg.to, &msg.kind, &msg.reference, &msg.text, id);
+                        let ring = rings.get_mut(id).expect("aimed ring");
+                        if !ring.apply(
+                            id,
+                            Move::Unsee {
+                                key: key.clone(),
+                                cycle,
+                            },
+                        ) {
+                            continue;
+                        }
+                        ring.tried = Some(Instant::now());
+                        if !self.save_unseen(&rings, &mut saved) {
+                            rings.remove(id);
+                            continue;
+                        }
+                        bump(&self.n.rings);
+                        if let Err(err) = self
+                            .cfg
+                            .oc
+                            .synthetic(&pane, &input_id, &text, "Fleet mail", delivery)
+                            .await
+                        {
+                            if matches!(err, crate::opencode::OcError::NotTaken(_)) {
+                                let ring = rings.get_mut(id).expect("submitted ring");
+                                let previous = ring.state.clone();
+                                ring.apply(id, Move::Rejected);
+                                ring.tried = Some(Instant::now());
+                                if !self.save_unseen(&rings, &mut saved) {
+                                    // A rejection must be durable before permitting a retry.
+                                    rings.get_mut(id).expect("submitted ring").state = previous;
+                                }
+                            }
+                            // Unknown outcomes retain the fence across restart.
+                            eprintln!("agent-fleet host: {id}: enqueue unconfirmed: {err}");
+                            continue;
                         }
                     }
+                }
+                if !current() {
+                    continue;
+                }
+                let proven = match self.cfg.oc.turn_proven(&pane, &input_id).await {
+                    Ok(proven) => proven,
+                    Err(err) => {
+                        eprintln!("agent-fleet host: {id}: turn proof unavailable: {err}");
+                        false
+                    }
+                };
+                if !proven || !current() {
+                    continue;
+                }
+                if let Some(ring) = rings.get_mut(id) {
+                    let delivered = MsgDelivered {
+                        to: to.to_string(),
+                        observed: AgentState::Working,
+                        rung: Some(Utc::now()),
+                        attempts: Some(ring.attempts),
+                        ack: true,
+                        session: Some(generation),
+                    };
+                    self.deliver(
+                        ring,
+                        id,
+                        key,
+                        cycle,
+                        delivered,
+                        &format!("{} to {}", how(cycle), msg.to),
+                    )
+                    .await;
                 }
             }
             self.save_unseen(&rings, &mut saved);
@@ -6198,7 +4909,7 @@ impl Host {
     fn ended(&self, agent: &str) {
         let mut inc = self.incarnations.lock().unwrap();
         *inc.life.entry(agent.to_string()).or_default() += 1;
-        // What herdr was asked before this is about the program that left.
+        // Ignore observations made before this generation ended.
         inc.asked.insert(agent.to_string(), Instant::now());
     }
 
@@ -6214,14 +4925,15 @@ impl Host {
                 .cloned()
                 .unwrap_or_default(),
             life,
+            generation: None,
         }
     }
 
-    /// herdr says `agent` runs `session`. Another one than it said before is another program.
+    /// A change in the OpenCode session ID starts a new delivery generation.
     /// The first one said names the attempts made before it, on disk at once: the loop may be
     /// waiting on another ring, and the host may stop before it passes again.
     ///
-    /// `asked`: when herdr was asked. `false`: a later answer, or a later end of the program,
+    /// `asked`: when inventory began. `false`: a later answer, or a later end of the program,
     /// was already heard.
     fn heard_session(&self, agent: &str, session: &str, asked: Instant) -> bool {
         let mut inc = self.incarnations.lock().unwrap();
@@ -6242,7 +4954,8 @@ impl Host {
                 let named = std::fs::read(&file).ok().and_then(|t| {
                     let mut saved: BTreeMap<String, Saved> = serde_json::from_slice(&t).ok()?;
                     let mut any = false;
-                    for (key, _, _) in saved.values_mut() {
+                    for entry in saved.values_mut() {
+                        let key = entry.key_mut();
                         if key.to == agent && key.session.is_empty() {
                             key.session = session.into();
                             any = true;
@@ -6262,15 +4975,17 @@ impl Host {
         true
     }
 
-    /// Writes the attempts not to be typed again (`Unseen`, `Delivered`), if they differ from
-    /// `saved`, the last bytes written. `false`: they are not on disk.
+    /// Persists submission fences, owed reports and retry delays when they differ from `saved`.
+    /// `false`: the current state was not durably saved.
     fn save_unseen(&self, rings: &HashMap<String, Ring>, saved: &mut Vec<u8>) -> bool {
         // Held over the write: `heard_session` writes the same file.
         let inc = self.incarnations.lock().unwrap();
         let unseen: BTreeMap<String, Saved> = rings
             .iter()
             .filter_map(|(id, r)| match &r.state {
-                Delivery::Unseen { key, cycle } | Delivery::Delivered { key, cycle, .. } => {
+                Delivery::Unseen { key, cycle }
+                | Delivery::Retry { key, cycle }
+                | Delivery::Delivered { key, cycle, .. } => {
                     let report = match &r.state {
                         Delivery::Delivered { ring, .. } => Some(ring.clone()),
                         _ => None,
@@ -6281,7 +4996,12 @@ impl Host {
                     {
                         key.session = s.clone();
                     }
-                    Some((id.clone(), (key, *cycle, report)))
+                    let entry = if matches!(r.state, Delivery::Retry { .. }) {
+                        Saved::Retry((key, *cycle, report, true))
+                    } else {
+                        Saved::Legacy((key, *cycle, report))
+                    };
+                    Some((id.clone(), entry))
                 }
                 _ => None,
             })
@@ -6332,15 +5052,32 @@ impl Host {
         let Delivery::Delivered { ring: owed, .. } = &ring.state else {
             return;
         };
-        let mut owed = owed.clone();
+        let owed = owed.clone();
         // The log still has the session before the change: a stamp from it would mislead.
         if self.owes_up(&owed.to) {
             return;
         }
-        owed.session = self.view().ok().and_then(|v| {
-            let a = v.state.agents.get(&owed.to)?;
-            Some(a.session.clone()).filter(|s| !s.is_empty())
+        let Some((key, _)) = (match &ring.state {
+            Delivery::Delivered { key, cycle, .. } => Some((key, cycle)),
+            _ => None,
+        }) else {
+            return;
+        };
+        let valid = self.view().is_ok_and(|v| {
+            let Some(mail) = v.state.mail.get(id) else {
+                return false;
+            };
+            let Some(agent) = v.state.agents.get(&owed.to) else {
+                return false;
+            };
+            mail.queued()
+                && v.state.recipient(&mail.msg.to) == Some(owed.to.as_str())
+                && agent.pane.as_deref() == Some(key.session.as_str())
+                && owed.session.as_deref() == Some(agent.session.as_str())
         });
+        if !valid {
+            return;
+        }
         // Checked after that read: a replacement is counted before its `agent.up` is written,
         // so the session read is never one of a program this attempt was not made on.
         if let Delivery::Delivered { key, .. } = &ring.state
@@ -6358,36 +5095,6 @@ impl Host {
             );
         }
     }
-
-    /// A doorbell already on the agent's screen: acknowledged, not retyped.
-    async fn ack_seen(&self, ring: &mut Ring, id: &str, key: Key, cycle: Option<u32>, to: &str) {
-        let delivered = MsgDelivered {
-            to: key.to.clone(),
-            observed: AgentState::Working,
-            rung: None,
-            attempts: Some(ring.attempts.max(1)),
-            ack: true,
-            session: None,
-        };
-        let how = format!("delivered to {to} (seen queued)");
-        self.deliver(ring, id, key, cycle, delivered, &how).await;
-    }
-
-    /// After a queued ring: whether the doorbell's event id shows on the agent's screen (its
-    /// input or queue area) `QUEUE_CHECK` later. Whitespace is dropped: the screen wraps lines.
-    /// This host's data dir.
-    fn paths(&self) -> crate::client::Paths {
-        crate::client::Paths {
-            dir: self.cfg.data_dir.clone(),
-        }
-    }
-
-    async fn queued_visible(&self, pane: &str, id: &str) -> Option<bool> {
-        tokio::time::sleep(QUEUE_CHECK).await;
-        crate::stuck::screen_of(self, pane)
-            .await
-            .map(|t| has_id(&t, id))
-    }
 }
 
 /// One tell's ring on this host: the state, written by `apply` alone, and its counters.
@@ -6396,7 +5103,9 @@ struct Ring {
     state: Delivery,
     /// Ring attempts so far, for `msg.delivered.attempts`.
     attempts: u32,
-    /// The last typing tried: one per `RETRY_AFTER`.
+    /// The last inbox/history probe for this generation and cycle.
+    checked: Option<Instant>,
+    /// The last enqueue attempt: one per `RETRY_AFTER`.
     tried: Option<Instant>,
 }
 
@@ -6405,11 +5114,15 @@ impl Ring {
     fn apply(&mut self, id: &str, event: Move) -> bool {
         let next = next_delivery(&self.state, &event);
         if let Some(state) = next {
+            if matches!(state, Delivery::Pending) {
+                self.checked = None;
+                self.tried = None;
+            }
             self.state = state;
             return true;
         }
-        // `Aim` at the attempt under way, and a second `Block`, are no-ops by design.
-        if !matches!(event, Move::Aim { .. } | Move::Block) {
+        // `Aim` at the attempt under way is a no-op by design.
+        if !matches!(event, Move::Aim { .. }) {
             eprintln!(
                 "agent-fleet host: {id}: refused {event:?} in {:?}",
                 self.state
@@ -6427,27 +5140,29 @@ fn how(cycle: Option<u32>) -> &'static str {
     }
 }
 
-/// What a restart must not forget: the tells in a pane's input, seen or not. Typing one again
-/// would show it twice. Each loads as `Delivery::Unseen`, or as `Delivery::Delivered` while its
-/// report is owed.
+/// Durable submission fences, owed delivery reports and definite-rejection retry delays.
+/// Old three-element entries remain submission fences, never inferred rejections.
 const UNSEEN: &str = "unseen-rings.json";
 
-fn load_unseen(dir: &Path) -> HashMap<String, Ring> {
+fn load_unseen(dir: &Path) -> Result<HashMap<String, Ring>> {
     let text = match std::fs::read_to_string(dir.join(UNSEEN)) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
-        Err(e) => {
-            eprintln!("agent-fleet host: {UNSEEN}: {e}");
-            return HashMap::new();
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => return Err(e.into()),
     };
-    let saved: HashMap<String, Saved> = serde_json::from_str(&text).unwrap_or_else(|e| {
-        eprintln!("agent-fleet host: {UNSEEN}: {e}");
-        HashMap::new()
-    });
+    let saved: HashMap<String, Saved> = serde_json::from_str(&text)?;
     saved
         .into_iter()
-        .map(|(id, (key, cycle, report))| {
+        .map(|(id, saved)| {
+            let (mut key, cycle, report, retry) = match saved {
+                Saved::Legacy((key, cycle, report)) => (key, cycle, report, false),
+                Saved::Retry((key, cycle, report, true)) if report.is_none() => {
+                    (key, cycle, report, true)
+                }
+                Saved::Retry(_) => return Err(anyhow::anyhow!("invalid retry intent")),
+            };
+            // Life is process-local. The observed V2 session ID survives restart.
+            key.life = 0;
             let ring = Ring {
                 state: match report {
                     Some(ring) => Delivery::Delivered {
@@ -6456,22 +5171,42 @@ fn load_unseen(dir: &Path) -> HashMap<String, Ring> {
                         ring,
                         written: None,
                     },
+                    None if retry => Delivery::Retry { key, cycle },
                     None => Delivery::Unseen { key, cycle },
                 },
+                // Restart conservatively waits a full interval without trusting wall time.
+                tried: retry.then(Instant::now),
                 ..Ring::default()
             };
-            (id, ring)
+            Ok((id, ring))
         })
-        .collect()
+        .collect::<Result<HashMap<_, _>>>()
 }
 
 /// An attempt on disk: its key, the fold's ring count it answers, and the report owed.
-type Saved = (Key, Option<u32>, Option<MsgDelivered>);
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum Saved {
+    Legacy((Key, Option<u32>, Option<MsgDelivered>)),
+    Retry((Key, Option<u32>, Option<MsgDelivered>, bool)),
+}
+
+impl Saved {
+    fn key_mut(&mut self) -> &mut Key {
+        match self {
+            Self::Legacy((key, ..)) | Self::Retry((key, ..)) => key,
+        }
+    }
+}
 
 fn write_unseen(dir: &Path, unseen: &BTreeMap<String, Saved>) -> std::io::Result<()> {
+    use std::io::Write;
     let tmp = dir.join(format!(".{UNSEEN}.tmp"));
-    std::fs::write(&tmp, serde_json::to_vec(unseen)?)?;
-    std::fs::rename(&tmp, dir.join(UNSEEN))
+    let mut file = std::fs::File::create(&tmp)?;
+    file.write_all(&serde_json::to_vec(unseen)?)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, dir.join(UNSEEN))?;
+    std::fs::File::open(dir)?.sync_all()
 }
 
 /// What the host knows of which program each agent is, for `tell::Key`.
@@ -6479,7 +5214,7 @@ fn write_unseen(dir: &Path, unseen: &BTreeMap<String, Saved>) -> std::io::Result
 struct Incarnations {
     /// How many times the agent left its pane or changed session while this host ran.
     life: HashMap<String, u64>,
-    /// (agent, life) → the herdr session said for it.
+    /// (agent, life) → the observed OpenCode session ID.
     session: HashMap<(String, u64), String>,
     /// agent → when the newest answer heard about its session was asked for.
     asked: HashMap<String, Instant>,
@@ -6511,92 +5246,6 @@ pub(crate) fn dead_letter_id(ids: &[String]) -> String {
     ulid::Ulid::from_parts(ms, random).to_string()
 }
 
-/// Leaves a doorbell at `file` in a pane's mailbox, whole or not at all: written aside, then renamed.
-fn post_mail(file: &Path, text: &str) -> std::io::Result<()> {
-    let (Some(dir), Some(name)) = (file.parent(), file.file_name()) else {
-        return Err(std::io::ErrorKind::InvalidInput.into());
-    };
-    std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(".{}.tmp", name.to_string_lossy()));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, file)
-}
-
-/// `hook mail`: takes every doorbell in `mailbox`, oldest first (ids are ULIDs), as the text the
-/// agent is given; `None` with none. Each is renamed before it is read, so this and the host taking
-/// it back (`remove_file`) never both have it: whichever moves it first does.
-pub(crate) fn take_mail(mailbox: &Path) -> Option<String> {
-    let mut names: Vec<String> = std::fs::read_dir(mailbox)
-        .ok()?
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| !n.starts_with('.'))
-        .collect();
-    names.sort();
-    let rings: Vec<String> = names
-        .iter()
-        .filter_map(|n| {
-            let (file, taken) = (mailbox.join(n), mailbox.join(format!(".{n}.taken")));
-            std::fs::rename(&file, &taken).ok()?;
-            match std::fs::read_to_string(&taken) {
-                Ok(text) => {
-                    let _ = std::fs::remove_file(&taken);
-                    Some(text)
-                }
-                // Put back: the host sees it still there and does not count it delivered.
-                Err(err) => {
-                    eprintln!("agent-fleet: mailbox {n}: {err}");
-                    let _ = std::fs::rename(&taken, &file);
-                    None
-                }
-            }
-        })
-        .collect();
-    (!rings.is_empty()).then(|| {
-        format!(
-            "agent-fleet: tells sent to you while you worked. Run `agent-fleet read` now and act on them:\n{}",
-            rings.join("\n")
-        )
-    })
-}
-
-/// `hook mail`'s output, the JSON line for the harness, from the environment `var` reads: only in a
-/// herdr pane, and never under Claude Code (`CLAUDECODE`), which no mailbox is for (a `claude -p`
-/// a busy Devin runs inherits its pane). herdr is asked for the pane's agent only when the pane
-/// has mail, within a second, so a tool call without mail costs two directory reads.
-pub(crate) async fn mail_hook(
-    paths: &crate::client::Paths,
-    var: impl Fn(&str) -> Option<String>,
-) -> Option<String> {
-    if var("HERDR_ENV").as_deref() != Some("1") || var("CLAUDECODE").is_some_and(|v| !v.is_empty())
-    {
-        return None;
-    }
-    let pane = var("HERDR_PANE_ID")?;
-    let any = paths.mailbox(&pane, "x");
-    let has_mail = std::fs::read_dir(any.parent()?).ok()?.flatten().any(|d| {
-        std::fs::read_dir(d.path()).is_ok_and(|mut f| {
-            f.any(|e| e.is_ok_and(|e| !e.file_name().to_string_lossy().starts_with('.')))
-        })
-    });
-    if !has_mail {
-        return None;
-    }
-    let sock = var("HERDR_SOCKET_PATH")?;
-    let got = tokio::time::timeout(
-        Duration::from_secs(1),
-        herdr_call(sock.as_ref(), "agent.get", json!({ "target": pane })),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    // Named as the host names it (`agent_up`): herdr's name, else the pane id.
-    let name = got["agent"]["name"].as_str().unwrap_or(&pane);
-    let text = take_mail(&paths.mailbox(&pane, name))?;
-    let out = json!({ "hookSpecificOutput": {
-        "hookEventName": "PostToolUse", "additionalContext": text } });
-    Some(out.to_string())
-}
-
 /// Deliveries after which an unread tell is rung no more (about 2 h 15 min of retransmits): an
 /// agent that never runs `agent-fleet read` is not typed into all day. It stays unread on the board.
 pub(crate) const MAX_RINGS: u32 = 6;
@@ -6606,176 +5255,6 @@ pub(crate) const MAX_RINGS: u32 = 6;
 pub(crate) fn retransmit_after(rings: u32) -> chrono::Duration {
     let first = chrono::Duration::minutes(5);
     (first * 2i32.saturating_pow(rings.saturating_sub(1))).min(chrono::Duration::hours(1))
-}
-
-/// Whether the doorbell's event `id` shows in `screen`; whitespace is dropped, the screen wraps.
-fn has_id(screen: &str, id: &str) -> bool {
-    screen.split_whitespace().collect::<String>().contains(id)
-}
-
-impl Host {
-    /// herdr's status for some programs does not follow their screen: a Devin pane stays
-    /// `working` (or turns `done`) after a rate-limit notice (#310), a Codex pane turns `done` at
-    /// its usage-limit notice (#335). Each pass reads every pane whose program has a screen
-    /// classifier (`stuck::screen_reader`) and records what the screen shows: `blocked` while
-    /// the notice stands before its reset (with the `agent.signal` it stands for, `rate_limit`
-    /// or `quota`, naming the reset, once per episode), `idle` at the box, `working` while it
-    /// works. A pane with a dialog open is left to herdr.
-    pub(crate) async fn program_screens(&self, s: &State) {
-        let now = chrono::Utc::now();
-        let tz = *chrono::Local::now().offset();
-        let panes: Vec<(String, String, u64, AgentState, String)> = self
-            .panes
-            .read()
-            .agents()
-            .filter_map(|(p, l)| {
-                let kind = s.agents.get(&l.agent)?.kind.clone()?;
-                crate::stuck::screen_reader(&kind)?;
-                Some((p.clone(), l.agent.clone(), l.epoch, l.state, kind))
-            })
-            .collect();
-        for (pane, agent, epoch, was, kind) in panes {
-            let Some(reader) = crate::stuck::screen_reader(&kind) else {
-                continue;
-            };
-            let worked = s.agents.get(&agent).and_then(|a| a.worked);
-            let read = crate::stuck::screen_of(self, &pane)
-                .await
-                .filter(|t| !crate::stuck::dialog_open(t));
-            let screen = read.as_deref().and_then(|t| reader(t, now, tz));
-            // This episode's signalled stop and reset, fixed when first seen: a countdown
-            // re-read each pass would move with the clock and never lift.
-            let episode = |signal: &str| {
-                let kind = match signal {
-                    "rate_limit" => StuckCause::RateLimit,
-                    _ => StuckCause::Quota,
-                };
-                s.episodes
-                    .get(&agent)
-                    .and_then(|e| e.program.as_ref())
-                    .filter(|g| g.cause.kind() == kind && worked.is_none_or(|w| g.since >= w))
-            };
-            let Some(crate::stuck::Screen {
-                mut state,
-                until,
-                fixed,
-                signal,
-            }) = screen
-            else {
-                // Unreadable or unclassified: a block this loop set ends at its own reset.
-                let recorded = ["rate_limit", "quota"]
-                    .iter()
-                    .find_map(|g| episode(g))
-                    .map(crate::stuck::recorded_reset);
-                if was == AgentState::Blocked && recorded.is_some_and(|r| now >= r) {
-                    eprintln!("agent-fleet host: {agent}: limit over, screen unread; idle");
-                    self.observe_from(&pane, epoch, Some(was), AgentState::Idle)
-                        .await;
-                }
-                continue;
-            };
-            if state == AgentState::Blocked {
-                let mine = episode(signal);
-                let recorded = mine.map(crate::stuck::recorded_reset);
-                // The same limit as recorded keeps the recorded reset; only a clock time past
-                // it, and not that reset again a day on, proves a new one.
-                let new = mine.is_none()
-                    || (fixed
-                        && until.zip(recorded).is_some_and(|(u, r)| {
-                            u > r + chrono::Duration::minutes(1) && !crate::stuck::same_reset(u, r)
-                        }));
-                if new {
-                    let what = if signal == "quota" {
-                        "usage limit"
-                    } else {
-                        "rate limit"
-                    };
-                    let detail = match until {
-                        Some(until) => {
-                            let mins = ((until - now).num_seconds() + 59) / 60;
-                            format!(
-                                "{what} resets in {mins} minutes (at {} UTC)",
-                                until.format("%H:%M")
-                            )
-                        }
-                        None => format!("{what} reached; no reset time on screen"),
-                    };
-                    let signal = AgentSignal {
-                        agent: agent.clone(),
-                        program: kind.clone(),
-                        signal: signal.into(),
-                        detail: Some(detail),
-                    };
-                    // Blocked without its signal would read as a permission prompt: next pass.
-                    if !self
-                        .publish(self.presence(Known::AgentSignal(signal)))
-                        .await
-                    {
-                        eprintln!(
-                            "agent-fleet host: {agent}: {what} signal not written; will retry"
-                        );
-                        continue;
-                    }
-                } else if recorded.is_some_and(|r| now >= r) {
-                    state = AgentState::Idle;
-                }
-            }
-            if state != was {
-                eprintln!("agent-fleet host: {agent}: herdr says {was:?}, its screen {state:?}");
-                self.observe_from(&pane, epoch, Some(was), state).await;
-            }
-        }
-    }
-
-    /// After a ring at `rung`: whether `to`'s program (`kind`) reported the turn it started
-    /// (`prompt`), waiting up to `PROMPT_WAIT`. Only an agent whose program has reported a
-    /// `prompt` under that name before is asked — a pane's name outlives a program swapped in
-    /// it; for any other, herdr's `working` stays the proof.
-    async fn took_turn(&self, to: &str, kind: Option<&str>, rung: DateTime<Utc>) -> bool {
-        let Some(kind) = kind else {
-            return true;
-        };
-        let prompt = |e: &Event| {
-            matches!(&e.body, Body::Known(Known::AgentSignal(d))
-                if d.agent == to && d.signal == "prompt" && d.program == kind)
-        };
-        let seen = |after: bool| {
-            self.view().is_ok_and(|v| {
-                v.events
-                    .iter()
-                    .rev()
-                    .any(|e| prompt(e) && (e.ts >= rung) == after)
-            })
-        };
-        if !seen(false) {
-            return true;
-        }
-        let deadline = Instant::now() + PROMPT_WAIT;
-        loop {
-            if seen(true) {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    }
-
-    /// Waits up to 20 s for this host to log the agent in `pane` turning `working` again.
-    async fn saw_working(&self, pane: &str, before: u64) -> bool {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            let next = self.seen.notified();
-            let now = self.panes.read().running(pane).map(|l| l.working);
-            if now.is_some_and(|n| n > before) {
-                return true;
-            }
-            if tokio::time::timeout_at(deadline, next).await.is_err() {
-                return false;
-            }
-        }
-    }
 }
 
 /// Open blockers raised on `host` whose pid is gone or now another process, as `(id, pid)`. An
@@ -6802,32 +5281,6 @@ pub(crate) fn short(id: &str) -> &str {
     id.rsplit('/').next().unwrap_or(id)
 }
 
-/// The agy log `spawn` gives the program and `stuck::agy_logs` watches. One file per agent name
-/// under the host's data dir, truncated at spawn so its contents belong to that agent's run.
-pub(crate) fn agy_log_path(data_dir: &Path, name: &str) -> PathBuf {
-    let clean: String = name
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let mut hash = 0xcbf29ce484222325u64;
-    for b in name.bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(0x100000001b3);
-    }
-    let file = if clean == name {
-        clean
-    } else {
-        format!("{clean}-{hash:x}")
-    };
-    data_dir.join("agy").join(format!("{file}.log"))
-}
-
 /// The text typed into the agent. The `[agent-fleet …]` prefix marks it as machine-sent, never a human turn.
 pub fn doorbell(from: &str, to: &str, kind: &str, reference: &str, text: &str, id: &str) -> String {
     format!(
@@ -6837,22 +5290,100 @@ pub fn doorbell(from: &str, to: &str, kind: &str, reference: &str, text: &str, i
     )
 }
 
-/// Runs until one of its loops stops. They are meant to run forever, so any stop (a panic, a
-/// poisoned lock) ends the process, for a supervisor to restart, instead of leaving a host that
-/// looks healthy and no longer syncs or delivers.
+/// Only one process may consume this replica and its durable delivery intents.
+/// The hub separately arbitrates spawn.started between independent data directories.
+fn own_host_dir(dir: &Path) -> Result<crate::client::Held> {
+    use rustix::fs::{FlockOperation, flock};
+    std::fs::create_dir_all(dir)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("host.lock"))?;
+    flock(&file, FlockOperation::NonBlockingLockExclusive)
+        .context("cannot acquire Fleet host lock; check for another host in this data directory")?;
+    Ok(crate::client::Held(file))
+}
+
+/// A 404 from a different endpoint must never release a live agent's work.
+/// Rune has no persistent server UUID. A port change needs a matching inventory
+/// for all live generations (a PID or a generic /api/info response is not proof).
+fn bind_endpoint(
+    replica: &Store,
+    oc: &crate::opencode::Oc,
+    host: &str,
+    state: &State,
+    sessions: &[crate::opencode::SessionInfo],
+) -> Result<()> {
+    let key = format!("opencode.endpoint/{host}/{}", oc.server);
+    let identity = serde_json::to_string(&(&oc.instance, oc.endpoint()))?;
+    if replica.meta(&key)?.as_deref() == Some(&identity) {
+        return Ok(());
+    }
+    let prefix = format!("agent:{host}/{}/", oc.server);
+    for (agent, birth) in state.agents.iter() {
+        let Some(name) = agent.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(id) = birth.pane.as_deref().filter(|id| id.starts_with("ses_")) else {
+            continue;
+        };
+        if !sessions.iter().any(|s| {
+            s.id == id
+                && s.fleet.as_ref().is_some_and(|m| {
+                    m.host == host
+                        && m.server == oc.server
+                        && m.instance == oc.instance
+                        && m.name == name
+                        && m.agent == *agent
+                })
+        }) {
+            bail!(
+                "unverified OpenCode endpoint for live agent {agent}: restore the previous server or reconcile its generation first"
+            );
+        }
+    }
+    replica.set_meta(&key, &identity)?;
+    Ok(())
+}
+
+/// A stopped loop ends the process so a supervisor can restart the whole host.
 pub async fn run(cfg: Config, client: Client) -> Result<()> {
+    let _owner = own_host_dir(&cfg.data_dir)?;
+    if cfg.session.is_empty()
+        || cfg.session.contains('/')
+        || cfg.session.chars().any(char::is_whitespace)
+    {
+        bail!("invalid OpenCode server label");
+    }
+    // Do not claim any spawn, run setup hooks or start cleanup with a wrong endpoint.
+    cfg.oc
+        .ping()
+        .await
+        .context("OpenCode V2 preflight: /api/info")?;
+    let sessions = cfg
+        .oc
+        .list_all_including_archived()
+        .await
+        .context("OpenCode V2 preflight: session inventory")?;
+    let replica = Store::open(&cfg.replica)?;
+    bind_endpoint(
+        &replica,
+        &cfg.oc,
+        &cfg.host,
+        &client.state().await?,
+        &sessions,
+    )?;
+    load_unseen(&cfg.data_dir).context("validate durable Fleet mail intents")?;
     // Every hook this host spawns (ready, retire, the merge gate) inherits this PATH, so one place
     // covers them all (#353). Runs before any task is spawned below.
     let path = path_with_system_dirs(&std::env::var_os("PATH").unwrap_or_default());
     // SAFETY: called once at the top of the host run, before the sync, scan and spawn tasks start,
     // so no other thread reads or writes the environment concurrently.
     unsafe { std::env::set_var("PATH", path) };
-    let replica = Store::open(&cfg.replica)?;
     eprintln!(
-        "agent-fleet host: host={} session={} herdr={} replica={} ({} events)",
+        "agent-fleet host: host={} server={} replica={} ({} events)",
         cfg.host,
         cfg.session,
-        cfg.herdr_socket.display(),
         cfg.replica.display(),
         replica.len()?
     );
@@ -6966,8 +5497,7 @@ struct SweepJob {
     /// The claude `projects` dirs the transcript sweep scans (#443): the default's plus each
     /// claude profile's resolved config dir across the served checkouts.
     transcript_dirs: Vec<PathBuf>,
-    /// Roots beyond the fleet roots where fleet worktrees grew (#443): herdr's
-    /// worktree dir and the parents of every recorded spawn tree.
+    /// Roots beyond the fleet roots where fleet worktrees grew (#443).
     transcript_roots: Vec<PathBuf>,
     /// Folder names a live agent's tree still claims — never leftovers (#443).
     transcript_claimed: HashSet<String>,
@@ -6977,8 +5507,8 @@ struct SweepJob {
     floor_short: Vec<String>,
     /// The scratch dirs of this host's retired agents: the floor pass takes them (#577).
     retired_tmp: Vec<PathBuf>,
-    /// herdr's worktree dir: no tree under it is an orphan (#226).
-    not_orphans: Option<String>,
+    /// Registered checkout .worktree directories: never orphans or extra trees.
+    worktree_roots: Vec<PathBuf>,
     /// Every spawn's tree, requested or made, canonical: never an orphan (#226).
     spawn_trees: HashSet<String>,
     /// The `sweep.requested` ids this sweep answers (#226), and the fleet's filesystems' free
@@ -7033,9 +5563,11 @@ impl Sweeps {
     }
 }
 
-/// Whether `tree` is herdr's own (under its worktree directory) or some spawn's worktree.
-fn is_herdr_tree(tree: &str, herdr_root: Option<&str>, spawned: &HashSet<String>) -> bool {
-    herdr_root.is_some_and(|r| Path::new(tree).starts_with(r)) || spawned.contains(tree)
+/// Registered roots and every requested or created spawn tree are never extras or orphans.
+fn is_protected_tree(tree: &str, roots: &[PathBuf], spawned: &HashSet<String>) -> bool {
+    let tree = Path::new(tree);
+    roots.iter().any(|root| tree.starts_with(root))
+        || spawned.iter().any(|root| tree.starts_with(root))
 }
 
 /// The second-clone scan's cached result. The walk of /tmp, the temp dir and the cache root
@@ -7087,7 +5619,414 @@ fn agent_tree_roots() -> Vec<PathBuf> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use tokio::net::UnixListener;
+
+    #[test]
+    fn only_one_host_can_consume_a_replica_until_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let first = own_host_dir(dir.path()).unwrap();
+        assert!(own_host_dir(dir.path()).is_err());
+        let _second = own_host_dir(other.path()).unwrap();
+        drop(first);
+        let _restarted = own_host_dir(dir.path()).unwrap();
+    }
+
+    /// Host with one registered V2 session; writes use the spool until a hub is attached.
+    async fn host_on_oc(dir: &Path) -> (Arc<Host>, crate::opencode_fake::FakeOc, u64) {
+        let fake = crate::opencode_fake::FakeOc::start("test", "s").await;
+        fake.insert_session("ses_a", "a", "h", "s", "test");
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            oc: fake.oc.clone(),
+            replica: dir.join("replica.db"),
+            data_dir: dir.to_path_buf(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: None,
+            locks: Vec::new(),
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+        };
+        let client = Client::new("http://127.0.0.1:1", "t".into(), dir.join("spool.jsonl"));
+        let host = Arc::new(Host::new(
+            cfg,
+            client,
+            Store::open(&dir.join("replica.db")).unwrap(),
+        ));
+        let event = host.presence(Known::AgentUp(AgentUp {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            kind: Some("build".into()),
+            state: AgentState::Idle,
+            pane: Some("ses_a".into()),
+        }));
+        let generation = event.id.clone();
+        assert!(host.publish(event).await);
+        let epoch = 1;
+        assert!(host.panes.write().await.apply(
+            "ses_a",
+            PaneMove::Detected(Local {
+                agent: "agent:h/s/a".into(),
+                state: AgentState::Idle,
+                working: 0,
+                epoch,
+                session: generation,
+                name: Some("a".into()),
+                seen: 0,
+            })
+        ));
+        assert!(host.heard_session("agent:h/s/a", "ses_a", Instant::now()));
+        (host, fake, epoch)
+    }
+
+    #[tokio::test]
+    async fn v2_inventory_never_treats_unknown_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.fail_list(true);
+        assert!(host.inventory().await.is_err());
+        assert!(host.panes.read().running("ses_a").is_some());
+        fake.fail_list(false);
+        fake.fail_status(true);
+        host.inventory().await.unwrap();
+        assert!(host.panes.read().running("ses_a").is_some());
+        fake.fail_status(false);
+        fake.hide_session("ses_a");
+        fake.fail_get(true);
+        host.inventory().await.unwrap();
+        assert!(host.panes.read().running("ses_a").is_some());
+        fake.fail_get(false);
+        fake.delete_session("ses_a");
+        host.inventory().await.unwrap();
+        assert!(
+            host.panes.read().running("ses_a").is_none(),
+            "explicit not-found is a down proof"
+        );
+    }
+
+    #[tokio::test]
+    async fn port_change_cannot_turn_a_foreign_404_into_agent_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        let other = crate::opencode_fake::FakeOc::start("test", "s").await;
+        let state = host.client.state().await.unwrap();
+        let inventory = fake.oc.list().await.unwrap();
+        let replica = host.replica.lock().unwrap();
+        assert!(bind_endpoint(&replica, &fake.oc, "h", &state, &[]).is_err());
+        bind_endpoint(&replica, &fake.oc, "h", &state, &inventory).unwrap();
+        assert!(bind_endpoint(&replica, &other.oc, "h", &state, &[]).is_err());
+        bind_endpoint(&replica, &fake.oc, "h", &state, &[]).unwrap();
+        bind_endpoint(&replica, &other.oc, "h", &state, &inventory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn host_restart_reconciles_a_session_deleted_while_offline() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        let generation = host.session_of("agent:h/s/a").unwrap();
+        let host = Arc::try_unwrap(host).ok().unwrap();
+        let restarted = Arc::new(Host::new(
+            host.cfg,
+            host.client,
+            host.replica.into_inner().unwrap(),
+        ));
+        fake.delete_session("ses_a");
+        fake.fail_get(true);
+        restarted.inventory().await.unwrap();
+        assert!(
+            restarted
+                .client
+                .state()
+                .await
+                .unwrap()
+                .agents
+                .contains_key("agent:h/s/a")
+        );
+        fake.fail_get(false);
+        restarted.inventory().await.unwrap();
+        let hub = restarted.client.state().await.unwrap();
+        assert!(!hub.agents.contains_key("agent:h/s/a"));
+        assert_eq!(
+            hub.agents.last_session("agent:h/s/a"),
+            Some(generation.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn archived_session_must_be_ours_and_stopped_before_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        fake.insert_session("ses_a", "b", "h", "s", "test");
+        fake.mark_archived("ses_a");
+        host.inventory().await.unwrap();
+        assert!(host.panes.read().running("ses_a").is_some());
+        fake.insert_session("ses_a", "a", "h", "s", "test");
+        fake.mark_archived("ses_a");
+        fake.set_active("ses_a", true);
+        host.inventory().await.unwrap();
+        assert!(host.panes.read().running("ses_a").is_some());
+        fake.set_active("ses_a", false);
+        host.inventory().await.unwrap();
+        assert!(host.panes.read().running("ses_a").is_none());
+        assert!(
+            !host
+                .client
+                .state()
+                .await
+                .unwrap()
+                .agents
+                .contains_key("agent:h/s/a")
+        );
+    }
+
+    #[tokio::test]
+    async fn missed_and_replayed_compaction_share_one_hub_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, epoch) = host_on_oc_hub(dir.path()).await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        fake.push_event("ses_a", 0, "session.compaction.failed");
+        fake.push_event("ses_a", 1, "session.compaction.ended");
+        for _ in 0..2 {
+            let empty = tempfile::tempdir().unwrap();
+            let cursors = crate::opencode::CursorStore::open(empty.path()).unwrap();
+            host.reconcile_oc_log("ses_a", epoch, &cursors)
+                .await
+                .unwrap();
+            assert_eq!(cursors.get("s", "ses_a").unwrap(), Some(1));
+        }
+        let hub = host.client.state().await.unwrap();
+        let signal = crate::signal::session_event(
+            &hub,
+            "ses_a",
+            "h",
+            "s",
+            "agent:h/s/a",
+            "p",
+            r#"{"signal":"compacted","source_id":"evt_1"}"#,
+        )
+        .unwrap()
+        .unwrap();
+        host.client.write_unspooled(&signal).await.unwrap();
+        assert_eq!(
+            host.client.state().await.unwrap().compactions["agent:h/s/a"].count,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_cursor_advances_only_after_complete_reconciliation_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, epoch) = host_on_oc(dir.path()).await;
+        let cursors = crate::opencode::CursorStore::open(dir.path()).unwrap();
+        fake.push_event("ses_a", 1, "session.execution.started");
+        fake.omit_synced(true);
+        assert!(
+            host.reconcile_oc_log("ses_a", epoch, &cursors)
+                .await
+                .is_err()
+        );
+        assert_eq!(cursors.get("s", "ses_a").unwrap(), None);
+        fake.omit_synced(false);
+        fake.fail_status(true);
+        assert!(
+            host.reconcile_oc_log("ses_a", epoch, &cursors)
+                .await
+                .is_err()
+        );
+        assert_eq!(cursors.get("s", "ses_a").unwrap(), None);
+        fake.fail_status(false);
+        fake.set_active("ses_a", true);
+        host.reconcile_oc_log("ses_a", epoch, &cursors)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::opencode::CursorStore::open(dir.path())
+                .unwrap()
+                .get("s", "ses_a")
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(
+            host.panes.read().running("ses_a").unwrap().state,
+            AgentState::Working
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_sequence_without_payload_reconciles_without_claiming_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, epoch) = host_on_oc(dir.path()).await;
+        let cursors = crate::opencode::CursorStore::open(dir.path()).unwrap();
+        fake.watermark(2);
+        fake.set_active("ses_a", true);
+        host.reconcile_oc_log("ses_a", epoch, &cursors)
+            .await
+            .unwrap();
+        assert_eq!(cursors.get("s", "ses_a").unwrap(), None);
+        assert_eq!(
+            host.panes.read().running("ses_a").unwrap().state,
+            AgentState::Working
+        );
+        fake.watermark(1);
+        let reopened = crate::opencode::CursorStore::open(dir.path()).unwrap();
+        assert!(
+            host.reconcile_oc_log("ses_a", epoch, &reopened)
+                .await
+                .is_err()
+        );
+        assert_eq!(reopened.get("s", "ses_a").unwrap(), None);
+        fake.watermark(2);
+        cursors.advance("s", "ses_a", 3).unwrap();
+        assert!(
+            host.reconcile_oc_log("ses_a", epoch, &cursors)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn v2_cancel_without_durable_log_is_not_resubmitted_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("ASK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        assert!(
+            until(|| {
+                host.wake.notify_one();
+                fake.enqueues() == 1
+            })
+            .await
+        );
+        task.abort();
+        let _ = task.await;
+        fake.forget_input(fake.inbox("ses_a")[0]["id"].as_str().unwrap());
+        fake.watermark(2);
+        let task = tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..15 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(fake.enqueues(), 1);
+        assert_eq!(delivered_count(&host), 0);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_lost_response_reuses_input_and_delivery_needs_the_corresponding_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.fail_after_enqueue(true);
+        let sent = tell("ASK").into_event();
+        host.replica.lock().unwrap().append(&sent).unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(
+            until(|| fake.enqueues() == 1).await,
+            "the input was accepted despite a lost response"
+        );
+        assert_eq!(fake.inbox("ses_a").len(), 1);
+        assert_eq!(delivered_count(&host), 0, "enqueue does not prove delivery");
+        let id = fake.inbox("ses_a")[0]["id"].as_str().unwrap().to_string();
+        fake.fail_after_enqueue(false);
+        assert!(fake.deliver(&id, false));
+        for _ in 0..140 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            delivered_count(&host),
+            0,
+            "input in history alone is not a turn"
+        );
+        assert_eq!(
+            fake.enqueues(),
+            1,
+            "the ambiguous request did not create a duplicate"
+        );
+        fake.respond("ses_a");
+        let mut delivered = false;
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if delivered_count(&host) == 1 {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(delivered, "the response after this input proves the turn");
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn replacing_session_metadata_before_a_ring_prevents_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.insert_session("ses_a", "other", "h", "s", "test");
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("ASK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(fake.enqueues(), 0);
+        fake.insert_session("ses_a", "a", "h", "s", "test");
+        assert!(
+            until(|| {
+                host.wake.notify_one();
+                fake.enqueues() == 1
+            })
+            .await
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn v2_a_turn_from_an_old_generation_is_not_delivered_to_its_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        let sent = tell("ASK").into_event();
+        host.replica.lock().unwrap().append(&sent).unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.enqueues() == 1).await);
+        let id = fake.inbox("ses_a")[0]["id"].as_str().unwrap().to_string();
+        let replacement = Local {
+            agent: "agent:h/s/a".into(),
+            state: AgentState::Idle,
+            working: 0,
+            epoch: 2,
+            session: "new-generation".into(),
+            name: Some("a".into()),
+            seen: 2,
+        };
+        assert!(
+            host.panes
+                .write()
+                .await
+                .apply("ses_a", PaneMove::Detected(replacement))
+        );
+        assert!(fake.deliver(&id, true));
+        for _ in 0..150 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            delivered_count(&host),
+            0,
+            "old generation cannot acknowledge for its replacement"
+        );
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
+    }
 
     /// A spawn of an agent that never came up, claiming `/w/a`, then `after` events of the host.
     fn stale_state(after: Vec<Known>) -> (State, DateTime<Utc>) {
@@ -7269,6 +6208,7 @@ pub(crate) mod tests {
             Known::SpawnRequested(Box::new(req)),
         );
         let result = host(Known::SpawnResult(SpawnResult {
+            detail: None,
             agent: "agent:h/s/a".into(),
             ok,
             pane: ok.then(|| "p".into()),
@@ -7283,7 +6223,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_kill_scan_and_retirement_agree_on_a_spawn_whose_agent_went_down() {
+    fn a_spawn_whose_agent_went_down_no_longer_holds_its_tree() {
         let up = Known::AgentUp(AgentUp {
             agent: "agent:h/s/a".into(),
             host: "h".into(),
@@ -7308,7 +6248,7 @@ pub(crate) mod tests {
         ));
         assert!(
             !live_claim(&went, a, now),
-            "the kill scan no longer claims what retirement calls dead"
+            "a down agent no longer claims what retirement calls dead"
         );
         let failed = answered_state(false, vec![]);
         assert!(!live_claim(&failed, a, now), "a failed spawn holds nothing");
@@ -7336,168 +6276,64 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_kill_scan_claims_a_tree_only_for_a_live_spawn() {
-        let a = "agent:h/s/a";
-        let all = vec![("/w/a".to_string(), true), ("/w/m".to_string(), true)];
-        let up = HashSet::new();
-        let none = |_: &str| None;
-        let marked = |p: &str| (p == "/w/m").then(|| a.to_string());
+    fn live_claim_tracks_pending_and_booting_spawns() {
+        let agent = "agent:h/s/a";
         let fresh = Utc::now() + chrono::Duration::minutes(5);
         let stale = Utc::now() + crate::tree::DEAD_AFTER + chrono::Duration::minutes(5);
-        let claimed = |s: &State, now, marks: &dyn Fn(&str) -> Option<String>| {
-            let mut c: Vec<String> = spawn_claims(s, "h", &up, &all, now, marks)
-                .1
-                .into_iter()
-                .collect();
-            c.sort();
-            c
-        };
         let booting = answered_state(true, vec![]);
-        assert_eq!(
-            claimed(&booting, fresh, &none),
-            ["/w/a"],
-            "booting holds its tree"
-        );
-        assert!(
-            claimed(&booting, stale, &none).is_empty(),
-            "a stale boot holds nothing"
-        );
-        let (owners, _) = spawn_claims(&booting, "h", &up, &all, stale, &none);
-        assert_eq!(owners["/w/a"], [a], "a stale boot still owns its tree");
-        let failed = answered_state(false, vec![]);
-        assert!(
-            claimed(&failed, fresh, &marked).is_empty(),
-            "a failed spawn holds nothing"
-        );
-        let asked = asked_state(Some("/w/a"));
-        assert_eq!(
-            claimed(&asked, fresh, &none),
-            ["/w/a"],
-            "a fresh claim holds its tree"
-        );
-        assert!(
-            claimed(&asked, stale, &none).is_empty(),
-            "a stale claim holds nothing"
-        );
-        let fresh_tree = asked_state(None);
-        assert_eq!(
-            claimed(&fresh_tree, fresh, &marked),
-            ["/w/m"],
-            "its marker claims"
-        );
-        assert!(
-            claimed(&fresh_tree, stale, &marked).is_empty(),
-            "a stale marker claims nothing"
-        );
+        assert!(live_claim(&booting, agent, fresh));
+        assert!(!live_claim(&booting, agent, stale));
+        assert!(!live_claim(&answered_state(false, vec![]), agent, fresh));
+        for worktree in [Some("/w/a"), None] {
+            let requested = asked_state(worktree);
+            assert!(live_claim(&requested, agent, fresh));
+            assert!(!live_claim(&requested, agent, stale));
+        }
     }
 
     #[test]
-    fn a_failed_spawns_tree_is_a_grave_only_once_it_has_been_dead_as_long_as_a_retire_waits() {
-        let s = answered_state(false, vec![]);
-        let answered = s.spawns.values().next().unwrap().answered().unwrap();
-        let all = vec![("/w/a".to_string(), true)];
-        let trees = ground_trees(&s, "h", &all, answered + chrono::Duration::minutes(10));
-        assert_eq!(
-            trees["/w/a"],
-            crate::tree::Tree::Dead { since: answered },
-            "dead since the answer, not since the epoch"
+    fn a_failed_spawns_tree_can_be_retired_only_after_the_wait() {
+        let state = answered_state(false, vec![]);
+        let answered = state.spawns.values().next().unwrap().answered().unwrap();
+        let owners = ["agent:h/s/a".to_string()];
+        let tree = crate::tree::owned(
+            &state,
+            "h",
+            "/w/a",
+            crate::tree::tree_of(&state, &owners, answered + chrono::Duration::minutes(10)),
         );
-        let owners = HashMap::new();
-        let (claimed, up, on_disk, unanswered) = (
-            HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-        );
-        let recorded = vec![];
-        let assigned: Vec<String> = vec![];
-        let split = |now: DateTime<Utc>| {
-            let trees = ground_trees(&s, "h", &all, now);
-            dead_worktrees(&Ground {
-                all: &all,
-                assigned: &assigned,
-                owners: &owners,
-                claimed: &claimed,
-                up: &up,
-                recorded: &recorded,
-                on_disk: &on_disk,
-                unanswered: &unanswered,
-                marked: &|_, _| true,
-                trees: &trees,
-                now,
-            })
-            .0
-        };
-        assert!(split(answered + chrono::Duration::minutes(10)).is_empty());
-        assert_eq!(split(answered + chrono::Duration::hours(2)), ["/w/a"]);
+        assert_eq!(tree, crate::tree::Tree::Dead { since: answered });
+        assert!(!crate::tree::may_retire(
+            &tree,
+            answered + chrono::Duration::minutes(10),
+            crate::tree::DEAD_AFTER
+        ));
+        assert!(crate::tree::may_retire(
+            &tree,
+            answered + chrono::Duration::hours(2),
+            crate::tree::DEAD_AFTER
+        ));
     }
 
     #[test]
-    fn a_tree_a_retire_owns_is_not_kill_ground() {
-        let s = answered_state(false, vec![retiring()]);
-        let answered = s.spawns.values().next().unwrap().answered().unwrap();
+    fn a_tree_with_a_retire_claim_cannot_be_retired_again() {
+        let state = answered_state(false, vec![retiring()]);
+        let answered = state.spawns.values().next().unwrap().answered().unwrap();
         let now = answered + chrono::Duration::hours(2);
-        let all = vec![("/w/a".to_string(), true)];
-        let trees = ground_trees(&s, "h", &all, now);
-        assert!(matches!(trees["/w/a"], crate::tree::Tree::Retiring { .. }));
-        let owners = HashMap::new();
-        let (claimed, up, on_disk, unanswered) = (
-            HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-            HashSet::new(),
-        );
-        let (recorded, assigned): (Vec<(String, String)>, Vec<String>) = (vec![], vec![]);
-        let kill_ground = |trees: &HashMap<String, crate::tree::Tree>| {
-            dead_worktrees(&Ground {
-                all: &all,
-                assigned: &assigned,
-                owners: &owners,
-                claimed: &claimed,
-                up: &up,
-                recorded: &recorded,
-                on_disk: &on_disk,
-                unanswered: &unanswered,
-                marked: &|_, _| true,
-                trees,
-                now,
-            })
-            .0
-        };
-        assert!(
-            kill_ground(&trees).is_empty(),
-            "a retire's tree is kill ground"
-        );
-        let dead = HashMap::from([(
-            "/w/a".to_string(),
-            crate::tree::Tree::Dead {
-                since: now - chrono::Duration::hours(2),
-            },
-        )]);
-        assert_eq!(kill_ground(&dead), ["/w/a"], "control: the dead tree is");
-    }
-
-    #[test]
-    fn an_orphan_since_belongs_to_its_process_attempt() {
-        let t0 = "2026-01-01T00:00:00Z"
-            .parse::<chrono::DateTime<chrono::Utc>>()
-            .unwrap();
-        let first = crate::state::Orphan {
-            host: "h".into(),
-            pid: 42,
-            cwd: None,
-            why: "worktree gone".into(),
-            since: t0,
-            started: t0,
-        };
-        let now = t0 + chrono::Duration::minutes(10);
-        assert_eq!(Host::orphan_since(Some(&first), Some(t0), now), t0);
-        assert_eq!(
-            Host::orphan_since(Some(&first), Some(t0 + chrono::Duration::minutes(1)), now),
+        let owners = ["agent:h/s/a".to_string()];
+        let derived = crate::tree::tree_of(&state, &owners, now);
+        assert!(crate::tree::may_retire(
+            &derived,
             now,
-            "a reused pid starts a new evidence window"
-        );
-        assert_eq!(Host::orphan_since(Some(&first), None, now), now);
+            crate::tree::DEAD_AFTER
+        ));
+        let owned = crate::tree::owned(&state, "h", "/w/a", derived);
+        assert!(matches!(owned, crate::tree::Tree::Retiring { .. }));
+        assert!(!crate::tree::may_retire(
+            &owned,
+            now,
+            crate::tree::DEAD_AFTER
+        ));
     }
 
     #[test]
@@ -7535,9 +6371,10 @@ pub(crate) mod tests {
     #[test]
     fn the_breakdown_opens_only_worktrees_and_declared_caches() {
         // #248: walking home made macOS ask for TCC folders (#235) and network volumes (#240).
-        // Only herdr's worktrees and the declared caches are ever handed to dust.
+        // Only registered worktrees and the declared caches are handed to dust.
         let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
+        let real_home = dir.path().canonicalize().unwrap();
+        let home = real_home.as_path();
         let mk = |p: &str| std::fs::create_dir_all(home.join(p)).unwrap();
         for d in [
             "Desktop",
@@ -7553,9 +6390,9 @@ pub(crate) mod tests {
             ".cache",
             ".npm",
             "Library/Developer/Xcode/DerivedData",
-            ".herdr/worktrees/repo/w1",
-            ".herdr/worktrees/repo/w2",
-            ".herdr/worktrees/flat/src",
+            "code/app/.worktree/feature/nested",
+            "code/bare/.worktree/other",
+            "unregistered/.worktree/hidden",
             "Library/Application Support/Google/Chrome-headless",
             "Library/Application Support/AddressBook",
             "code/app/.claude/worktrees/sub",
@@ -7564,15 +6401,16 @@ pub(crate) mod tests {
         ] {
             mk(d);
         }
-        let wt = home.join(".herdr/worktrees");
-        std::fs::write(wt.join("loose.txt"), b"x").unwrap();
-        std::fs::write(wt.join("repo/stray.txt"), b"x").unwrap();
-        // A worktree made straight in the worktrees dir is one root, not one per folder.
-        std::fs::write(wt.join("flat/.git"), b"gitdir: x").unwrap();
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(home.join("Music"), wt.join("repo/tunes")).unwrap();
+            std::os::unix::fs::symlink(home.join("Music"), home.join("code/app/.worktree/tunes"))
+                .unwrap();
             std::os::unix::fs::symlink(home.join("Documents"), home.join(".maestro")).unwrap();
+            std::os::unix::fs::symlink(
+                home.join("code/app/.worktree"),
+                home.join("code/linked/.worktree"),
+            )
+            .unwrap();
         }
         // ~/.npm sits on a mount home is not on: never scanned, like ~/OrbStack.
         let mounts: HashSet<PathBuf> = [home.join("OrbStack"), home.join(".npm")].into();
@@ -7587,17 +6425,49 @@ pub(crate) mod tests {
         let checkouts = ["app", "bare", "linked", "gone"].map(|c| home.join("code").join(c));
 
         // The `ios` preset off (the default): only the generic caches are measured.
-        let (_, caches) = disk_roots(home, &wt, &checkouts, &mounts, false);
+        let (_, caches) = disk_roots(home, &checkouts, &mounts, false);
         assert_eq!(caches, vec![home.join(".cache")]);
-        let (trees, caches) = disk_roots(home, &wt, &checkouts, &mounts, true);
+        let (trees, caches) = disk_roots(home, &checkouts, &mounts, true);
         assert_eq!(
             trees,
             vec![
-                wt.join("flat"),
-                wt.join("repo/w1"),
-                wt.join("repo/w2"),
                 home.join("code/app/.claude/worktrees"),
+                home.join("code/app/.worktree"),
+                home.join("code/bare/.worktree"),
             ]
+        );
+        let protected = registered_worktree_roots(&checkouts[..2]).unwrap();
+        let app_tree = home.join("code/app/.worktree/feature/nested");
+        let requested = home.join("code/bare/requested");
+        let spawned = HashSet::from([requested.to_string_lossy().into_owned()]);
+        assert!(is_protected_tree(
+            &app_tree.to_string_lossy(),
+            &protected,
+            &spawned
+        ));
+        assert!(is_protected_tree(
+            &requested.join("src").to_string_lossy(),
+            &protected,
+            &spawned
+        ));
+        assert!(!is_protected_tree(
+            &home.join("unregistered/.worktree/hidden").to_string_lossy(),
+            &protected,
+            &spawned
+        ));
+        #[cfg(unix)]
+        {
+            assert!(!path_without_symlinks(
+                &home.join("code/app/.worktree/tunes")
+            ));
+            assert!(
+                registered_worktree_roots(&checkouts[2..3]).is_err(),
+                "a symlinked root must defer sweep"
+            );
+        }
+        assert!(
+            registered_worktree_roots(&checkouts[3..]).is_err(),
+            "a missing checkout must defer sweep"
         );
         assert_eq!(
             caches,
@@ -7643,15 +6513,15 @@ pub(crate) mod tests {
             );
         }
         // A worktrees dir on a mount home is not on is not scanned at all.
-        let off: HashSet<PathBuf> = [wt.clone()].into();
-        assert!(disk_roots(home, &wt, &[], &off, true).0.is_empty());
+        let off: HashSet<PathBuf> = [home.join("code")].into();
+        assert!(disk_roots(home, &checkouts, &off, true).0.is_empty());
         // A mount that holds home itself (the root fs, a data volume) is not foreign.
         let up: HashSet<PathBuf> = [home.parent().unwrap().to_path_buf()].into();
-        assert_eq!(disk_roots(home, &wt, &[], &up, true).0.len(), 3);
+        assert_eq!(disk_roots(home, &checkouts, &up, true).0.len(), 3);
         // No home at all: nothing.
         let gone = home.join("gone");
         assert_eq!(
-            disk_roots(&gone, &gone.join("wt"), &[], &HashSet::new(), true),
+            disk_roots(&gone, &[], &HashSet::new(), true),
             (vec![], vec![])
         );
         // dust never crosses into a mount nested deeper in a root, and takes no path filter.
@@ -7866,222 +6736,6 @@ pub(crate) mod tests {
         assert!(gone(pid), "helper {pid} outlived the probe");
     }
 
-    /// herdr 0.9.5's `agent.get` for a named pane back at its shell, verbatim from #402 (paths
-    /// and titles elided).
-    pub(crate) const AT_SHELL: &str = r#"{"agent":{"agent_status":"idle","cwd":"…","focused":false,"foreground_cwd":"…","name":"coordinator","pane_id":"w51:p1","revision":9,"terminal_title":"…","workspace_id":"w51"},"type":"agent_info"}"#;
-
-    /// A herdr stand-in: one pane `w:1` with one agent `a`, speaking the same NDJSON socket API.
-    #[derive(Default)]
-    struct FakeHerdr {
-        status: Mutex<String>,
-        prompts: Mutex<Vec<String>>,
-        /// The `target` of each `agent.read`.
-        reads: Mutex<Vec<String>>,
-        /// How long `agent.read` and `pane.process_info` take to answer, in ms.
-        delay: Mutex<u64>,
-        /// `agent.prompt` takes the text and hangs up without answering.
-        hangup: Mutex<bool>,
-        /// `agent.prompt` answers with an error.
-        refuse: Mutex<bool>,
-        /// What `agent.read` shows; a prompt is appended to it when `echo` is set.
-        screen: Mutex<String>,
-        echo: Mutex<bool>,
-        subs: tokio::sync::Mutex<Vec<OwnedWriteHalf>>,
-        /// The `(target, name)` of each `agent.rename`.
-        renames: Mutex<Vec<(String, String)>>,
-        /// What `agent.list` lists.
-        list: Mutex<Vec<Value>>,
-        /// How long `agent.list` takes to answer, in ms; its rows are already chosen.
-        list_delay: Mutex<u64>,
-        /// How many `agent.list` calls arrived.
-        list_calls: Mutex<usize>,
-        /// The agent left: `agent.get` describes the named pane at its shell, as herdr 0.9.5
-        /// does (#402).
-        left: Mutex<bool>,
-        /// `agent.get` fails, as when herdr cannot read the pane.
-        blind: Mutex<bool>,
-        /// pane → `shell_pid` for `pane.process_info`.
-        shell_pids: Mutex<HashMap<String, u64>>,
-        /// What `worktree.list` lists.
-        worktrees: Mutex<Vec<Value>>,
-        /// Each `pane.close` target.
-        closed: Mutex<Vec<String>>,
-    }
-
-    impl FakeHerdr {
-        async fn set(&self, status: &str) {
-            *self.status.lock().unwrap() = status.into();
-            let ev = json!({ "event": "pane.agent_status_changed", "data": {
-                "agent": "claude", "agent_status": status, "pane_id": "w:1", "workspace_id": "w" } });
-            for w in self.subs.lock().await.iter_mut() {
-                let _ = w.write_all(format!("{ev}\n").as_bytes()).await;
-            }
-        }
-
-        async fn serve(self: Arc<Self>, listener: UnixListener) {
-            loop {
-                let (s, _) = listener.accept().await.unwrap();
-                let fake = self.clone();
-                tokio::spawn(async move {
-                    let (rd, mut wr) = s.into_split();
-                    let Ok(Some(line)) = BufReader::new(rd).lines().next_line().await else {
-                        return;
-                    };
-                    let req: Value = serde_json::from_str(&line).unwrap();
-                    let reply =
-                        |result: Value| format!("{}\n", json!({ "id": "fleet", "result": result }));
-                    match req["method"].as_str().unwrap() {
-                        "events.subscribe" => {
-                            wr.write_all(
-                                reply(json!({ "type": "subscription_started" })).as_bytes(),
-                            )
-                            .await
-                            .unwrap();
-                            fake.subs.lock().await.push(wr);
-                        }
-                        "agent.get" if *fake.blind.lock().unwrap() => {
-                            wr.write_all(
-                                format!(
-                                    "{}\n",
-                                    json!({ "id": "fleet", "error": {
-                                        "code": "unreadable", "message": "the pane cannot be read" } })
-                                )
-                                .as_bytes(),
-                            )
-                            .await
-                            .unwrap();
-                        }
-                        "agent.get" if *fake.left.lock().unwrap() => {
-                            wr.write_all(reply(serde_json::from_str(AT_SHELL).unwrap()).as_bytes())
-                                .await
-                                .unwrap();
-                        }
-                        "agent.get" => {
-                            let status = fake.status.lock().unwrap().clone();
-                            let agent = json!({ "name": "a", "agent": "claude", "agent_status": status, "pane_id": "w:1" });
-                            wr.write_all(reply(json!({ "agent": agent })).as_bytes())
-                                .await
-                                .unwrap();
-                        }
-                        "agent.read" => {
-                            fake.reads
-                                .lock()
-                                .unwrap()
-                                .push(req["params"]["target"].as_str().unwrap().into());
-                            let text = fake.screen.lock().unwrap().clone();
-                            let delay = *fake.delay.lock().unwrap();
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
-                            wr.write_all(
-                                reply(json!({ "type": "pane_read", "read": { "text": text } }))
-                                    .as_bytes(),
-                            )
-                            .await
-                            .unwrap();
-                        }
-                        "agent.prompt" => {
-                            let text: String = req["params"]["text"].as_str().unwrap().into();
-                            if *fake.echo.lock().unwrap() {
-                                fake.screen.lock().unwrap().push_str(&format!("\n> {text}"));
-                            }
-                            fake.prompts.lock().unwrap().push(text);
-                            if *fake.hangup.lock().unwrap() {
-                                return;
-                            }
-                            let answer = if *fake.refuse.lock().unwrap() {
-                                format!(
-                                    "{}\n",
-                                    json!({ "id": req["id"], "error": { "code": "x", "message": "no" } })
-                                )
-                            } else {
-                                reply(json!({ "agent": { "agent_status": "working" } }))
-                            };
-                            wr.write_all(answer.as_bytes()).await.unwrap();
-                        }
-                        "agent.rename" => {
-                            let p = &req["params"];
-                            fake.renames.lock().unwrap().push((
-                                p["target"].as_str().unwrap().into(),
-                                p["name"].as_str().unwrap().into(),
-                            ));
-                            wr.write_all(reply(json!({ "type": "ok" })).as_bytes())
-                                .await
-                                .unwrap();
-                        }
-                        "agent.list" => {
-                            *fake.list_calls.lock().unwrap() += 1;
-                            let agents = fake.list.lock().unwrap().clone();
-                            let delay = *fake.list_delay.lock().unwrap();
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
-                            let list = json!({ "type": "agent_list", "agents": agents });
-                            wr.write_all(reply(list).as_bytes()).await.unwrap();
-                        }
-                        "pane.process_info" => {
-                            let pane = req["params"]["pane_id"].as_str().unwrap_or_default();
-                            let pid = fake.shell_pids.lock().unwrap().get(pane).copied();
-                            let delay = *fake.delay.lock().unwrap();
-                            tokio::time::sleep(Duration::from_millis(delay)).await;
-                            wr.write_all(
-                                reply(json!({ "type": "pane_process_info",
-                                        "process_info": { "shell_pid": pid } }))
-                                .as_bytes(),
-                            )
-                            .await
-                            .unwrap();
-                        }
-                        "pane.close" => {
-                            let pane = req["params"]["pane_id"].as_str().unwrap_or_default();
-                            fake.closed.lock().unwrap().push(pane.into());
-                            wr.write_all(reply(json!({ "type": "ok" })).as_bytes())
-                                .await
-                                .unwrap();
-                        }
-                        "worktree.list" => {
-                            let wts = fake.worktrees.lock().unwrap().clone();
-                            wr.write_all(
-                                reply(json!({ "type": "worktree_list", "worktrees": wts }))
-                                    .as_bytes(),
-                            )
-                            .await
-                            .unwrap();
-                        }
-                        m => panic!("unexpected herdr call {m}"),
-                    }
-                });
-            }
-        }
-    }
-
-    /// A host on a fake herdr, with a hub that is down: its writes go to the spool and replica.
-    async fn host_on_fake(dir: &Path, status: &str) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
-        host_on_fake_msg(dir, status, "FYI", 0).await
-    }
-    /// As `host_on_fake`, the one queued message being a `kind` sent `age_h` hours ago.
-    async fn host_on_fake_msg(
-        dir: &Path,
-        status: &str,
-        kind: &str,
-        age_h: i64,
-    ) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
-        host_on_fake_prog(dir, status, kind, age_h, "claude", ("> ", true)).await
-    }
-    /// As `host_on_fake_msg`, the agent being a `program` (`claude`, `devin`).
-    async fn host_on_fake_prog(
-        dir: &Path,
-        status: &str,
-        kind: &str,
-        age_h: i64,
-        program: &str,
-        (screen, echo): (&str, bool),
-    ) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
-        let (host, fake, epoch) = fake_host(dir, status, program, (screen, echo)).await;
-        let mut msg = tell(kind).into_event();
-        msg.ts -= chrono::Duration::hours(age_h);
-        host.replica.lock().unwrap().append(&msg).unwrap();
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        (host, fake, epoch)
-    }
-
     /// A tell from `lead` to `a`, as `agent-fleet tell` writes it.
     fn tell(kind: &str) -> Envelope<Known> {
         Envelope::new(
@@ -8110,6 +6764,7 @@ pub(crate) mod tests {
             },
             "p",
             Known::AgentRole(AgentRole {
+                model_role: None,
                 agent: root.into(),
                 level: Some(Level::RootCoordinator),
                 lead: None,
@@ -8140,557 +6795,292 @@ pub(crate) mod tests {
         tell
     }
 
-    /// A host on a fake herdr whose one pane `w:1` holds agent `a`, a `program`; no delivery loop yet.
-    async fn fake_host(
+    async fn host_with_delivered_oc(
         dir: &Path,
-        status: &str,
-        program: &str,
-        screen_echo: (&str, bool),
-    ) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
-        fake_host_cfg(dir, status, program, screen_echo, None).await
-    }
-
-    /// As `fake_host`, with a machine config dir for fleet.toml-driven host behavior.
-    async fn fake_host_cfg(
-        dir: &Path,
-        status: &str,
-        program: &str,
-        (screen, echo): (&str, bool),
-        config_dir: Option<PathBuf>,
-    ) -> (Arc<Host>, Arc<FakeHerdr>, u64) {
-        let sock = dir.join("herdr.sock");
-        let fake = Arc::new(FakeHerdr::default());
-        *fake.status.lock().unwrap() = status.into();
-        *fake.screen.lock().unwrap() = screen.into();
-        *fake.echo.lock().unwrap() = echo;
-        tokio::spawn(fake.clone().serve(UnixListener::bind(&sock).unwrap()));
-        let cfg = Config {
-            host: "h".into(),
-            session: "s".into(),
-            herdr_socket: sock,
-            replica: dir.join("replica.db"),
-            data_dir: dir.to_path_buf(),
-            repos: Vec::new(),
-            checkouts: Default::default(),
-            config_dir,
-            locks: Vec::new(),
-            stall_min: 15,
-            waiting_min: 10,
-            stuck_act: false,
-        };
-        let client = Client::new("http://127.0.0.1:1", "t".into(), dir.join("spool.jsonl"));
-        let host = Arc::new(Host::new(
-            cfg,
-            client,
-            Store::open(&dir.join("replica.db")).unwrap(),
-        ));
-        let info = json!({ "name": "a", "agent": program, "agent_status": status });
-        let epoch = host.agent_up("w:1", &info).await;
-        host.watch_pane("w:1".into(), epoch);
-        for _ in 0..100 {
-            if !fake.subs.lock().await.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        (host, fake, epoch)
-    }
-
-    /// A host whose replica holds a tell sent 1 h ago and delivered `ago_min` minutes ago after
-    /// `rings` deliveries, then `read` by `a` if set; the delivery loop runs.
-    async fn host_with_delivered(
-        dir: &Path,
-        status: &str,
+        active: bool,
         ago_min: i64,
         rings: u32,
         read: bool,
-    ) -> (Arc<Host>, Arc<FakeHerdr>) {
-        host_with_delivered_prog(dir, status, ago_min, rings, read, "claude", true).await
-    }
-    /// As `host_with_delivered`, the agent being a `program`; `managed` gives it a role
-    /// chained to a root (without one the pane is outside the fleet tree).
-    async fn host_with_delivered_prog(
-        dir: &Path,
-        status: &str,
-        ago_min: i64,
-        rings: u32,
-        read: bool,
-        program: &str,
         managed: bool,
-    ) -> (Arc<Host>, Arc<FakeHerdr>) {
-        let (host, fake, _) = fake_host(dir, status, program, ("> ", true)).await;
-        let now = chrono::Utc::now();
+    ) -> (
+        Arc<Host>,
+        crate::opencode_fake::FakeOc,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (host, fake, _) = host_on_oc(dir).await;
+        fake.set_active("ses_a", active);
+        let now = Utc::now();
         let mut sent = tell("ASK").into_event();
         sent.ts = now - chrono::Duration::hours(1);
-        // The first ring is still in the scrollback: that is no proof it was read.
-        *fake.screen.lock().unwrap() = format!("{} (event {})\n> ", "old ring", sent.id);
-        let mut log = vec![sent.clone()];
-        let actor = |id: &str, kind| Actor {
-            kind,
-            id: id.into(),
-        };
-        if managed {
-            for (agent, level, lead) in [
-                ("agent:h/s/a", Level::Implementer, Some("agent:h/s/lead")),
-                ("agent:h/s/lead", Level::RootCoordinator, None),
-            ] {
-                log.push(
-                    Envelope::new(
-                        actor(agent, ActorKind::Agent),
-                        "p",
-                        Known::AgentRole(AgentRole {
-                            agent: agent.into(),
-                            level: Some(level),
-                            lead: lead.map(Into::into),
-                            domain: None,
-                        }),
-                    )
-                    .into_event(),
-                );
-            }
+        let agent = "agent:h/s/a";
+        let generation = host.panes.read().running("ses_a").unwrap().session.clone();
+        let mut events = vec![sent.clone()];
+        for (id, level, lead) in [
+            (agent, Level::Implementer, Some("agent:h/s/lead")),
+            ("agent:h/s/lead", Level::RootCoordinator, None),
+        ]
+        .into_iter()
+        .filter(|_| managed)
+        {
+            events.push(
+                Envelope::new(
+                    Actor {
+                        kind: ActorKind::Agent,
+                        id: id.into(),
+                    },
+                    "p",
+                    Known::AgentRole(AgentRole {
+                        model_role: None,
+                        agent: id.into(),
+                        level: Some(level),
+                        lead: lead.map(str::to_owned),
+                        domain: None,
+                    }),
+                )
+                .into_event(),
+            );
         }
         for _ in 0..rings {
-            let mut d = Envelope::new(
-                actor("host:h", ActorKind::Host),
-                "p",
-                Known::MsgDelivered(MsgDelivered {
-                    to: "agent:h/s/a".into(),
+            let mut delivered = host
+                .presence(Known::MsgDelivered(MsgDelivered {
+                    to: agent.into(),
                     observed: AgentState::Working,
                     rung: None,
                     attempts: Some(1),
                     ack: true,
-                    session: None,
-                }),
-            )
-            .re(&sent.id)
-            .into_event();
-            d.ts = now - chrono::Duration::minutes(ago_min);
-            log.push(d);
+                    session: Some(generation.clone()),
+                }))
+                .re(&sent.id)
+                .into_event();
+            delivered.ts = now - chrono::Duration::minutes(ago_min);
+            events.push(delivered);
         }
         if read {
-            let mut r = Envelope::new(
-                actor("agent:h/s/a", ActorKind::Agent),
+            let mut receipt = Envelope::new(
+                Actor {
+                    kind: ActorKind::Agent,
+                    id: agent.into(),
+                },
                 "p",
                 Known::MsgRead(MsgRead {}),
             )
             .re(&sent.id)
             .into_event();
-            r.ts = now - chrono::Duration::minutes(ago_min - 1);
-            log.push(r);
+            receipt.ts = now - chrono::Duration::minutes(ago_min - 1);
+            events.push(receipt);
         }
-        for e in &log {
-            host.replica.lock().unwrap().append(e).unwrap();
+        for event in events {
+            host.replica.lock().unwrap().append(&event).unwrap();
         }
-        tokio::spawn(host.clone().delivery_loop());
+        let task = tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        (host, fake)
+        (host, fake, task)
     }
-
-    /// #504: a tell typed once into an agent that then restarts is rung to the new one.
     #[tokio::test]
-    async fn an_unseen_ring_is_typed_again_to_a_restarted_agent() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3500)).await;
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
-        host.agent_down("w:1", "agent left the pane").await;
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
-        fake.set("idle").await;
-        host.agent_up("w:1", &info).await;
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 2).await);
+    async fn mail_restart_distinguishes_generations_but_fences_legacy_intents() {
+        for (legacy, proven) in [(false, true), (false, false), (true, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, _) = host_on_oc(dir.path()).await;
+            let sent = tell("OK").into_event();
+            let id = sent.id.clone();
+            host.replica.lock().unwrap().append(&sent).unwrap();
+            let old = Key {
+                to: "agent:h/s/a".into(),
+                session: "ses_a".into(),
+                life: 0,
+                generation: (!legacy).then(|| "old-generation".into()),
+            };
+            if !legacy {
+                let old_id = format!("fleet-ring-{id}-0-ses_a-old-generation");
+                fake.oc
+                    .synthetic(
+                        "ses_a",
+                        &old_id,
+                        "old",
+                        "Fleet mail",
+                        crate::opencode::Delivery::Steer,
+                    )
+                    .await
+                    .unwrap();
+                if proven {
+                    assert!(fake.deliver(&format!("msg_{old_id}"), true));
+                }
+            }
+            let mut saved = BTreeMap::new();
+            saved.insert(id, Saved::Legacy((old, None, None)));
+            write_unseen(dir.path(), &saved).unwrap();
+            let task = tokio::spawn(host.clone().delivery_loop());
+            for _ in 0..100 {
+                host.wake.notify_one();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                fake.enqueues(),
+                if proven {
+                    2
+                } else if legacy {
+                    0
+                } else {
+                    1
+                },
+                "an unresolved or legacy input must remain fenced"
+            );
+            task.abort();
+        }
     }
 
-    /// #504: a host restart does not type an unseen ring a second time.
     #[tokio::test]
-    async fn an_unseen_ring_is_not_typed_again_after_a_host_restart() {
+    async fn mail_restart_waits_after_definite_rejection() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&tell("OK").into_event())
-            .unwrap();
-        let first = tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(3500)).await;
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
-        first.abort();
-        let _ = first.await;
-        fake.set("idle").await;
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        let sent = tell("OK").into_event();
+        let id = sent.id.clone();
+        host.replica.lock().unwrap().append(&sent).unwrap();
+        let generation = host.session_of("agent:h/s/a").unwrap();
+        let key = Key {
+            to: "agent:h/s/a".into(),
+            session: "ses_a".into(),
+            life: 0,
+            generation: Some(generation),
+        };
+        let mut saved = BTreeMap::new();
+        saved.insert(id, Saved::Retry((key, None, None, true)));
+        write_unseen(dir.path(), &saved).unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..20 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.enqueues(), 0, "restart must not erase the retry delay");
+        assert!(
+            until(|| {
+                host.wake.notify_one();
+                fake.enqueues() == 1
+            })
+            .await,
+            "a definite rejection may be retried after the delay"
+        );
+        task.abort();
     }
 
-    /// #504: a host that stops between herdr taking a queued ring and seeing it on the screen
-    /// does not type it again.
     #[tokio::test]
-    async fn a_restart_during_the_queued_check_does_not_type_the_ring_twice() {
+    async fn mail_rejection_is_persisted_only_after_the_submission_fence() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&tell("OK").into_event())
-            .unwrap();
-        let first = tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
-        first.abort();
-        let _ = first.await;
-        fake.set("idle").await;
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
+        let (host, _, _) = host_on_oc(dir.path()).await;
+        let mut key = host.key_of("agent:h/s/a");
+        key.generation = host.session_of("agent:h/s/a");
+        let mut ring = Ring::default();
+        assert!(ring.apply("mail", Move::Unsee { key, cycle: None }));
+        let mut rings = HashMap::from([("mail".to_string(), ring)]);
+        let mut saved = Vec::new();
+        assert!(host.save_unseen(&rings, &mut saved));
+        assert!(matches!(
+            load_unseen(dir.path()).unwrap()["mail"].state,
+            Delivery::Unseen { .. }
+        ));
+        assert!(rings.get_mut("mail").unwrap().apply("mail", Move::Rejected));
+        assert!(host.save_unseen(&rings, &mut saved));
+        let restored = load_unseen(dir.path()).unwrap();
+        assert!(matches!(restored["mail"].state, Delivery::Retry { .. }));
+        assert!(restored["mail"].tried.unwrap().elapsed() < RETRY_AFTER);
     }
 
-    /// #504: a refused queued ring is not left on disk as typed: a restart would never ring it.
-    #[tokio::test]
-    async fn a_refused_queued_ring_is_not_saved_as_typed() {
+    #[test]
+    fn mail_legacy_unseen_and_invalid_retry_are_not_treated_as_rejections() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
-        *fake.refuse.lock().unwrap() = true;
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&tell("OK").into_event())
-            .unwrap();
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let saved = std::fs::read_to_string(dir.path().join(UNSEEN)).unwrap();
-        assert_eq!(saved, "{}");
-    }
-
-    fn agent_info(name: &str, status: &str, session: &str) -> Value {
-        json!({ "name": name, "agent": "claude", "agent_status": status,
-            "agent_session": { "value": session } })
-    }
-
-    /// A fake host and its delivery loop with one tell to `a`; `echo`: the screen shows it.
-    async fn ringing(dir: &Path, echo: bool) -> (Arc<Host>, Arc<FakeHerdr>) {
-        let (host, fake, _) = fake_host(dir, "working", "claude", ("> ", echo)).await;
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&tell("OK").into_event())
-            .unwrap();
-        (host, fake)
-    }
-
-    /// #504: the pane changes hands while the screen is read: nothing is typed into it.
-    #[tokio::test]
-    async fn a_queued_ring_is_not_typed_into_the_panes_next_agent() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake) = ringing(dir.path(), true).await;
-        *fake.delay.lock().unwrap() = 1000;
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        assert!(until(|| !fake.reads.lock().unwrap().is_empty()).await);
-        host.agent_down("w:1", "agent left the pane").await;
-        let other = json!({ "name": "b", "agent": "claude", "agent_status": "working" });
-        host.agent_up("w:1", &other).await;
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        assert!(fake.prompts.lock().unwrap().is_empty());
+        std::fs::write(
+            dir.path().join(UNSEEN),
+            r#"{"old":[{"to":"a","session":"ses_a"},null,null]}"#,
+        )
+        .unwrap();
+        let rings = load_unseen(dir.path()).unwrap();
+        assert!(matches!(rings["old"].state, Delivery::Unseen { .. }));
+        std::fs::write(
+            dir.path().join(UNSEEN),
+            r#"{"bad":[{"to":"a","session":"ses_a"},null,null,false]}"#,
+        )
+        .unwrap();
+        assert!(load_unseen(dir.path()).is_err());
     }
 
     /// #504: a ring seen but not reported is still not typed again after a restart.
     #[tokio::test]
     async fn an_unreported_delivery_is_not_typed_again_after_a_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake) = ringing(dir.path(), true).await;
-        // Neither the hub nor the spool takes a write.
-        let _ = std::fs::remove_file(dir.path().join("spool.jsonl"));
-        std::fs::create_dir(dir.path().join("spool.jsonl")).unwrap();
+        let (mut host, fake, _) = host_on_oc(dir.path()).await;
+        let sent = tell("OK").into_event();
+        host.replica.lock().unwrap().append(&sent).unwrap();
+        connect_seeded_hub(&mut host, dir.path()).await;
+        let generation = host.session_of("agent:h/s/a").unwrap();
+        fake.fail_after_enqueue(true);
         let first = tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
-        tokio::time::sleep(Duration::from_millis(3000)).await;
-        // One more pass, which saves what the loop holds now.
-        host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            until(|| fake.enqueues() == 1).await,
+            "first enqueue reached V2"
+        );
+        assert_eq!(
+            delivered_count(&host),
+            0,
+            "a lost response proves no delivery"
+        );
+        let wire_id = fake.inbox("ses_a")[0]["id"].as_str().unwrap().to_string();
         first.abort();
         let _ = first.await;
-        assert!(observed(&host).is_empty(), "the report was written");
-        *fake.screen.lock().unwrap() = "> ".into();
-        fake.set("idle").await;
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
-    }
-
-    /// #504: a pane seen back at its shell ends the program its ring was typed into.
-    #[tokio::test]
-    async fn a_program_started_after_the_inventory_saw_a_shell_is_rung() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake) = ringing(dir.path(), false).await;
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
-        tokio::time::sleep(Duration::from_millis(3000)).await;
-        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "name": "a", "agent": null })];
+        fake.fail_after_enqueue(false);
+        let Host {
+            cfg,
+            client,
+            replica,
+            ..
+        } = Arc::try_unwrap(host)
+            .ok()
+            .expect("delivery loop released the old host");
+        drop(replica);
+        let reopened = Store::open(&cfg.replica).unwrap();
+        let host = Arc::new(Host::new(cfg, client, reopened));
         host.inventory().await.unwrap();
-        fake.set("idle").await;
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
-        host.agent_up("w:1", &info).await;
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 2).await);
-    }
-
-    /// #504: a row of an older `agent.list` does not bring an older session back.
-    #[tokio::test]
-    async fn a_stale_list_row_does_not_change_the_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
-        host.agent_up("w:2", &agent_info("b", "idle", "1")).await;
-        let row = |pane: &str, name: &str| {
-            let mut info = agent_info(name, "idle", "1");
-            info["pane_id"] = json!(pane);
-            info
-        };
-        *fake.list.lock().unwrap() = vec![row("w:1", "a"), row("w:2", "b")];
-        *fake.delay.lock().unwrap() = 500;
-        let h = host.clone();
-        let scan = tokio::spawn(async move { h.pane_shells().await });
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        host.agent_up("w:2", &agent_info("b", "idle", "2")).await;
-        scan.await.unwrap().unwrap();
-        assert_eq!(host.key_of("agent:h/s/b").session, "2");
-    }
-
-    /// #504: a new session in place (`/clear`) is a new `agent.up`, so a report sent for the
-    /// old one is refused.
-    #[tokio::test]
-    async fn a_changed_session_opens_a_new_agent_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
-        host.agent_up("w:1", &agent_info("a", "idle", "1")).await;
-        let session = || {
-            host.view().unwrap().state.agents["agent:h/s/a"]
-                .session
-                .clone()
-        };
-        let before = session();
-        let mut row = agent_info("a", "idle", "2");
-        row["pane_id"] = json!("w:1");
-        *fake.list.lock().unwrap() = vec![row];
-        host.pane_shells().await.unwrap();
-        assert_ne!(session(), before);
-        // The fold hears it too: what was rung to the old conversation starts over.
-        let log = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
-        assert!(log.contains("\"agent.cleared\""), "{log}");
-        // The pane holds the new session too: its close is accepted.
-        host.agent_down("w:1", "pane closed").await;
-        let view = host.view().unwrap();
-        assert!(!view.state.agents.contains_key("agent:h/s/a"));
-    }
-
-    /// Makes every write of this host fail (no hub, no spool), or stops doing so.
-    fn break_writes(dir: &Path, broken: bool) {
-        let spool = dir.join("spool.jsonl");
-        if broken {
-            let _ = std::fs::remove_file(&spool);
-            std::fs::create_dir(&spool).unwrap();
-        } else {
-            std::fs::remove_dir(&spool).unwrap();
+        assert_eq!(host.session_of("agent:h/s/a"), Some(generation));
+        assert!(host.panes.write().await.running("ses_a").is_some());
+        let second = tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..150 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    }
-
-    /// #548: an `agent.up` that could not be written after a session change is written later.
-    #[tokio::test]
-    async fn a_session_change_is_published_even_if_the_first_write_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
-        host.agent_up("w:1", &agent_info("a", "idle", "1")).await;
-        let session = || {
-            host.view().unwrap().state.agents["agent:h/s/a"]
-                .session
-                .clone()
-        };
-        let before = session();
-        let mut row = agent_info("a", "idle", "2");
-        row["pane_id"] = json!("w:1");
-        *fake.list.lock().unwrap() = vec![row];
-        break_writes(dir.path(), true);
-        host.pane_shells().await.unwrap();
-        break_writes(dir.path(), false);
-        host.pane_shells().await.unwrap();
-        assert_ne!(session(), before);
-    }
-
-    /// #548: the coordinator role moves while the screen is read: the old holder is not typed to.
-    #[tokio::test]
-    async fn a_queued_ring_is_not_typed_to_a_holder_that_handed_the_role_over() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
-        let other = json!({ "name": "b", "agent": "claude", "agent_status": "blocked" });
-        host.agent_up("w:2", &other).await;
-        let mut told = tell("OK");
-        let Known::MsgSent(m) = &mut told.body else {
-            unreachable!()
-        };
-        m.to = COORDINATOR.into();
-        for e in [coordinator_role("agent:h/s/a"), told] {
-            host.replica
-                .lock()
-                .unwrap()
-                .append(&e.into_event())
-                .unwrap();
+        assert_eq!(fake.enqueues(), 1, "restart must reuse the saved input ID");
+        assert_eq!(fake.inbox("ses_a").len(), 1);
+        assert_eq!(
+            delivered_count(&host),
+            0,
+            "queued input has not started a turn"
+        );
+        assert!(fake.deliver(&wire_id, true));
+        let mut delivered = false;
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if delivered_count(&host) == 1 {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        *fake.delay.lock().unwrap() = 1000;
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        assert!(until(|| !fake.reads.lock().unwrap().is_empty()).await);
-        let mut moved = coordinator_role("agent:h/s/b").into_event();
-        moved.ts += chrono::Duration::seconds(1);
-        host.replica.lock().unwrap().append(&moved).unwrap();
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert!(delivered, "the same input's proven turn must be reported");
+        assert_eq!(
+            fake.enqueues(),
+            1,
+            "a proven turn must not enqueue a duplicate"
+        );
+        second.abort();
     }
 
-    /// #548: a queued retransmit is written down before it is typed, like a first ring.
+    /// A queued V2 input with an unknown response outcome remains idempotent
+    /// across a host restart and a transition to idle.
     #[tokio::test]
-    async fn a_queued_retransmit_is_saved_before_it_is_typed() {
+    async fn a_queued_ring_with_a_lost_response_is_not_enqueued_twice() {
         let dir = tempfile::tempdir().unwrap();
-        let (_host, fake) = host_with_delivered(dir.path(), "working", 30, 1, false).await;
-        *fake.hangup.lock().unwrap() = true;
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let saved = std::fs::read_to_string(dir.path().join(UNSEEN)).unwrap();
-        assert_ne!(saved, "{}");
-    }
-
-    /// #548: a report owed at a restart is still written.
-    #[tokio::test]
-    async fn an_owed_report_survives_a_restart() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake) = ringing(dir.path(), true).await;
-        break_writes(dir.path(), true);
-        let first = tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
-        tokio::time::sleep(Duration::from_millis(3000)).await;
-        host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        first.abort();
-        let _ = first.await;
-        break_writes(dir.path(), false);
-        *fake.screen.lock().unwrap() = "> ".into();
-        fake.set("idle").await;
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        assert!(until(|| !observed(&host).is_empty()).await);
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
-    }
-
-    /// #548: a list read before a sessionless replacement does not name the replacement.
-    #[tokio::test]
-    async fn a_row_older_than_a_restart_does_not_name_the_new_program() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
-        let asked = Instant::now();
-        host.agent_down("w:1", "agent left the pane").await;
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
-        host.agent_up("w:1", &info).await;
-        let row = agent_info("a", "idle", "1");
-        host.note_session("agent:h/s/a", "w:1", &row, asked);
-        assert_eq!(host.key_of("agent:h/s/a").session, "");
-    }
-
-    /// #504: what was typed to the old holder of a role says nothing about the new one, whose
-    /// report the fold alone accepts.
-    #[tokio::test]
-    async fn a_new_role_holder_is_rung_after_a_ring_to_the_old_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
-        let other = json!({ "name": "b", "agent": "claude", "agent_status": "blocked" });
-        host.agent_up("w:2", &other).await;
-        let mut told = tell("OK");
-        let Known::MsgSent(m) = &mut told.body else {
-            unreachable!()
-        };
-        m.to = COORDINATOR.into();
-        for e in [coordinator_role("agent:h/s/a"), told] {
-            host.replica
-                .lock()
-                .unwrap()
-                .append(&e.into_event())
-                .unwrap();
-        }
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
-        tokio::time::sleep(Duration::from_millis(3000)).await;
-        fake.set("idle").await;
-        host.agent_up(
-            "w:2",
-            &json!({ "name": "b", "agent": "claude", "agent_status": "idle" }),
-        )
-        .await;
-        let mut moved = coordinator_role("agent:h/s/b").into_event();
-        moved.ts += chrono::Duration::seconds(1);
-        host.replica.lock().unwrap().append(&moved).unwrap();
-        host.wake.notify_one();
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 2).await);
-    }
-
-    /// #548: an old report rung to the last holder still rings the next one, which no digest
-    /// would tell.
-    #[tokio::test]
-    async fn a_stale_report_rings_the_next_holder_of_the_role() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
-        let other = json!({ "name": "b", "agent": "claude", "agent_status": "working" });
-        host.agent_up("w:2", &other).await;
-        let mut told = tell("MERGED");
-        told.ts -= chrono::Duration::hours(7);
-        let Known::MsgSent(m) = &mut told.body else {
-            unreachable!()
-        };
-        m.to = COORDINATOR.into();
-        let id = told.id.clone();
-        let mut rung = Envelope::new(
-            Actor {
-                kind: ActorKind::Host,
-                id: "host:h".into(),
-            },
-            "p",
-            Known::MsgDelivered(MsgDelivered {
-                to: "agent:h/s/a".into(),
-                observed: AgentState::Working,
-                rung: None,
-                attempts: Some(1),
-                ack: true,
-                session: None,
-            }),
-        )
-        .re(&id);
-        rung.ts = chrono::Utc::now() - chrono::Duration::hours(1);
-        let mut moved = coordinator_role("agent:h/s/b").into_event();
-        moved.ts += chrono::Duration::seconds(1);
-        for e in [
-            coordinator_role("agent:h/s/a").into_event(),
-            told.into_event(),
-            rung.into_event(),
-            moved,
-        ] {
-            host.replica.lock().unwrap().append(&e).unwrap();
-        }
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
-    }
-
-    /// A queued ring herdr took without answering, on a host whose loop then runs `idle`.
-    #[tokio::test]
-    async fn a_ring_herdr_did_not_answer_for_is_not_typed_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
-        *fake.hangup.lock().unwrap() = true;
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.set_active("ses_a", true);
+        fake.fail_after_enqueue(true);
         host.replica
             .lock()
             .unwrap()
@@ -8698,165 +7088,187 @@ pub(crate) mod tests {
             .unwrap();
         let first = tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(until(|| fake.enqueues() == 1).await);
+        assert_eq!(fake.inbox("ses_a")[0]["delivery"], "queue");
+        assert_eq!(delivered_count(&host), 0);
         first.abort();
         let _ = first.await;
-        *fake.hangup.lock().unwrap() = false;
-        fake.set("idle").await;
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed twice");
+        fake.fail_after_enqueue(false);
+        fake.set_active("ses_a", false);
+        let second = tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..250 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            fake.enqueues(),
+            1,
+            "the same queued input is not submitted twice"
+        );
+        assert_eq!(fake.inbox("ses_a").len(), 1);
+        assert_eq!(
+            delivered_count(&host),
+            0,
+            "the queued input has not started a turn"
+        );
+        second.abort();
     }
 
     /// #504: a queued ring that cannot be written down first is not typed.
     #[tokio::test]
     async fn a_queued_ring_that_cannot_be_saved_is_not_typed() {
         let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.set_active("ses_a", true);
         std::fs::create_dir(dir.path().join(format!(".{UNSEEN}.tmp"))).unwrap();
-        let (host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", true)).await;
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(fake.prompts.lock().unwrap().len(), 0);
-        drop(host);
-    }
-
-    /// #504: a report owed for one program is not published as its replacement's.
-    #[tokio::test]
-    async fn an_owed_ring_is_not_written_for_a_replaced_agent() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
-        let a = "agent:h/s/a";
-        let mut ring = Ring {
-            state: Delivery::Delivered {
-                key: host.key_of(a),
-                cycle: None,
-                ring: MsgDelivered {
-                    to: a.into(),
-                    observed: AgentState::Working,
-                    rung: None,
-                    attempts: Some(1),
-                    ack: true,
-                    session: None,
-                },
-                written: None,
-            },
-            ..Ring::default()
-        };
-        host.agent_down("w:1", "agent left the pane").await;
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
-        host.agent_up("w:1", &info).await;
-        host.write_ring(&mut ring, "t", "test").await;
-        assert!(observed(&host).is_empty());
-    }
-
-    /// #504: a watcher of an older generation that finds its pane empty takes nobody down.
-    #[tokio::test]
-    async fn an_old_watch_does_not_take_a_newer_agent_down() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, old) = fake_host(dir.path(), "idle", "claude", ("> ", true)).await;
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
-        host.agent_up("w:1", &info).await;
-        *fake.left.lock().unwrap() = true;
-        host.watch("w:1", old).await.unwrap();
-        assert!(host.panes.lock().unwrap().contains_key("w:1"));
-    }
-
-    /// Rings `a`, whose session herdr has not said, unseen; then herdr says `1`, then `2` (a
-    /// replacement), before the loop passes again. `restart`: the host restarts in between.
-    async fn unidentified_then_replaced(restart: bool) {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", false)).await;
         host.replica
             .lock()
             .unwrap()
             .append(&tell("OK").into_event())
             .unwrap();
-        let first = tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
-        tokio::time::sleep(Duration::from_millis(3000)).await;
-        if restart {
-            first.abort();
-            let _ = first.await;
+        let task = tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..150 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        fake.set("idle").await;
-        for session in ["1", "2"] {
-            let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle",
-                "agent_session": { "value": session } });
-            host.agent_up("w:1", &info).await;
-        }
-        if restart {
-            tokio::spawn(host.clone().delivery_loop());
-        }
-        host.wake.notify_one();
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 2).await);
+        assert_eq!(
+            fake.enqueues(),
+            0,
+            "an intent that cannot be saved must not reach V2"
+        );
+        assert_eq!(delivered_count(&host), 0);
+        task.abort();
     }
 
+    /// A proven old-generation input is not an acknowledgement for its replacement.
     #[tokio::test]
-    async fn an_unidentified_attempt_is_not_taken_over_by_a_later_session() {
-        unidentified_then_replaced(false).await;
-    }
-
-    #[tokio::test]
-    async fn an_unidentified_attempt_keeps_its_first_session_across_a_restart() {
-        unidentified_then_replaced(true).await;
-    }
-
-    /// #504: the program is replaced while its ring is being confirmed: the old ring proves
-    /// nothing about the new one, which is rung itself.
-    #[tokio::test]
-    async fn a_ring_confirmed_after_the_agent_restarted_is_not_its_delivery() {
+    async fn a_replaced_generation_cannot_inherit_an_old_delivery() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", true)).await;
-        assert!(until(|| fake.prompts.lock().unwrap().len() == 1).await);
-        host.agent_down("w:1", "agent left the pane").await;
-        fake.set("idle").await;
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
-        *fake.echo.lock().unwrap() = false;
-        host.agent_up("w:1", &info).await;
-        tokio::time::sleep(Duration::from_millis(3000)).await;
-        assert!(observed(&host).is_empty(), "{:?}", observed(&host));
-    }
-
-    /// #504: the old coordinator's hook took the doorbell; the new holder never saw it.
-    #[tokio::test]
-    async fn a_mailbox_take_by_the_old_role_holder_is_not_a_delivery_to_the_new_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = fake_host(dir.path(), "working", "devin", ("> ", true)).await;
-        let other = json!({ "name": "b", "agent": "devin", "agent_status": "working" });
-        host.agent_up("w:2", &other).await;
-        for e in [
-            coordinator_role("agent:h/s/a").into_event(),
-            relay_to_coordinator("ASK", "hi", chrono::Utc::now()),
-        ] {
-            host.replica.lock().unwrap().append(&e).unwrap();
-        }
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        assert!(until(|| has_mail(dir.path())).await);
-        let mailbox = crate::client::Paths {
-            dir: dir.path().into(),
-        }
-        .mailbox("w:1", "a");
-        assert!(take_mail(&mailbox).is_some(), "a's hook takes it");
+        let (host, fake, _) = host_on_oc(dir.path()).await;
         host.replica
             .lock()
             .unwrap()
-            .append(&coordinator_role("agent:h/s/b").into_event())
+            .append(&tell("OK").into_event())
             .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        let to_b = crate::client::Paths {
-            dir: dir.path().into(),
-        }
-        .mailbox("w:2", "b");
+        assert!(until(|| fake.enqueues() == 1).await);
+        let id = fake.inbox("ses_a")[0]["id"].as_str().unwrap().to_owned();
+        let replacement = Local {
+            agent: "agent:h/s/a".into(),
+            state: AgentState::Idle,
+            working: 0,
+            epoch: 2,
+            session: "replacement-generation".into(),
+            name: Some("a".into()),
+            seen: 2,
+        };
         assert!(
-            until(|| std::fs::read_dir(&to_b).is_ok_and(|d| d.count() > 0)).await,
-            "posted to the new holder"
+            host.panes
+                .write()
+                .await
+                .apply("ses_a", PaneMove::Detected(replacement))
         );
+        assert!(fake.deliver(&id, true));
+        for _ in 0..150 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert_eq!(delivered_count(&host), 0);
+        task.abort();
+    }
+
+    /// An acknowledgement owed to a former coordinator cannot follow the role.
+    #[tokio::test]
+    async fn a_role_handover_rejects_the_old_holders_owed_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.insert_session("ses_b", "b", "h", "s", "test");
+        let up_b = host.presence(Known::AgentUp(AgentUp {
+            agent: "agent:h/s/b".into(),
+            host: "h".into(),
+            kind: Some("build".into()),
+            state: AgentState::Idle,
+            pane: Some("ses_b".into()),
+        }));
+        let generation_b = up_b.id.clone();
+        assert!(host.publish(up_b).await);
+        assert!(host.panes.write().await.apply(
+            "ses_b",
+            PaneMove::Detected(Local {
+                agent: "agent:h/s/b".into(),
+                state: AgentState::Idle,
+                working: 0,
+                epoch: 1,
+                session: generation_b,
+                name: Some("b".into()),
+                seen: 1,
+            })
+        ));
+        assert!(host.heard_session("agent:h/s/b", "ses_b", Instant::now()));
+        let mut sent = tell("OK");
+        let Known::MsgSent(msg) = &mut sent.body else {
+            unreachable!()
+        };
+        msg.to = COORDINATOR.into();
+        let id = sent.id.clone();
+        let generation = host.panes.read().running("ses_a").unwrap().session.clone();
+        for event in [
+            coordinator_role("agent:h/s/a").into_event(),
+            sent.into_event(),
+        ] {
+            host.replica.lock().unwrap().append(&event).unwrap();
+        }
+        assert_eq!(
+            host.view().unwrap().state.recipient(COORDINATOR),
+            Some("agent:h/s/a")
+        );
+        assert!(host.view().unwrap().state.mail[&id].queued());
+        let mut ring = Ring {
+            state: Delivery::Delivered {
+                key: host.key_of("agent:h/s/a"),
+                cycle: None,
+                ring: MsgDelivered {
+                    to: "agent:h/s/a".into(),
+                    observed: AgentState::Working,
+                    rung: None,
+                    attempts: Some(1),
+                    ack: true,
+                    session: Some(generation),
+                },
+                written: None,
+            },
+            ..Ring::default()
+        };
+        let mut moved = coordinator_role("agent:h/s/b").into_event();
+        moved.ts += chrono::Duration::seconds(1);
+        host.replica.lock().unwrap().append(&moved).unwrap();
+        assert_eq!(
+            host.view().unwrap().state.recipient(COORDINATOR),
+            Some("agent:h/s/b")
+        );
+        host.write_ring(&mut ring, &id, "test").await;
+        assert_eq!(delivered_count(&host), 0);
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(
+            until(|| !fake.inbox("ses_b").is_empty()).await,
+            "the new holder is rung"
+        );
+        assert!(fake.inbox("ses_a").is_empty(), "the old holder is not rung");
+        let input = fake.inbox("ses_b")[0]["id"].as_str().unwrap().to_owned();
+        assert!(fake.deliver(&input, true));
+        let mut confirmed = false;
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if delivered_count(&host) == 1 {
+                confirmed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(confirmed, "the new holder's own turn is reported");
+        task.abort();
     }
 
     fn delivered_count(host: &Host) -> usize {
@@ -8865,48 +7277,54 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn an_unread_tell_is_retransmitted_after_its_backoff_and_a_read_one_never_is() {
-        // Delivered 6 min ago, once: past the 5 min first backoff. Idle, so rung as a new turn.
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake) = host_with_delivered(dir.path(), "idle", 6, 1, false).await;
-        for _ in 0..200 {
-            if !fake.prompts.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        fake.set("working").await;
-        for _ in 0..200 {
-            if delivered_count(&host) == 2 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        let prompts = fake.prompts.lock().unwrap().clone();
-        assert_eq!(prompts.len(), 1, "{prompts:?}");
-        assert!(prompts[0].contains("agent-fleet read"), "{prompts:?}");
+        let (host, fake, task) = host_with_delivered_oc(dir.path(), false, 6, 1, false, true).await;
+        assert!(
+            until(|| fake.enqueues() == 1).await,
+            "first backoff expired"
+        );
+        let queued = fake.inbox("ses_a");
+        assert_eq!(queued.len(), 1);
+        assert!(
+            queued[0]["payload"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("agent-fleet read")
+        );
         assert_eq!(
             delivered_count(&host),
-            2,
-            "the retransmit is a second msg.delivered"
+            1,
+            "the retransmission is not yet proven"
         );
-
-        // Read: never retransmitted, however long ago it was delivered, busy or not.
-        let dir = tempfile::tempdir().unwrap();
-        let (_host, fake) = host_with_delivered(dir.path(), "working", 50, 1, true).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(fake.prompts.lock().unwrap().is_empty());
-
-        // Rung MAX_RINGS times: left unread, never typed again.
-        let dir = tempfile::tempdir().unwrap();
-        let (_host, fake) = host_with_delivered(dir.path(), "idle", 120, MAX_RINGS, false).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(fake.prompts.lock().unwrap().is_empty());
-
-        // Twice delivered, the last 6 min ago: the backoff is now 10 min, so not yet.
-        let dir = tempfile::tempdir().unwrap();
-        let (_host, fake) = host_with_delivered(dir.path(), "idle", 6, 2, false).await;
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert!(fake.deliver(queued[0]["id"].as_str().unwrap(), true));
+        let mut delivered = false;
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if delivered_count(&host) == 2 {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(delivered, "a proven retransmission is a second delivery");
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
+        for (active, age, count, read) in [
+            (true, 50, 1, true),
+            (false, 120, MAX_RINGS, false),
+            (false, 6, 2, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (_host, fake, task) =
+                host_with_delivered_oc(dir.path(), active, age, count, read, true).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(
+                fake.enqueues(),
+                0,
+                "read, exhausted or still in backoff: {active} {age} {count} {read}"
+            );
+            task.abort();
+        }
     }
 
     /// #460: an agent stopped on its account cannot read; its unread tell is not typed again
@@ -8914,7 +7332,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_agent_stopped_on_its_account_is_not_rung_again() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake) = host_with_delivered(dir.path(), "idle", 6, 1, false).await;
+        let (host, fake, task) = host_with_delivered_oc(dir.path(), false, 6, 1, false, true).await;
         // The loop has not run yet (one thread, no await since its spawn).
         let sig = Envelope::new(
             Actor {
@@ -8932,7 +7350,8 @@ pub(crate) mod tests {
         .into_event();
         host.replica.lock().unwrap().append(&sig).unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert_eq!(fake.enqueues(), 0);
+        task.abort();
     }
 
     #[tokio::test]
@@ -8940,24 +7359,39 @@ pub(crate) mod tests {
         // a is `agent.up` only — no spawn record, no role: its tell's first ring was the
         // named delivery; the fleet never re-rings it on its own.
         let dir = tempfile::tempdir().unwrap();
-        let (_host, fake) =
-            host_with_delivered_prog(dir.path(), "idle", 6, 1, false, "claude", false).await;
+        let (_host, fake, task) =
+            host_with_delivered_oc(dir.path(), false, 6, 1, false, false).await;
         tokio::time::sleep(Duration::from_millis(600)).await;
-        assert!(fake.prompts.lock().unwrap().is_empty());
+        assert_eq!(fake.enqueues(), 0);
+        task.abort();
     }
 
     #[tokio::test]
-    async fn a_busy_claude_agent_gets_an_unread_tell_retyped_though_its_old_ring_is_on_screen() {
+    async fn a_busy_session_queues_an_unread_retransmission_until_its_turn() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake) = host_with_delivered(dir.path(), "working", 6, 1, false).await;
-        for _ in 0..200 {
+        let (host, fake, task) = host_with_delivered_oc(dir.path(), true, 6, 1, false, true).await;
+        assert!(until(|| fake.enqueues() == 1).await);
+        let queued = fake.inbox("ses_a");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0]["delivery"], "queue");
+        assert_eq!(
+            delivered_count(&host),
+            1,
+            "the prior delivery is not proof for a retransmission"
+        );
+        assert!(fake.deliver(queued[0]["id"].as_str().unwrap(), true));
+        let mut delivered = false;
+        for _ in 0..400 {
+            host.wake.notify_one();
             if delivered_count(&host) == 2 {
+                delivered = true;
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
-        assert_eq!(delivered_count(&host), 2);
+        assert!(delivered, "the retransmission's own turn is recorded");
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
     }
 
     #[test]
@@ -9009,46 +7443,59 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_idle_agent_is_rung_once_and_delivery_follows_logged_working() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
-        let delivered = || types(&host).contains(&"msg.delivered".to_string());
-        for _ in 0..200 {
-            if !fake.prompts.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        // Prompted, but the agent has not turned working: no delivery may be claimed yet.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(!delivered(), "delivered before working was observed");
-        fake.set("working").await;
-        for _ in 0..200 {
-            if delivered() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        let t = types(&host);
-        let working = t
-            .iter()
-            .position(|t| t == "agent.state")
-            .expect("working logged");
-        let delivered = t
-            .iter()
-            .position(|t| t == "msg.delivered")
-            .expect("delivered");
-        assert!(working < delivered, "{t:?}");
-        let prompts = fake.prompts.lock().unwrap().clone();
-        assert_eq!(prompts.len(), 1);
+        let (host, fake, epoch) = host_on_oc(dir.path()).await;
+        let sent = tell("FYI").into_event();
+        host.replica.lock().unwrap().append(&sent).unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.enqueues() == 1).await);
+        let queued = fake.inbox("ses_a");
+        assert_eq!(queued[0]["delivery"], "steer");
         assert!(
-            prompts[0].starts_with("[agent-fleet lead→a] FYI x: hi"),
-            "{prompts:?}"
+            queued[0]["payload"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("[agent-fleet lead→a] FYI x: hi")
         );
+        assert!(host.observe("ses_a", epoch, AgentState::Working).await);
+        assert_eq!(
+            delivered_count(&host),
+            0,
+            "working alone is not the input's turn"
+        );
+        let id = queued[0]["id"].as_str().unwrap();
+        assert!(fake.deliver(id, true));
+        let mut delivered = false;
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if delivered_count(&host) == 1 {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            delivered,
+            "the matching input and response must be reported"
+        );
+        let events = types(&host);
+        assert!(
+            events.iter().position(|x| x == "agent.state").unwrap()
+                < events.iter().position(|x| x == "msg.delivered").unwrap()
+        );
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
     }
 
     #[tokio::test]
     async fn a_status_report_that_waited_out_a_reconnect_goes_to_the_coordinator_in_a_digest() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake_msg(dir.path(), "idle", "MERGED", 20).await;
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        let mut sent = tell("MERGED").into_event();
+        sent.ts -= chrono::Duration::hours(20);
+        host.replica.lock().unwrap().append(&sent).unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
         let digests = || {
             host.replica
                 .lock()
@@ -9082,20 +7529,23 @@ pub(crate) mod tests {
             got[0].text
         );
         assert_eq!(got[0].closes.len(), 1);
-        assert!(
-            fake.prompts.lock().unwrap().is_empty(),
-            "a 20 h old MERGED rang"
-        );
+        assert!(fake.enqueues() == 0, "a 20 h old MERGED rang");
         assert!(
             !types(&host).contains(&"msg.delivered".to_string()),
             "nothing is closed unrung"
         );
+        task.abort();
     }
 
     #[tokio::test]
     async fn an_expired_tell_goes_to_the_coordinator_once_and_is_never_rung() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake_msg(dir.path(), "idle", "ASK", 25).await;
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        let mut sent = tell("ASK").into_event();
+        sent.ts -= chrono::Duration::hours(25);
+        host.replica.lock().unwrap().append(&sent).unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
         let dead = || {
             let log = host.replica.lock().unwrap().all().unwrap();
             log.into_iter()
@@ -9122,10 +7572,7 @@ pub(crate) mod tests {
         };
         assert_eq!(m.to, "coordinator");
         assert!(m.text.contains("from agent:h/s/lead to agent:h/s/a") && m.text.ends_with("] hi"));
-        assert!(
-            fake.prompts.lock().unwrap().is_empty(),
-            "an expired tell is never rung"
-        );
+        assert!(fake.enqueues() == 0, "an expired tell is never rung");
         let view = host.view().unwrap();
         assert!(
             view.state.msgs().values().all(|m| m.kind == "DEADLETTER"),
@@ -9134,6 +7581,7 @@ pub(crate) mod tests {
         // A replay of the same hand-over is the same event: the hub keeps one.
         let orig = got[0].re.clone().unwrap();
         assert_eq!(dead_letter_id(&[orig]), got[0].id);
+        task.abort();
     }
 
     /// `a`'s codex hook reporting `signal`, `ago` before now.
@@ -9170,11 +7618,9 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Rings a `done` codex pane whose hook has reported a prompt before; the ring draws a
-    /// `working` blip, then `prompted` says whether codex reports the turn. The recorded
-    /// `observed` state of the delivery.
+    /// An old prompt and a working state are not proof of the V2 input's own turn.
     async fn ring_codex(dir: &Path, prompted: bool) -> (Arc<Host>, Vec<AgentState>) {
-        let (host, fake, _) = fake_host(dir, "done", "codex", ("> ", false)).await;
+        let (host, fake, epoch) = host_on_oc(dir).await;
         host.replica
             .lock()
             .unwrap()
@@ -9185,55 +7631,62 @@ pub(crate) mod tests {
             .unwrap()
             .append(&tell("ASK").into_event())
             .unwrap();
-        tokio::spawn(host.clone().delivery_loop());
+        fake.set_active("ses_a", true);
+        let task = tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        for _ in 0..200 {
-            if !fake.prompts.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        fake.set("working").await;
+        assert!(until(|| fake.enqueues() == 1).await);
+        assert!(host.observe("ses_a", epoch, AgentState::Working).await);
+        assert_eq!(
+            delivered_count(&host),
+            0,
+            "old prompt and a working state do not prove this input"
+        );
         if prompted {
-            host.replica
-                .lock()
-                .unwrap()
-                .append(&codex_signal("prompt", chrono::Duration::zero()))
-                .unwrap();
-        }
-        fake.set("done").await;
-        for _ in 0..200 {
-            if delivered_count(&host) == 1 {
-                break;
+            let id = fake.inbox("ses_a")[0]["id"].as_str().unwrap().to_owned();
+            assert!(fake.deliver(&id, true));
+            for _ in 0..400 {
+                host.wake.notify_one();
+                if delivered_count(&host) == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert_eq!(delivered_count(&host), 1);
+        } else {
+            for _ in 0..120 {
+                host.wake.notify_one();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(delivered_count(&host), 0);
         }
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
         let got = observed(&host);
         (host, got)
     }
 
     #[tokio::test]
-    async fn a_codex_ring_without_its_prompt_signal_is_recorded_as_seen_done() {
-        // #349: a wedged codex pane flips `working` for a second at each ring and takes no
-        // turn. Its hook's `prompt` is the proof; without it the record says what was seen.
+    async fn a_codex_old_prompt_and_working_do_not_prove_a_new_turn() {
         let dir = tempfile::tempdir().unwrap();
         let (host, got) = ring_codex(dir.path(), false).await;
-        assert_eq!(got, vec![AgentState::Done]);
-        assert_eq!(host.n.ring_failures.load(Ordering::Relaxed), 1);
-        // Still an acked delivery: unread, retransmitted on the usual backoff.
-        assert_eq!(host.view().unwrap().state.unread().len(), 1);
+        assert!(
+            got.is_empty(),
+            "without the matching input turn there is no delivery"
+        );
+        assert!(
+            !host.view().unwrap().state.msgs().is_empty(),
+            "the tell remains pending"
+        );
         let dir = tempfile::tempdir().unwrap();
         let (host, got) = ring_codex(dir.path(), true).await;
-        assert_eq!(got, vec![AgentState::Working]);
-        assert_eq!(host.n.ring_failures.load(Ordering::Relaxed), 0);
+        assert_eq!(got.len(), 1);
+        assert_eq!(host.view().unwrap().state.unread().len(), 1);
     }
 
     #[tokio::test]
-    async fn another_programs_old_prompt_proves_no_hook_for_the_agent_now_in_the_pane() {
-        // A pane's name outlives a program swapped in it: claude's prompts under the name say
-        // nothing of the codex now there, so herdr's `working` stays the proof.
+    async fn another_programs_old_prompt_does_not_prove_a_new_turn() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "done", "codex", ("> ", false)).await;
+        let (host, fake, epoch) = host_on_oc(dir.path()).await;
         let mut old = codex_signal("prompt", chrono::Duration::hours(1));
         if let Body::Known(Known::AgentSignal(d)) = &mut old.body {
             d.program = "claude".into();
@@ -9244,135 +7697,270 @@ pub(crate) mod tests {
             .unwrap()
             .append(&tell("ASK").into_event())
             .unwrap();
-        tokio::spawn(host.clone().delivery_loop());
+        fake.set_active("ses_a", true);
+        let task = tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        for _ in 0..200 {
-            if !fake.prompts.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        fake.set("working").await;
-        for _ in 0..200 {
+        assert!(until(|| fake.enqueues() == 1).await);
+        assert!(host.observe("ses_a", epoch, AgentState::Working).await);
+        assert_eq!(delivered_count(&host), 0);
+        let id = fake.inbox("ses_a")[0]["id"].as_str().unwrap().to_owned();
+        assert!(fake.deliver(&id, true));
+        for _ in 0..400 {
+            host.wake.notify_one();
             if delivered_count(&host) == 1 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(observed(&host), vec![AgentState::Working]);
-        assert_eq!(host.n.ring_failures.load(Ordering::Relaxed), 0);
+        assert_eq!(delivered_count(&host), 1);
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
     }
 
     #[tokio::test]
     async fn a_busy_claude_agent_gets_the_tell_queued() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake_msg(dir.path(), "working", "OK", 0).await;
-        for _ in 0..200 {
-            if types(&host).contains(&"msg.delivered".to_string()) {
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.set_active("ses_a", true);
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.enqueues() == 1).await);
+        let queued = fake.inbox("ses_a");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0]["delivery"], "queue");
+        assert_eq!(delivered_count(&host), 0);
+        assert!(fake.deliver(queued[0]["id"].as_str().unwrap(), true));
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if delivered_count(&host) == 1 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
-        assert!(types(&host).contains(&"msg.delivered".to_string()));
-    }
-
-    const DIALOG: &str = "Bash command\n  rm -rf build\n\nDo you want to proceed?\n❯ 1. Yes\n  2. No, and tell Claude what to do differently\n\nEsc to cancel";
-
-    #[test]
-    fn dialog_open_sees_a_permission_menu_and_not_prose() {
-        assert!(crate::stuck::dialog_open(DIALOG));
-        assert!(crate::stuck::dialog_open("Which?\n❯ 1. A\n  2. B"));
-        assert!(!crate::stuck::dialog_open(
-            "⏺ I will ask: Do you want to proceed? later\n\n────────────\n❯ \n────────────"
-        ));
-        let old = format!("{DIALOG}{}", "\nfiller".repeat(40));
-        assert!(
-            !crate::stuck::dialog_open(&old),
-            "a dialog scrolled far up is history"
-        );
+        assert_eq!(delivered_count(&host), 1);
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
     }
 
     #[tokio::test]
-    async fn a_busy_claude_agents_screen_is_read_by_pane_not_by_name() {
-        // A name can be missing or shared across herdr sessions; the pane is the one agent.
+    async fn v2_permission_is_session_scoped_and_clears() {
+        let fake = crate::opencode_fake::FakeOc::start("test", "s").await;
+        fake.insert_session("ses_a", "a", "h", "s", "test");
+        fake.insert_session("ses_b", "b", "h", "s", "test");
+        use crate::opencode::{BlockReason, Status};
+        assert_eq!(fake.oc.status("ses_a").await.unwrap(), Status::Idle);
+        fake.set_permission("ses_a", true);
+        assert_eq!(
+            fake.oc.status("ses_a").await.unwrap(),
+            Status::Blocked(BlockReason::Permission)
+        );
+        assert_eq!(fake.oc.status("ses_b").await.unwrap(), Status::Idle);
+        fake.set_permission("ses_a", false);
+        assert_eq!(fake.oc.status("ses_a").await.unwrap(), Status::Idle);
+    }
+
+    #[tokio::test]
+    async fn v2_form_blocks_only_its_session_until_answered() {
+        use crate::opencode::{BlockReason, Status};
         let dir = tempfile::tempdir().unwrap();
-        let (_host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", true)).await;
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        let reads = fake.reads.lock().unwrap().clone();
-        assert!(!reads.is_empty(), "the screen was read");
-        assert!(reads.iter().all(|t| t == "w:1"), "{reads:?}");
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.insert_session("ses_b", "b", "h", "s", "test");
+        fake.set_active("ses_a", true);
+        fake.set_form("ses_a", true);
+        assert_eq!(
+            fake.oc.status("ses_a").await.unwrap(),
+            Status::Blocked(BlockReason::Form)
+        );
+        assert_eq!(fake.oc.status("ses_b").await.unwrap(), Status::Idle);
+        fake.set_permission("ses_a", true);
+        assert_eq!(
+            fake.oc.status("ses_a").await.unwrap(),
+            Status::Blocked(BlockReason::Permission)
+        );
+        fake.set_permission("ses_a", false);
+        assert_eq!(
+            fake.oc.status("ses_a").await.unwrap(),
+            Status::Blocked(BlockReason::Form)
+        );
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..120 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.enqueues(), 0);
+        assert_eq!(delivered_count(&host), 0);
+        fake.set_form("ses_a", false);
+        assert_eq!(fake.oc.status("ses_a").await.unwrap(), Status::Working);
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if fake.enqueues() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.enqueues(), 1);
+        assert_eq!(fake.inbox("ses_a")[0]["delivery"], "queue");
+        assert_eq!(delivered_count(&host), 0);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_busy_claude_agents_mail_is_scoped_by_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.insert_session("ses_b", "b", "h", "s", "test");
+        fake.set_active("ses_a", true);
+        fake.set_permission("ses_b", true);
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.enqueues() == 1).await);
+        assert_eq!(fake.inbox("ses_a").len(), 1);
+        assert!(fake.inbox("ses_b").is_empty());
+        assert_eq!(delivered_count(&host), 0);
+        task.abort();
     }
 
     #[tokio::test]
     async fn a_busy_claude_agent_on_a_dialog_is_not_rung() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", (DIALOG, true)).await;
-        tokio::time::sleep(Duration::from_millis(600)).await;
-        assert!(
-            fake.prompts.lock().unwrap().is_empty(),
-            "typed over a dialog"
-        );
-        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.set_active("ses_a", true);
+        fake.set_permission("ses_a", true);
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..120 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.enqueues(), 0, "pending permission blocks input");
+        assert_eq!(delivered_count(&host), 0);
+        fake.set_permission("ses_a", false);
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if fake.enqueues() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.enqueues(), 1);
+        assert_eq!(fake.inbox("ses_a")[0]["delivery"], "queue");
+        assert_eq!(delivered_count(&host), 0);
+        task.abort();
     }
 
     #[tokio::test]
     async fn a_queued_ring_that_never_shows_in_the_input_is_left_undelivered() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3000)).await;
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "it was typed once");
-        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.set_active("ses_a", true);
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.enqueues() == 1).await);
+        for _ in 0..150 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.enqueues(), 1);
+        assert_eq!(fake.inbox("ses_a").len(), 1);
+        assert_eq!(delivered_count(&host), 0);
+        task.abort();
     }
 
     #[tokio::test]
     async fn an_unseen_queued_ring_is_never_typed_twice_and_is_acked_once_seen() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3500)).await;
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed once");
-        assert!(!types(&host).contains(&"msg.delivered".to_string()));
-        // Past RETRY_AFTER, still unseen: no second typing.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "never typed twice");
-        // The text turns up on the screen (a slow redraw): acknowledged without typing again.
-        let typed = fake.prompts.lock().unwrap()[0].clone();
-        *fake.screen.lock().unwrap() = format!("> {typed}");
-        for _ in 0..200 {
-            if types(&host).contains(&"msg.delivered".to_string()) {
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.set_active("ses_a", true);
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.enqueues() == 1).await);
+        let id = fake.inbox("ses_a")[0]["id"].as_str().unwrap().to_owned();
+        for _ in 0..150 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.enqueues(), 1);
+        assert_eq!(delivered_count(&host), 0);
+        assert!(fake.deliver(&id, false));
+        for _ in 0..120 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            delivered_count(&host),
+            0,
+            "input history without a following assistant is not proof"
+        );
+        fake.respond("ses_a");
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if delivered_count(&host) == 1 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(types(&host).contains(&"msg.delivered".to_string()));
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
+        assert_eq!(delivered_count(&host), 1);
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
     }
 
     #[tokio::test]
     async fn an_unseen_queued_ring_is_not_typed_again_when_the_agent_turns_idle() {
         let dir = tempfile::tempdir().unwrap();
-        let (_host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "claude", ("> ", false)).await;
-        tokio::time::sleep(Duration::from_millis(3000)).await;
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
-        fake.set("idle").await;
-        tokio::time::sleep(Duration::from_millis(2500)).await;
-        assert_eq!(
-            fake.prompts.lock().unwrap().len(),
-            1,
-            "typed again after idle"
-        );
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.set_active("ses_a", true);
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.enqueues() == 1).await);
+        fake.set_active("ses_a", false);
+        for _ in 0..150 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.enqueues(), 1, "no replacement after idle");
+        assert_eq!(delivered_count(&host), 0);
+        task.abort();
     }
 
     #[tokio::test]
-    async fn a_screen_verdict_from_a_state_herdr_has_left_is_dropped() {
+    async fn a_stale_status_verdict_is_dropped() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", ("", false)).await;
+        let (host, _fake, epoch) = host_on_oc(dir.path()).await;
+        assert!(host.observe("ses_a", epoch, AgentState::Working).await);
         let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
         let (pane, epoch) = {
             let panes = host.panes.read();
@@ -9387,74 +7975,76 @@ pub(crate) mod tests {
         assert_eq!(state(&host), AgentState::Blocked);
     }
 
-    /// A Devin screen with `above` over its input box holding `input`.
-    fn devin_screen(above: &str, input: &str) -> String {
-        let r = "─".repeat(60);
-        format!(
-            "{above}\n{r}\n❭ {input}\n{r}\nSWE-2.1 Medium · bypass   Context: 1k / 262k tokens (1%)\n"
-        )
-    }
-
     #[tokio::test]
-    async fn a_devin_herdr_calls_working_is_blocked_at_a_rate_limit_then_rung_at_its_prompt() {
-        // #310: herdr keeps a Devin pane `working` after a rate-limit notice. The screen decides.
+    async fn a_devin_rate_limit_blocks_mail_until_resumed() {
         let dir = tempfile::tempdir().unwrap();
-        let reset = (chrono::Utc::now() + chrono::Duration::minutes(10)).format("%H:%M");
-        let limited = devin_screen(
-            &format!(
-                " ▲ Something went wrong\n   Reached free model rate limit. Your limit will reset in 10 minutes (at {reset} UTC). Send a message to retry\n"
-            ),
-            "Ask Devin to build features",
-        );
-        let (host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&limited, false)).await;
-        let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
-        host.program_screens(&host.view().unwrap().state).await;
-        assert_eq!(state(&host), AgentState::Blocked);
-        let v = host.view().unwrap();
-        let sig = &v.state.episodes["agent:h/s/a"];
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        let mut signal = codex_signal("rate_limit", chrono::Duration::zero());
+        if let Body::Known(Known::AgentSignal(d)) = &mut signal.body {
+            d.program = "devin".into();
+            d.detail = Some("rate limit resets in 10 minutes".into());
+        }
+        host.replica.lock().unwrap().append(&signal).unwrap();
+        let view = host.view().unwrap();
+        let episode = &view.state.episodes["agent:h/s/a"];
         assert!(matches!(
-            sig.cause,
+            episode.cause,
             crate::state::EpisodeCause::RateLimit { .. }
         ));
-        assert!(sig.detail.contains(&format!("at {reset} UTC")), "{sig:?}");
-        // Once per episode: the next pass adds no second signal.
-        host.program_screens(&host.view().unwrap().state).await;
-        let n = |h: &Arc<Host>| types(h).iter().filter(|t| *t == "agent.signal").count();
-        assert_eq!(n(&host), 1);
-        host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(episode.detail.contains("10 minutes"));
+        fake.set_active("ses_a", true);
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..120 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.enqueues(), 0);
+        let mut resumed = codex_signal("resumed", chrono::Duration::zero());
+        if let Body::Known(Known::AgentSignal(d)) = &mut resumed.body {
+            d.program = "devin".into();
+        }
+        host.replica.lock().unwrap().append(&resumed).unwrap();
         assert!(
-            fake.prompts.lock().unwrap().is_empty(),
-            "not typed while limited"
+            !host
+                .view()
+                .unwrap()
+                .state
+                .episodes
+                .contains_key("agent:h/s/a")
         );
-        // The limit lifted: the pane waits at its prompt, herdr still says working.
-        *fake.screen.lock().unwrap() = devin_screen(" ✓ Ran a.sh", "Ask Devin to build features");
-        host.program_screens(&host.view().unwrap().state).await;
-        assert_eq!(state(&host), AgentState::Idle);
-        host.wake.notify_one();
-        assert!(
-            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
-            "rung at its prompt"
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if fake.enqueues() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.enqueues(), 1);
+        assert_eq!(fake.inbox("ses_a")[0]["delivery"], "queue");
+        assert_eq!(delivered_count(&host), 0);
+        assert_eq!(
+            types(&host).iter().filter(|t| *t == "agent.signal").count(),
+            2
         );
+        task.abort();
     }
 
     #[tokio::test]
-    async fn a_codex_herdr_calls_done_is_blocked_on_quota_at_its_usage_limit() {
-        // #335: herdr calls a Codex pane at its usage-limit notice `done`. The screen decides.
+    async fn a_codex_quota_episode_keeps_its_recorded_reset() {
         let dir = tempfile::tempdir().unwrap();
-        // A clock time drops the seconds: 5 minutes past 2 h keeps the countdown in 12x minutes
-        // wherever in the minute the test runs and however long it takes (#387).
-        let at = (chrono::Local::now() + chrono::Duration::minutes(125)).format("%-I:%M %p");
-        let limited = format!(
-            "› TASK 7: go\n\n\n■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at {at}.\n\n\n› Ask Codex to do anything\n\n  gpt medium · ~/w/x-1 · Ready · 5h 0% left\n  ← for agents · ? for shortcuts\n"
-        );
-        let (host, fake, _) = fake_host(dir.path(), "done", "codex", (&limited, false)).await;
-        let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
-        host.program_screens(&host.view().unwrap().state).await;
-        assert_eq!(state(&host), AgentState::Blocked);
-        let v = host.view().unwrap();
-        let sig = &v.state.episodes["agent:h/s/a"];
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        let mut signal = codex_signal("quota", chrono::Duration::zero());
+        if let Body::Known(Known::AgentSignal(d)) = &mut signal.body {
+            d.detail = Some("usage limit resets in 125 minutes".into());
+        }
+        host.replica.lock().unwrap().append(&signal).unwrap();
+        let view = host.view().unwrap();
+        let sig = &view.state.episodes["agent:h/s/a"];
         assert_eq!(
             (
                 sig.cause.kind(),
@@ -9462,99 +8052,248 @@ pub(crate) mod tests {
             ),
             (crate::event::StuckCause::Quota, Some("codex"))
         );
-        let detail = sig.detail.as_str();
-        assert!(detail.starts_with("usage limit resets in 12"), "{detail}");
         assert_eq!(
-            crate::stuck::retry_in(detail).map(|d| d.num_minutes() / 10),
-            Some(12),
-            "the quota cause reads its reset back: {detail}"
+            crate::stuck::retry_in(&sig.detail).map(|d| d.num_minutes()),
+            Some(125)
         );
-        // Once per episode.
-        host.program_screens(&host.view().unwrap().state).await;
-        let n = types(&host).iter().filter(|t| *t == "agent.signal").count();
-        assert_eq!(n, 1);
-        // A tell that arrives now waits: the pane is blocked, not idle.
+        assert_eq!(
+            types(&host).iter().filter(|t| *t == "agent.signal").count(),
+            1
+        );
+        // The recorded quota itself must prevent delivery, even without a permission dialog.
         host.replica
             .lock()
             .unwrap()
             .append(&tell("TASK").into_event())
             .unwrap();
-        tokio::spawn(host.clone().delivery_loop());
-        host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let task = tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..120 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(fake.enqueues(), 0);
+        assert_eq!(delivered_count(&host), 0);
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&codex_signal("resumed", chrono::Duration::zero()))
+            .unwrap();
         assert!(
-            fake.prompts.lock().unwrap().is_empty(),
-            "not typed at its limit"
+            !host
+                .view()
+                .unwrap()
+                .state
+                .episodes
+                .contains_key("agent:h/s/a")
         );
-    }
-
-    #[tokio::test]
-    async fn a_devin_countdown_without_a_clock_time_lifts_at_the_recorded_reset() {
-        // A countdown re-read each pass moves with the clock: the episode's signal fixes it.
-        let dir = tempfile::tempdir().unwrap();
-        let screen = devin_screen(
-            " ▲ Something went wrong\n   Reached free model rate limit. Your limit will reset in 10 minutes. Send a message to retry\n",
-            "Ask Devin to build features",
-        );
-        let (host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&screen, false)).await;
-        let mut s = host.view().unwrap().state.clone();
-        let ago = |m| chrono::Utc::now() - chrono::Duration::minutes(m);
-        s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(ago(20));
-        s.episodes.insert(
-            "agent:h/s/a".into(),
-            crate::state::signalled(
-                "rate_limit",
-                Some("rate limit resets in 10 minutes"),
-                "devin",
-                ago(11),
-            )
-            .unwrap(),
-        );
-        host.program_screens(&s).await;
-        let v = host.view().unwrap();
-        assert_eq!(v.state.agents["agent:h/s/a"].state, AgentState::Idle);
-        assert_eq!(
-            types(&host).iter().filter(|t| *t == "agent.signal").count(),
-            0 // the recorded one stands
-        );
-        host.wake.notify_one();
-        assert!(
-            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
-            "rung at its prompt"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_doorbell_in_a_devin_transcript_is_delivered_once_with_no_working_seen() {
-        // herdr stays `working`, so no state change ever proves the ring: the screen does.
-        let dir = tempfile::tempdir().unwrap();
-        let idle = devin_screen(" ✓ Ran a.sh", "Ask Devin to build features");
-        let (host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", (&idle, true)).await;
-        host.program_screens(&host.view().unwrap().state).await;
-        host.wake.notify_one();
-        let delivered = || types(&host).contains(&"msg.delivered".to_string());
-        let mut ok = false;
-        for _ in 0..300 {
-            if delivered() {
-                ok = true;
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if fake.enqueues() == 1 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(ok, "delivered off the transcript");
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1, "typed once");
+        assert_eq!(
+            fake.enqueues(),
+            1,
+            "an explicit resume clears the quota block"
+        );
+        assert_eq!(delivered_count(&host), 0, "enqueue is not delivery");
+        task.abort();
     }
 
     #[tokio::test]
-    async fn a_busy_agent_is_not_rung() {
+    async fn a_limit_after_enqueue_does_not_hide_a_proven_turn() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 1, "devin", ("> ", true)).await;
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(fake.prompts.lock().unwrap().is_empty());
-        assert!(!types(&host).contains(&"msg.delivered".to_string()));
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.set_active("ses_a", true);
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.enqueues() == 1).await);
+        let id = fake.inbox("ses_a")[0]["id"].as_str().unwrap().to_owned();
+        let mut signal = codex_signal("quota", chrono::Duration::zero());
+        if let Body::Known(Known::AgentSignal(d)) = &mut signal.body {
+            d.detail = Some("usage limit resets in 125 minutes".into());
+        }
+        host.replica.lock().unwrap().append(&signal).unwrap();
+        assert!(
+            host.view()
+                .unwrap()
+                .state
+                .episodes
+                .contains_key("agent:h/s/a")
+        );
+        assert!(fake.deliver(&id, true));
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if delivered_count(&host) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(delivered_count(&host), 1, "existing turns still reconcile");
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn an_estimated_limit_reset_does_not_prove_recovery() {
+        for kind in ["quota", "rate_limit"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (host, fake, _) = host_on_oc(dir.path()).await;
+            let mut signal = codex_signal(kind, chrono::Duration::minutes(20));
+            if let Body::Known(Known::AgentSignal(d)) = &mut signal.body {
+                d.detail = Some("limit resets in 10 minutes".into());
+            }
+            host.replica.lock().unwrap().append(&signal).unwrap();
+            let view = host.view().unwrap();
+            let stop = &view.state.episodes["agent:h/s/a"];
+            assert!(stop.cause.until().is_some_and(|until| until < Utc::now()));
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&tell("OK").into_event())
+                .unwrap();
+            let task = tokio::spawn(host.clone().delivery_loop());
+            for _ in 0..120 {
+                host.wake.notify_one();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                fake.enqueues(),
+                0,
+                "{kind}: elapsed estimate is not recovery"
+            );
+            assert_eq!(delivered_count(&host), 0);
+            host.replica
+                .lock()
+                .unwrap()
+                .append(&codex_signal("resumed", chrono::Duration::zero()))
+                .unwrap();
+            for _ in 0..400 {
+                host.wake.notify_one();
+                if fake.enqueues() == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                fake.enqueues(),
+                1,
+                "{kind}: explicit recovery resumes delivery"
+            );
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_devin_expired_countdown_does_not_turn_unknown_status_into_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, epoch) = host_on_oc(dir.path()).await;
+        let at = chrono::Utc::now() - chrono::Duration::minutes(11);
+        let stop = crate::state::signalled(
+            "rate_limit",
+            Some("rate limit resets in 10 minutes"),
+            "devin",
+            at,
+        )
+        .unwrap();
+        let program = stop.program.as_ref().unwrap();
+        assert_eq!(
+            crate::stuck::recorded_reset(program),
+            at + chrono::Duration::minutes(10)
+        );
+        assert!(host.observe("ses_a", epoch, AgentState::Blocked).await);
+        fake.set_permission("ses_a", true);
+        fake.fail_status(true);
+        fake.push_event("ses_a", 1, "session.execution.started");
+        let cursors = crate::opencode::CursorStore::open(dir.path()).unwrap();
+        assert!(
+            host.reconcile_oc_log("ses_a", epoch, &cursors)
+                .await
+                .is_err()
+        );
+        assert_eq!(cursors.get("s", "ses_a").unwrap(), None);
+        assert_eq!(
+            host.panes.read().running("ses_a").unwrap().state,
+            AgentState::Blocked,
+            "an expired estimate and unknown live state do not prove idle"
+        );
+        assert_eq!(fake.enqueues(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_devin_doorbell_is_proven_without_a_state_transition() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, epoch) = host_on_oc(dir.path()).await;
+        fake.set_active("ses_a", true);
+        assert!(host.observe("ses_a", epoch, AgentState::Working).await);
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.enqueues() == 1).await);
+        assert_eq!(delivered_count(&host), 0);
+        let id = fake.inbox("ses_a")[0]["id"].as_str().unwrap().to_owned();
+        assert!(fake.deliver(&id, true));
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if delivered_count(&host) == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(delivered_count(&host), 1);
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_busy_agent_queues_without_claiming_delivery_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.set_active("ses_a", true);
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.enqueues() == 1).await);
+        let queued = fake.inbox("ses_a");
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0]["delivery"], "queue");
+        assert_eq!(
+            delivered_count(&host),
+            0,
+            "queue acceptance is not delivery"
+        );
+        let id = queued[0]["id"].as_str().unwrap();
+        assert!(fake.deliver(id, true));
+        let mut delivered = false;
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if delivered_count(&host) == 1 {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            delivered,
+            "queued input becomes delivered only after its turn"
+        );
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
     }
 
     /// Polls `f` for up to 4 s.
@@ -9569,107 +8308,134 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_busy_agent_that_cannot_queue_gets_the_tell_at_its_next_tool_call() {
+    async fn a_busy_session_receives_its_queued_tell_once_at_its_next_turn() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", ("> ", true)).await;
-        let mailbox = crate::client::Paths {
-            dir: dir.path().into(),
-        }
-        .mailbox("w:1", "a");
-        let posted = || std::fs::read_dir(&mailbox).is_ok_and(|d| d.count() > 0);
-        assert!(until(posted).await, "posted to the pane's mailbox");
-        assert!(fake.prompts.lock().unwrap().is_empty(), "never typed");
-        assert_eq!(delivered_count(&host), 0, "not delivered until taken");
-        // `hook mail` at the agent's next tool call takes it: that is the delivery.
-        let got = take_mail(&mailbox).unwrap();
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.set_active("ses_a", true);
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.enqueues() == 1).await);
+        let inbox = fake.inbox("ses_a");
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0]["delivery"], "queue");
+        let text = inbox[0]["payload"]["text"].as_str().unwrap();
         assert!(
-            got.contains("[agent-fleet lead→a] OK x: hi") && got.contains("ack: agent-fleet read"),
-            "{got}"
+            text.contains("[agent-fleet lead→a] OK x: hi") && text.contains("agent-fleet read")
         );
-        assert!(take_mail(&mailbox).is_none(), "taken once");
-        host.wake.notify_one();
-        assert!(until(|| delivered_count(&host) == 1).await);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        host.wake.notify_one();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(delivered_count(&host), 1, "delivered once");
-        assert!(take_mail(&mailbox).is_none(), "never posted again");
-        assert!(fake.prompts.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_mailbox_tell_not_taken_is_rung_once_the_agent_turns_idle() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", ("> ", true)).await;
-        let mailbox = crate::client::Paths {
-            dir: dir.path().into(),
-        }
-        .mailbox("w:1", "a");
-        assert!(until(|| std::fs::read_dir(&mailbox).is_ok_and(|d| d.count() > 0)).await);
-        fake.set("idle").await;
-        host.wake.notify_one();
-        assert!(
-            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
-            "rung"
-        );
-        assert!(take_mail(&mailbox).is_none(), "taken back from the mailbox");
-        assert_eq!(fake.prompts.lock().unwrap().len(), 1);
-    }
-
-    fn mail_of(dir: &Path) -> PathBuf {
-        crate::client::Paths { dir: dir.into() }.mailbox("w:1", "a")
-    }
-    fn has_mail(dir: &Path) -> bool {
-        std::fs::read_dir(mail_of(dir)).is_ok_and(|d| d.count() > 0)
-    }
-
-    #[tokio::test]
-    async fn a_retransmit_to_a_working_devin_goes_through_its_mailbox_once_per_step() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake) =
-            host_with_delivered_prog(dir.path(), "working", 6, 1, false, "devin", true).await;
-        assert!(
-            until(|| has_mail(dir.path())).await,
-            "the retransmit is posted"
-        );
-        assert!(take_mail(&mail_of(dir.path())).is_some());
-        host.wake.notify_one();
-        assert!(until(|| delivered_count(&host) == 2).await);
-        for _ in 0..2 {
+        assert_eq!(delivered_count(&host), 0, "acceptance is not delivery");
+        assert!(fake.deliver(inbox[0]["id"].as_str().unwrap(), true));
+        let mut delivered = false;
+        for _ in 0..400 {
             host.wake.notify_one();
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            if delivered_count(&host) == 1 {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(delivered_count(&host), 2, "one delivery for the step");
-        assert!(take_mail(&mail_of(dir.path())).is_none(), "posted once");
-        assert!(fake.prompts.lock().unwrap().is_empty(), "never typed");
+        assert!(delivered, "the actual turn is delivered");
+        for _ in 0..20 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(delivered_count(&host), 1);
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
     }
 
     #[tokio::test]
-    async fn a_mailbox_tell_is_taken_back_when_the_agent_blocks_or_reads_it() {
+    async fn a_queued_tell_is_not_resubmitted_when_the_session_turns_idle() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) =
-            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", ("> ", true)).await;
-        assert!(until(|| has_mail(dir.path())).await);
-        // Blocked on a dialog: taken back, nothing typed; working again, posted again.
-        fake.set("blocked").await;
-        host.wake.notify_one();
-        assert!(until(|| !has_mail(dir.path())).await, "taken back");
-        assert!(fake.prompts.lock().unwrap().is_empty() && delivered_count(&host) == 0);
-        fake.set("working").await;
-        host.wake.notify_one();
-        assert!(until(|| has_mail(dir.path())).await, "posted again");
-        // Read meanwhile (`agent-fleet read`): gone from the mailbox, never handed over.
-        let id = host
-            .view()
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.set_active("ses_a", true);
+        host.replica
+            .lock()
             .unwrap()
-            .state
-            .msgs()
-            .keys()
-            .next()
-            .unwrap()
-            .clone();
+            .append(&tell("OK").into_event())
+            .unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.enqueues() == 1).await);
+        let id = fake.inbox("ses_a")[0]["id"].as_str().unwrap().to_owned();
+        fake.set_active("ses_a", false);
+        for _ in 0..140 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            fake.enqueues(),
+            1,
+            "idle must not enqueue a replacement input"
+        );
+        assert_eq!(fake.inbox("ses_a").len(), 1);
+        assert_eq!(delivered_count(&host), 0);
+        assert!(fake.deliver(&id, true));
+        let mut delivered = false;
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if delivered_count(&host) == 1 {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(delivered);
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_retransmit_to_a_working_session_is_queued_once_per_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, task) = host_with_delivered_oc(dir.path(), true, 6, 1, false, true).await;
+        assert!(until(|| fake.enqueues() == 1).await);
+        let inbox = fake.inbox("ses_a");
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0]["delivery"], "queue");
+        assert_eq!(delivered_count(&host), 1);
+        assert!(fake.deliver(inbox[0]["id"].as_str().unwrap(), true));
+        let mut delivered = false;
+        for _ in 0..400 {
+            host.wake.notify_one();
+            if delivered_count(&host) == 2 {
+                delivered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(delivered);
+        for _ in 0..20 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(delivered_count(&host), 2);
+        assert_eq!(fake.enqueues(), 1);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn permission_blocks_a_ring_and_read_before_enqueue_prevents_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.set_permission("ses_a", true);
+        let sent = tell("OK").into_event();
+        host.replica.lock().unwrap().append(&sent).unwrap();
+        let task = tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..120 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            fake.enqueues(),
+            0,
+            "a pending permission must block sending"
+        );
+        assert_eq!(delivered_count(&host), 0);
         let read = Envelope::new(
             Actor {
                 kind: ActorKind::Agent,
@@ -9678,34 +8444,60 @@ pub(crate) mod tests {
             "p",
             Known::MsgRead(MsgRead {}),
         )
-        .re(&id)
+        .re(&sent.id)
         .into_event();
         host.replica.lock().unwrap().append(&read).unwrap();
-        host.wake.notify_one();
-        assert!(until(|| !has_mail(dir.path())).await, "removed once read");
-        assert_eq!(delivered_count(&host), 0);
+        fake.set_permission("ses_a", false);
+        for _ in 0..150 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            fake.enqueues(),
+            0,
+            "read before enqueue cancels the pending notification"
+        );
+        assert_eq!(delivered_count(&host), 0, "reading is not delivery");
+        task.abort();
     }
 
     #[tokio::test]
-    async fn a_doorbell_a_previous_run_left_is_cleared_at_start() {
+    async fn a_previous_runs_queued_input_is_reconciled_without_duplicate() {
         let dir = tempfile::tempdir().unwrap();
-        let stale = crate::client::Paths {
-            dir: dir.path().into(),
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        let sent = tell("OK").into_event();
+        host.replica.lock().unwrap().append(&sent).unwrap();
+        fake.set_active("ses_a", true);
+        let first = tokio::spawn(host.clone().delivery_loop());
+        host.wake.notify_one();
+        assert!(until(|| fake.enqueues() == 1).await);
+        let id = fake.inbox("ses_a")[0]["id"].as_str().unwrap().to_owned();
+        first.abort();
+        let _ = first.await;
+        let second = tokio::spawn(host.clone().delivery_loop());
+        for _ in 0..150 {
+            host.wake.notify_one();
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        .mailbox("w:9", "gone");
-        std::fs::create_dir_all(&stale).unwrap();
-        std::fs::write(stale.join("01OLD"), "old ring").unwrap();
-        let (_host, _fake, _) =
-            host_on_fake_prog(dir.path(), "idle", "OK", 0, "devin", ("> ", true)).await;
-        assert!(until(|| !stale.join("01OLD").exists()).await);
+        assert_eq!(fake.enqueues(), 1, "restart reconciles the same ID");
+        assert_eq!(fake.inbox("ses_a")[0]["id"], id);
+        assert_eq!(delivered_count(&host), 0);
+        second.abort();
     }
 
     #[tokio::test]
     async fn an_unread_tell_goes_back_to_its_sender_once_and_stays_queued() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = fake_host(dir.path(), "idle", "devin", ("> ", true)).await;
-        let lead = json!({ "name": "lead", "agent": "claude", "agent_status": "idle" });
-        host.agent_up("w:2", &lead).await;
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.insert_session("ses_lead", "lead", "h", "s", "test");
+        let lead = host.presence(Known::AgentUp(AgentUp {
+            agent: "agent:h/s/lead".into(),
+            host: "h".into(),
+            kind: Some("build".into()),
+            state: AgentState::Idle,
+            pane: Some("ses_lead".into()),
+        }));
+        assert!(host.publish(lead).await);
         // The sender is in the fleet tree (a role chained to the root): the UNREAD letter may ring it.
         for (agent, level, lead) in [
             ("agent:h/s/lead", Level::DomainLead, Some("agent:h/s/root")),
@@ -9722,6 +8514,7 @@ pub(crate) mod tests {
                         },
                         "p",
                         Known::AgentRole(AgentRole {
+                            model_role: None,
                             agent: agent.into(),
                             level: Some(level),
                             lead: lead.map(Into::into),
@@ -9743,13 +8536,13 @@ pub(crate) mod tests {
                 rung: None,
                 attempts: Some(1),
                 ack: true,
-                session: None,
+                session: Some(host.panes.read().running("ses_a").unwrap().session.clone()),
             }))
             .re(&msg.id)
             .into_event();
         delivered.ts -= chrono::Duration::minutes(11);
         host.replica.lock().unwrap().append(&delivered).unwrap();
-        tokio::spawn(host.clone().delivery_loop());
+        let task = tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
         assert!(until(|| host.view().unwrap().state.escalated.contains(&msg.id)).await);
         for _ in 0..2 {
@@ -9774,132 +8567,108 @@ pub(crate) mod tests {
             v.state.msgs().contains_key(&msg.id) || v.state.unread().contains_key(&msg.id),
             "the tell stays queued"
         );
+        task.abort();
     }
 
+    /// Notifications are scoped by V2 session, not by a terminal hook or its environment.
     #[tokio::test]
-    async fn hook_mail_hands_its_own_agent_its_mail_and_nothing_else() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_host, _fake, _) = fake_host(dir.path(), "working", "devin", ("> ", true)).await;
-        let paths = crate::client::Paths {
-            dir: dir.path().into(),
-        };
-        let post = |name: &str, id: &str| {
-            post_mail(
-                &paths.mailbox("w:1", name).join(id),
-                &format!("ring for {name}"),
-            )
-            .unwrap()
-        };
-        let sock = dir.path().join("herdr.sock").to_string_lossy().to_string();
-        let env = |extra: &'static [(&'static str, &'static str)]| {
-            let sock = sock.clone();
-            move |k: &str| {
-                let base = [("HERDR_ENV", "1"), ("HERDR_PANE_ID", "w:1")];
-                if k == "HERDR_SOCKET_PATH" {
-                    return Some(sock.clone());
-                }
-                base.iter()
-                    .chain(extra)
-                    .rev()
-                    .find(|(n, _)| *n == k)
-                    .map(|(_, v)| v.to_string())
-            }
-        };
-        assert!(mail_hook(&paths, env(&[])).await.is_none(), "no mail");
-        // The pane's previous agent's mail is not this one's (herdr names it `a`).
-        post("b", "01B");
-        assert!(mail_hook(&paths, env(&[])).await.is_none());
-        post("a", "01A");
-        assert!(
-            mail_hook(&paths, env(&[("HERDR_ENV", "0")]))
-                .await
-                .is_none()
-        );
-        assert!(
-            mail_hook(&paths, env(&[("CLAUDECODE", "1")]))
-                .await
-                .is_none()
-        );
-        let out: Value = serde_json::from_str(&mail_hook(&paths, env(&[])).await.unwrap()).unwrap();
-        assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PostToolUse");
-        let text = out["hookSpecificOutput"]["additionalContext"]
-            .as_str()
+    async fn synthetic_mail_stays_in_its_own_session() {
+        use crate::opencode::{Delivery as OcDelivery, MsgState};
+        let fake = crate::opencode_fake::FakeOc::start("test", "s").await;
+        fake.insert_session("ses_a", "a", "h", "s", "test");
+        fake.insert_session("ses_b", "b", "h", "s", "test");
+        let a = fake
+            .oc
+            .synthetic("ses_a", "fleet-a", "ring for a", "mail", OcDelivery::Queue)
+            .await
             .unwrap();
-        assert!(
-            text.contains("ring for a") && !text.contains("ring for b"),
-            "{text}"
+        let b = fake
+            .oc
+            .synthetic("ses_b", "fleet-b", "ring for b", "mail", OcDelivery::Queue)
+            .await
+            .unwrap();
+        assert_eq!(
+            fake.oc.find_message("ses_a", &a).await.unwrap(),
+            Some(MsgState::Queued)
         );
-        assert!(paths.mailbox("w:1", "b").join("01B").exists());
-    }
-
-    #[test]
-    fn take_mail_hands_over_each_doorbell_once_oldest_first() {
-        let dir = tempfile::tempdir().unwrap();
-        let mailbox = dir.path().join("w_1");
-        assert!(take_mail(&mailbox).is_none(), "no mailbox, no mail");
-        std::fs::create_dir_all(&mailbox).unwrap();
-        std::fs::write(mailbox.join("01B"), "second").unwrap();
-        std::fs::write(mailbox.join("01A"), "first").unwrap();
-        std::fs::write(mailbox.join(".01C.tmp"), "half written").unwrap();
-        let got = take_mail(&mailbox).unwrap();
-        assert!(got.contains("agent-fleet read"), "{got}");
-        assert!(got.find("first").unwrap() < got.find("second").unwrap());
-        assert!(!got.contains("half written"));
-        assert!(take_mail(&mailbox).is_none());
-    }
-
-    #[test]
-    fn this_repository_wires_the_agent_hooks_for_an_agent_working_in_it() {
-        // Devin CLI and Claude Code read hooks from the project's .claude/settings.json:
-        // without these, a devin here gets no tell until its turn ends (#561), a claude none
-        // mid-turn, and neither has the kill and herdr guard (#583). docs/GUIDE.md's strings.
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/.claude/settings.json");
-        let text = std::fs::read_to_string(path).expect(path);
-        let v: Value = serde_json::from_str(&text).expect(path);
-        for (event, matcher, command) in [
-            ("PostToolUse", None, "agent-fleet hook mail || true"),
-            ("PostToolUse", None, "agent-fleet hook unread || true"),
-            (
-                "PreToolUse",
-                Some("Bash|exec"),
-                "command -v agent-fleet >/dev/null 2>&1 || exit 0; agent-fleet hook bash",
-            ),
-        ] {
-            let wired = v["hooks"][event]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|m| m["matcher"].as_str() == matcher)
-                .flat_map(|m| m["hooks"].as_array().into_iter().flatten())
-                .any(|h| h["type"] == "command" && h["command"] == command);
-            assert!(wired, "{path}: no {event} {matcher:?} `{command}`");
-            // A hook this binary cannot parse exits 2, and a PreToolUse exit 2 blocks the tool.
-            let call = command
-                .split([';', '|'])
-                .find(|c| c.contains("agent-fleet hook"));
-            let argv = call.expect(command).split_whitespace();
-            assert!(
-                <crate::Cli as clap::Parser>::try_parse_from(argv).is_ok(),
-                "`{command}` does not parse"
-            );
-        }
+        assert_eq!(fake.oc.find_message("ses_a", &b).await.unwrap(), None);
+        assert_eq!(
+            fake.inbox("ses_b").len(),
+            1,
+            "the other session's item is untouched"
+        );
+        assert!(fake.deliver(&a, true));
+        assert!(fake.oc.turn_proven("ses_a", &a).await.unwrap());
+        assert_eq!(
+            fake.oc.find_message("ses_b", &b).await.unwrap(),
+            Some(MsgState::Queued)
+        );
+        assert!(!fake.oc.turn_proven("ses_b", &a).await.unwrap());
     }
 
     #[tokio::test]
-    async fn a_newer_agent_in_the_pane_retires_the_old_watcher() {
+    async fn queued_synthetic_inputs_are_delivered_once_in_fifo_order() {
+        use crate::opencode::{Delivery as OcDelivery, MsgState};
+        let fake = crate::opencode_fake::FakeOc::start("test", "s").await;
+        fake.insert_session("ses_a", "a", "h", "s", "test");
+        assert!(fake.inbox("ses_a").is_empty());
+        let first = fake
+            .oc
+            .synthetic("ses_a", "fleet-first", "first", "mail", OcDelivery::Queue)
+            .await
+            .unwrap();
+        let second = fake
+            .oc
+            .synthetic("ses_a", "fleet-second", "second", "mail", OcDelivery::Queue)
+            .await
+            .unwrap();
+        let again = fake
+            .oc
+            .synthetic("ses_a", "fleet-first", "first", "mail", OcDelivery::Queue)
+            .await
+            .unwrap();
+        assert_eq!(again, first);
+        let inbox = fake.inbox("ses_a");
+        assert_eq!(inbox.len(), 2, "same ID enqueues only once");
+        assert_eq!(inbox[0]["id"], first);
+        assert_eq!(inbox[1]["id"], second);
+        assert_eq!(inbox[0]["payload"]["text"], "first");
+        assert_eq!(inbox[1]["payload"]["text"], "second");
+        assert!(fake.deliver(&first, true));
+        assert!(!fake.deliver(&first, true), "delivery is not repeated");
+        assert_eq!(
+            fake.oc.find_message("ses_a", &first).await.unwrap(),
+            Some(MsgState::Delivered)
+        );
+        assert_eq!(
+            fake.oc.find_message("ses_a", &second).await.unwrap(),
+            Some(MsgState::Queued)
+        );
+        assert_eq!(fake.inbox("ses_a")[0]["id"], second);
+    }
+
+    #[tokio::test]
+    async fn a_newer_inventory_retires_the_old_watcher() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, old) = host_on_fake(dir.path(), "working").await;
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "working" });
-        let new = host.agent_up("w:1", &info).await;
+        let (host, fake, old) = host_on_oc_hub(dir.path()).await;
+        // The fixture installs epoch 1 directly; advance the allocator as a real detection does.
+        host.next_epoch.store(old + 1, Ordering::Relaxed);
+        fake.set_active("ses_a", true);
+        let watches = host.inventory().await.unwrap();
+        let new = watches.iter().find(|(id, _)| id == "ses_a").unwrap().1;
         assert!(new > old);
-        assert!(!host.current("w:1", old) && host.current("w:1", new));
+        assert!(!host.current("ses_a", old) && host.current("ses_a", new));
+        assert_eq!(
+            host.client.state().await.unwrap().agents["agent:h/s/a"].state,
+            AgentState::Working
+        );
     }
 
     /// #455: the sweep's orphan step publishes the ORPHAN tell from the replica, once.
     #[tokio::test]
     async fn the_orphan_step_tells_the_coordinator_once() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let (host, _fake, _) = host_on_oc_hub(dir.path()).await;
         let now = Utc::now();
         let mut tree = Envelope::new(
             Actor {
@@ -9919,24 +8688,25 @@ pub(crate) mod tests {
                 files: Vec::new(),
                 last_commit: now,
                 in_main: false,
-                herdr: true,
+                fleet_managed: true,
             }),
         )
         .into_event();
         tree.ts = now - chrono::Duration::hours(25);
-        host.replica.lock().unwrap().append(&tree).unwrap();
-        let orphans = |host: &Host| {
-            host.view()
-                .unwrap()
-                .events
+        let tree: Envelope<Known> =
+            serde_json::from_value(serde_json::to_value(tree).unwrap()).unwrap();
+        assert!(host.publish(tree).await);
+        crate::watch::tell_orphans(&host, now).await;
+        crate::watch::tell_orphans(&host, now).await;
+        let events = host.client.all_events().await.unwrap();
+        assert_eq!(
+            events
                 .iter()
                 .filter(|e| matches!(&e.body, Body::Known(Known::MsgSent(m)) if m.kind == "ORPHAN"))
-                .count()
-        };
-        crate::watch::tell_orphans(&host, now).await;
-        assert_eq!(orphans(&host), 1);
-        crate::watch::tell_orphans(&host, now).await;
-        assert_eq!(orphans(&host), 1, "told once");
+                .count(),
+            1,
+            "the hub receives the orphan report exactly once"
+        );
     }
 
     /// #455: a `working` heartbeat is a `working` sighting the dedupe scans keep.
@@ -9985,78 +8755,65 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn the_hosts_state_and_down_name_the_agents_session() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
-        let session = host.view().unwrap().state.agents["agent:h/s/a"]
+        let (host, fake, epoch) = host_on_oc_hub(dir.path()).await;
+        let generation = host.client.state().await.unwrap().agents["agent:h/s/a"]
             .session
             .clone();
-        assert!(!session.is_empty());
-        let last = |host: &Host| host.replica.lock().unwrap().all().unwrap().pop().unwrap();
-        let epoch = host.panes.lock().unwrap()["w:1"].epoch();
-        host.observe("w:1", epoch, AgentState::Working).await;
-        match last(&host).body {
-            Body::Known(Known::AgentState(d)) => assert_eq!(d.session.as_deref(), Some(&*session)),
-            b => panic!("{b:?}"),
-        }
-        host.agent_down("w:1", "agent left the pane").await;
-        match last(&host).body {
-            Body::Known(Known::AgentDown(d)) => assert_eq!(d.session.as_deref(), Some(&*session)),
-            b => panic!("{b:?}"),
-        }
+        host.observe("ses_a", epoch, AgentState::Working).await;
+        fake.delete_session("ses_a");
+        host.inventory().await.unwrap();
+        let events = host.client.all_events().await.unwrap();
+        assert!(events.iter().any(|e| matches!(&e.body, Body::Known(Known::AgentState(d)) if d.session.as_deref() == Some(generation.as_str()))));
+        assert!(events.iter().any(|e| matches!(&e.body, Body::Known(Known::AgentDown(d)) if d.session.as_deref() == Some(generation.as_str()))));
+        assert!(
+            !host
+                .client
+                .state()
+                .await
+                .unwrap()
+                .agents
+                .contains_key("agent:h/s/a")
+        );
     }
 
-    /// #455: an agent this host let go of in the pane is born again, even while the hub has
-    /// it up there (its `agent.down` still in flight).
+    /// A local restart cannot mint a new generation for a registered session.
     #[tokio::test]
-    async fn an_agent_back_in_a_pane_this_host_let_go_is_born_again() {
+    async fn locally_forgotten_registered_session_keeps_its_generation() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
-        let hub = host.view().unwrap().state.clone();
-        host.panes.lock().unwrap().remove("w:1");
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "working" });
-        host.agent_listed("w:1", &info, Some(&hub), Instant::now())
-            .await;
-        assert_eq!(types(&host).last().unwrap(), "agent.up");
-    }
-
-    /// #455: a re-listing is the heartbeat of the session the hub itself has for the agent in
-    /// that pane. The hub lacking the agent (its log replaced, an `agent.up` refused) or its
-    /// session, an unknown hub, another program, another pane, or a detection: a birth.
-    #[tokio::test]
-    async fn a_relisted_agent_is_seen_in_the_hubs_session_not_born_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
-        let hub = host.view().unwrap().state.clone();
-        let session = hub.agents["agent:h/s/a"].session.clone();
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "working" });
-        host.agent_listed("w:1", &info, Some(&hub), Instant::now())
-            .await;
-        assert_eq!(types(&host).last().unwrap(), "agent.seen");
-        let s = host.view().unwrap().state.clone();
-        assert_eq!(s.agents["agent:h/s/a"].session, session);
-        assert_eq!(s.agents["agent:h/s/a"].state, AgentState::Working);
-        let mut no_session = hub.clone();
-        no_session
-            .agents
-            .get_mut("agent:h/s/a")
-            .unwrap()
+        let (host, _fake, _) = host_on_oc_hub(dir.path()).await;
+        let generation = host.client.state().await.unwrap().agents["agent:h/s/a"]
             .session
-            .clear();
-        let codex = json!({ "name": "a", "agent": "codex", "agent_status": "idle" });
-        for (why, pane, info, hub) in [
-            ("the hub lost it", "w:1", &info, Some(&State::default())),
-            ("an older build's state", "w:1", &info, Some(&no_session)),
-            ("no word from the hub", "w:1", &info, None),
-            ("another program", "w:1", &codex, Some(&hub)),
-            ("another pane", "w:2", &info, Some(&hub)),
-        ] {
-            let before = types(&host).len();
-            host.agent_listed(pane, info, hub, Instant::now()).await;
-            let t = types(&host);
-            assert_eq!(t[before..], ["agent.up"], "{why}");
-        }
-        // A detection (`agent_up`) is always a birth.
-        host.agent_up("w:1", &info).await;
-        assert_eq!(types(&host).last().unwrap(), "agent.up");
+            .clone();
+        host.panes.lock().unwrap().remove("ses_a");
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.panes.read().running("ses_a").unwrap().session,
+            generation
+        );
+        assert_eq!(
+            host.client.state().await.unwrap().agents["agent:h/s/a"].session,
+            generation
+        );
+        let events = host.client.all_events().await.unwrap();
+        assert_eq!(events.iter().filter(|e| matches!(&e.body, Body::Known(Known::AgentUp(u)) if u.agent == "agent:h/s/a")).count(), 1);
+    }
+
+    /// A fresh V2 inventory updates status without changing the registered generation.
+    #[tokio::test]
+    async fn a_relisted_session_is_seen_in_the_hubs_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        let generation = host.client.state().await.unwrap().agents["agent:h/s/a"]
+            .session
+            .clone();
+        fake.set_active("ses_a", true);
+        host.inventory().await.unwrap();
+        let hub = host.client.state().await.unwrap();
+        assert_eq!(hub.agents["agent:h/s/a"].session, generation);
+        assert_eq!(hub.agents["agent:h/s/a"].state, AgentState::Working);
+        let events = host.client.all_events().await.unwrap();
+        assert!(events.iter().any(|e| matches!(&e.body, Body::Known(Known::AgentSeen(seen)) if seen.session == generation && seen.state == AgentState::Working)));
+        assert_eq!(events.iter().filter(|e| matches!(&e.body, Body::Known(Known::AgentUp(up)) if up.agent == "agent:h/s/a")).count(), 1);
     }
 
     /// An `agent.up` of `a` this host did not write, newer than any it will.
@@ -10065,7 +8822,7 @@ pub(crate) mod tests {
             .presence(Known::AgentUp(AgentUp {
                 agent: "agent:h/s/a".into(),
                 host: "h".into(),
-                kind: Some("claude".into()),
+                kind: Some("build".into()),
                 state: AgentState::Idle,
                 pane: Some(pane.into()),
             }))
@@ -10074,255 +8831,208 @@ pub(crate) mod tests {
         e
     }
 
-    fn up_session(host: &Host) -> Option<String> {
-        host.view()
-            .unwrap()
-            .state
-            .agents
-            .get("agent:h/s/a")
-            .map(|a| a.session.clone())
-    }
-
     /// #502: a clock stepped back would mint an `agent.up` older than the session the id has. The
     /// birth is numbered after it, so the fold takes it and the pane speaks for it.
     #[tokio::test]
     async fn a_birth_under_a_stepped_back_clock_still_takes_the_session() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
-        let mut ahead = replacement(&host, "w:1");
+        let (host, _fake, _) = host_on_oc_hub(dir.path()).await;
+        let mut ahead = replacement(&host, "ses_a");
         ahead.id = ulid::Ulid::from_parts((1 << 48) - 1, 1).to_string();
-        host.replica.lock().unwrap().append(&ahead).unwrap();
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
-        host.born_again("w:1", &info).await;
-        let session = up_session(&host).unwrap();
-        assert!(older(&ahead.id, &session), "{session}");
-        assert_eq!(host.panes.read().running("w:1").unwrap().session, session);
+        let envelope: Envelope<Known> =
+            serde_json::from_value(serde_json::to_value(&ahead).unwrap()).unwrap();
+        assert!(host.publish(envelope).await);
+        let birth = host.birth(AgentUp {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            kind: Some("build".into()),
+            state: AgentState::Idle,
+            pane: Some("ses_a".into()),
+        });
+        let generation = birth.id.clone();
+        assert!(older(&ahead.id, &generation));
+        assert!(host.publish(birth).await);
+        assert_eq!(
+            host.client.state().await.unwrap().agents["agent:h/s/a"].session,
+            generation
+        );
     }
 
     /// A pane that vanishes is taken down for its own incarnation only:
     /// never for the replacement the fold has up elsewhere.
     #[tokio::test]
-    async fn a_gone_pane_does_not_take_the_replacement_down() {
+    async fn a_deleted_session_does_not_take_its_replacement_down() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
-        let newer = replacement(&host, "w:8");
-        host.replica.lock().unwrap().append(&newer).unwrap();
-        fake.list.lock().unwrap().clear();
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        fake.insert_session("ses_new", "a", "h", "s", "test");
+        let newer = host.presence(Known::AgentUp(AgentUp {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            kind: Some("build".into()),
+            state: AgentState::Idle,
+            pane: Some("ses_new".into()),
+        }));
+        let generation = newer.id.clone();
+        assert!(host.publish(newer).await);
+        fake.delete_session("ses_a");
         host.inventory().await.unwrap();
-        assert_eq!(up_session(&host).as_deref(), Some(newer.id.as_str()));
+        let hub = host.client.state().await.unwrap();
+        assert_eq!(hub.agents["agent:h/s/a"].session, generation);
+        assert_eq!(hub.agents["agent:h/s/a"].pane.as_deref(), Some("ses_new"));
+        let events = host.client.all_events().await.unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.body, Body::Known(Known::AgentDown(d))
+                if d.agent == "agent:h/s/a" && d.session.as_deref() == Some(generation.as_str())))
+        );
+        assert!(!events.iter().any(|e|
+            matches!(&e.body, Body::Known(Known::AgentCleared(c)) if c.agent == "agent:h/s/a")),
+            "observing the hub-confirmed replacement cannot clear its ring history");
     }
 
     /// A birth that could not be written leaves the pane speaking for the session it had.
     #[tokio::test]
-    async fn an_unwritten_birth_keeps_the_panes_session() {
+    async fn hub_unavailability_keeps_the_existing_generation() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
-        let before = up_session(&host).unwrap();
-        host.panes.lock().unwrap().remove("w:1");
-        let spool = dir.path().join("spool.jsonl");
-        let _ = std::fs::remove_file(&spool);
-        std::fs::create_dir(&spool).unwrap();
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
-        host.agent_up("w:1", &info).await;
-        assert_eq!(host.panes.read().running("w:1").unwrap().session, before);
-    }
-
-    /// The sample names the pane's session: the hub folds it, and a late sample of an older
-    /// session is refused (#502).
-    #[tokio::test]
-    async fn a_usage_sample_names_the_panes_session() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
-        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
-            "agent_status": "idle", "cwd": "/w/old" })];
-        fake.shell_pids
-            .lock()
-            .unwrap()
-            .insert("w:1".into(), u64::from(u32::MAX));
-        let session = host.panes.read().running("w:1").unwrap().session.clone();
-        host.scan_once(
-            &mut HashMap::new(),
-            &mut Default::default(),
-            &mut Default::default(),
-            &mut Sweeps::load(dir.path()),
-        )
-        .await
-        .unwrap();
-        let events = host.replica.lock().unwrap().all().unwrap();
-        let usage = events
-            .iter()
-            .rev()
-            .find_map(|e| match &e.body {
-                Body::Known(Known::AgentUsage(u)) => Some(u),
-                _ => None,
-            })
-            .expect("a usage sample");
-        assert_eq!(usage.session.as_deref(), Some(session.as_str()));
-    }
-
-    #[tokio::test]
-    async fn a_replacement_during_a_scan_gets_none_of_the_old_sample() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
-        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
-            "agent_status": "idle", "cwd": "/w/old" })];
-        fake.shell_pids
-            .lock()
-            .unwrap()
-            .insert("w:1".into(), u64::from(u32::MAX));
-        let h = host.clone();
-        let path = dir.path().to_path_buf();
-        let scan = tokio::spawn(async move {
-            h.scan_once(
-                &mut HashMap::new(),
-                &mut Default::default(),
-                &mut Default::default(),
-                &mut Sweeps::load(&path),
-            )
-            .await
-        });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
-        host.agent_up("w:1", &info).await;
-        scan.await.unwrap().unwrap();
-        let events = host.replica.lock().unwrap().all().unwrap();
-        assert!(
-            !events
-                .iter()
-                .any(|e| matches!(&e.body, Body::Known(Known::AgentUsage(_)))),
-            "a sample across the replacement is nobody's"
+        let (host, _fake, epoch) = host_on_oc(dir.path()).await;
+        let before = host.panes.read().running("ses_a").unwrap().session.clone();
+        let info = json!({ "name": "a", "agent": "build", "agent_status": "working" });
+        host.agent_up("ses_a", &info).await;
+        let local = host.panes.read().running("ses_a").cloned().unwrap();
+        assert_eq!(local.session, before);
+        assert_eq!(
+            local.epoch, epoch,
+            "an unavailable hub must not authorize a new generation"
         );
     }
 
     /// What the pane reports after a sighting is of the hub's session, so the fold takes it.
     #[tokio::test]
-    async fn a_relisted_panes_reports_land() {
+    async fn a_relisted_sessions_reports_land() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
-        let hub = host.view().unwrap().state.clone();
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
-        let epoch = host
-            .agent_listed("w:1", &info, Some(&hub), Instant::now())
-            .await;
-        host.observe("w:1", epoch, AgentState::Working).await;
-        let state = host.view().unwrap().state.agents["agent:h/s/a"].state;
-        assert_eq!(state, AgentState::Working);
-        host.agent_down("w:1", "pane closed").await;
-        assert_eq!(up_session(&host), None);
-    }
-
-    /// A rename in one pane takes down that pane's incarnation of the old name, not a newer one.
-    #[tokio::test]
-    async fn a_rename_does_not_down_a_newer_incarnation_of_the_old_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
-        let newer = replacement(&host, "w:8");
-        host.replica.lock().unwrap().append(&newer).unwrap();
-        let info = json!({ "name": "b", "agent": "claude", "agent_status": "idle" });
-        host.adopted("w:1", &info).await;
-        assert_eq!(up_session(&host).as_deref(), Some(newer.id.as_str()));
-    }
-
-    /// #455: a re-listing is the heartbeat of the session the hub itself has for the agent in
-    /// that pane. The hub lacking the agent (its log replaced, an `agent.up` refused) or its
-    /// session, an unknown hub, another program, another pane, or a detection: a birth.
-    #[tokio::test]
-    async fn closing_an_old_pane_does_not_down_the_agent_alive_in_a_new_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
-        host.agent_up("w:2", &info).await; // the same agent, now in another pane
-        host.agent_down("w:1", "gone from herdr").await;
-        assert!(
-            !types(&host).contains(&"agent.down".to_string()),
-            "{:?}",
-            types(&host)
-        );
-        host.agent_down("w:2", "pane closed").await;
-        assert!(types(&host).contains(&"agent.down".to_string()));
-    }
-
-    /// #402: the agent left before the watch subscribed; the catch-up read finds the named pane
-    /// at its shell, which is no idle agent.
-    #[tokio::test]
-    async fn a_watch_that_finds_the_pane_at_its_shell_takes_the_agent_down() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, epoch) = host_on_fake(dir.path(), "idle").await;
-        *fake.left.lock().unwrap() = true;
-        // Bounded: without the fix the watch waits on its subscription forever.
-        tokio::time::timeout(Duration::from_secs(5), host.watch("w:1", epoch))
-            .await
-            .expect("the watch returns once it finds the pane at its shell")
-            .unwrap();
-        assert!(types(&host).contains(&"agent.down".to_string()));
-        assert!(
-            matches!(
-                host.panes.lock().unwrap().get("w:1"),
-                Some(Pane::Left { .. })
-            ),
-            "the shell stays known, with no agent running in it"
-        );
-    }
-
-    /// #201: herdr drops an agent's name when the agent restarts in its pane; the host used to
-    /// log the next one as the pane id (`agent:h/s/w:1`), a different agent with no record.
-    #[tokio::test]
-    async fn a_restart_in_the_pane_keeps_the_agents_name_and_logs_the_rule() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
-        host.agent_down("w:1", "agent left the pane").await;
-        let nameless = json!({ "agent": "claude", "agent_status": "idle" });
-        host.agent_up("w:1", &nameless).await;
-        assert!(
-            host.panes
-                .lock()
-                .unwrap()
-                .get("w:1")
-                .is_some_and(|l| l.agent() == "agent:h/s/a")
-        );
-        let renamed: Vec<_> = host
-            .replica
-            .lock()
-            .unwrap()
-            .all()
-            .unwrap()
-            .into_iter()
-            .filter_map(|e| match e.body {
-                Body::Known(Known::AgentRenamed(r)) => Some(r),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(renamed.len(), 1, "{renamed:?}");
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        let generation = host.client.state().await.unwrap().agents["agent:h/s/a"]
+            .session
+            .clone();
+        fake.set_active("ses_a", true);
+        host.inventory().await.unwrap();
         assert_eq!(
-            (renamed[0].agent.as_str(), renamed[0].rule.as_str()),
-            ("agent:h/s/a", "pane-name-memory")
+            host.client.state().await.unwrap().agents["agent:h/s/a"].state,
+            AgentState::Working
         );
-        // herdr gets its name back, so `herdr agent list` and the fleet agree
-        assert_eq!(*fake.renames.lock().unwrap(), [("w:1".into(), "a".into())]);
+        fake.delete_session("ses_a");
+        host.inventory().await.unwrap();
+        let hub = host.client.state().await.unwrap();
+        assert!(!hub.agents.contains_key("agent:h/s/a"));
+        assert_eq!(
+            hub.agents.last_session("agent:h/s/a"),
+            Some(generation.as_str())
+        );
+    }
+
+    /// A metadata change cannot end a different, newer incarnation.
+    #[tokio::test]
+    async fn foreign_metadata_does_not_down_a_newer_incarnation() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        fake.insert_session("ses_new", "a", "h", "s", "test");
+        let newer = host.presence(Known::AgentUp(AgentUp {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            kind: Some("build".into()),
+            state: AgentState::Idle,
+            pane: Some("ses_new".into()),
+        }));
+        let generation = newer.id.clone();
+        assert!(host.publish(newer).await);
+        fake.insert_session("ses_a", "b", "h", "s", "test");
+        host.adopt("ses_a").await;
+        let hub = host.client.state().await.unwrap();
+        assert_eq!(hub.agents["agent:h/s/a"].session, generation);
+        assert_eq!(hub.agents["agent:h/s/a"].pane.as_deref(), Some("ses_new"));
+        assert!(
+            !hub.agents.contains_key("agent:h/s/b"),
+            "metadata alone cannot establish a new presence"
+        );
+    }
+
+    /// Closing the previous V2 session cannot end its replacement.
+    #[tokio::test]
+    async fn closing_an_old_session_does_not_down_its_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        fake.insert_session("ses_new", "a", "h", "s", "test");
+        let up = host.presence(Known::AgentUp(AgentUp {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            kind: Some("build".into()),
+            state: AgentState::Idle,
+            pane: Some("ses_new".into()),
+        }));
+        let generation = up.id.clone();
+        assert!(host.publish(up).await);
+        fake.delete_session("ses_a");
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.client.state().await.unwrap().agents["agent:h/s/a"].session,
+            generation
+        );
+        fake.delete_session("ses_new");
+        host.inventory().await.unwrap();
+        assert!(
+            !host
+                .client
+                .state()
+                .await
+                .unwrap()
+                .agents
+                .contains_key("agent:h/s/a")
+        );
+    }
+
+    /// Metadata preserves the registered identity across local recovery.
+    #[tokio::test]
+    async fn readopting_a_registered_session_keeps_its_metadata_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        let before = host.client.state().await.unwrap().agents["agent:h/s/a"]
+            .session
+            .clone();
+        host.panes.lock().unwrap().remove("ses_a");
+        host.adopt("ses_a").await;
+        let local = host.panes.read().running("ses_a").cloned().unwrap();
+        assert_eq!(local.agent, "agent:h/s/a");
+        assert_eq!(local.session, before);
+        assert_eq!(
+            fake.oc
+                .get("ses_a")
+                .await
+                .unwrap()
+                .unwrap()
+                .fleet
+                .unwrap()
+                .name,
+            "a"
+        );
+        assert_eq!(
+            host.client.state().await.unwrap().agents["agent:h/s/a"].session,
+            before
+        );
     }
 
     #[tokio::test]
-    async fn a_closed_pane_forgets_its_name_and_an_unnamed_pane_never_had_one() {
+    async fn deleted_and_unmanaged_sessions_cannot_claim_a_name() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
-        host.agent_down("w:1", "pane closed").await;
-        let nameless = json!({ "agent": "claude", "agent_status": "idle" });
-        host.agent_up("w:1", &nameless).await;
-        host.agent_up("w:9", &nameless).await;
-        let panes = host.panes.lock().unwrap();
-        assert_eq!(panes["w:1"].agent(), "agent:h/s/w:1");
-        assert_eq!(panes["w:9"].agent(), "agent:h/s/w:9");
-        assert!(fake.renames.lock().unwrap().is_empty());
-        assert!(!types(&host).contains(&"agent.renamed".to_string()));
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        fake.delete_session("ses_a");
+        host.inventory().await.unwrap();
+        fake.insert_unmanaged("ses_unmanaged");
+        host.adopt("ses_unmanaged").await;
+        let hub = host.client.state().await.unwrap();
+        assert!(!hub.agents.contains_key("agent:h/s/a"));
+        assert!(host.panes.read().running("ses_unmanaged").is_none());
     }
-
-    /// herdr 0.9.5's `agent.list` entry for a claude it restored after a restart: running, with
-    /// its session, and no `name` (#404). Verbatim but for the paths, titles and ids.
-    const RESTORED: &str = r#"{"agent":"claude","agent_session":{"agent":"claude","kind":"id","source":"herdr:claude","value":"00000000-0000-4000-8000-000000000404"},"agent_status":"idle","cwd":"…","focused":false,"foreground_cwd":"…","pane_id":"w:7","revision":3,"state_change_seq":12,"tab_id":"w:t7","terminal_id":"term_0","terminal_title":"…","terminal_title_stripped":"…","workspace_id":"w"}"#;
-    /// The same pane back at its shell: no `agent` key, the last session kept (herdr 0.9.5).
-    const RESTORED_AT_SHELL: &str = r#"{"agent_session":{"agent":"claude","kind":"id","source":"herdr:claude","value":"00000000-0000-4000-8000-000000000404"},"agent_status":"unknown","cwd":"…","focused":false,"foreground_cwd":"…","interactive_ready":true,"pane_id":"w:7","revision":0,"state_change_seq":5,"tab_id":"w:t7","terminal_id":"term_0","terminal_title":"…","terminal_title_stripped":"…","workspace_id":"w"}"#;
-    /// herdr 0.9.5's `agent.get` for a named pane back at its shell, verbatim from #402.
-    const AT_SHELL_402: &str = r#"{"agent":{"agent_status":"idle","cwd":"…","focused":false,"foreground_cwd":"…","name":"coordinator","pane_id":"w51:p1","revision":9,"terminal_title":"…","workspace_id":"w51"},"type":"agent_info"}"#;
 
     fn role_of(agent: &str, level: Level, lead: Option<&str>) -> Event {
         Envelope::new(
@@ -10332,6 +9042,7 @@ pub(crate) mod tests {
             },
             "p",
             Known::AgentRole(AgentRole {
+                model_role: None,
                 agent: agent.into(),
                 level: Some(level),
                 lead: lead.map(str::to_string),
@@ -10341,118 +9052,43 @@ pub(crate) mod tests {
         .into_event()
     }
 
-    fn told(host: &Host) -> Vec<(String, String)> {
-        host.replica
-            .lock()
-            .unwrap()
-            .all()
-            .unwrap()
-            .into_iter()
-            .filter_map(|e| match e.body {
-                Body::Known(Known::MsgSent(m)) if m.text.contains("at its shell") => {
-                    Some((m.to, m.text))
-                }
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// `c` ran in `w:5` with the session of `RESTORED`, then herdr went away with it.
-    async fn known_and_down(host: &Arc<Host>, name: &str) {
-        let mut info: Value = serde_json::from_str(RESTORED).unwrap();
-        info["name"] = json!(name);
-        host.agent_up("w:5", &info).await;
-        host.agent_down("w:5", "gone from herdr").await;
-    }
-
-    /// #535: a shell report that could not be written is owed, though nothing says "was up" then.
+    /// Re-adopting a registered session retains its coordinator role.
     #[tokio::test]
-    async fn an_unwritten_shell_report_is_told_by_the_next_inventory_once() {
+    async fn a_readopted_session_keeps_its_coordinator_role() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
-        let shell: Value = serde_json::from_str(RESTORED_AT_SHELL).unwrap();
-        known_and_down(&host, "w").await;
-        break_writes(dir.path(), true);
-        host.at_shell("w:7", &shell, &HashSet::from(["agent:h/s/w".into()]))
-            .await;
-        assert!(told(&host).is_empty());
-        break_writes(dir.path(), false);
-        host.at_shell("w:7", &shell, &HashSet::new()).await;
-        host.at_shell("w:7", &shell, &HashSet::new()).await;
-        assert_eq!(told(&host).len(), 1);
-    }
-
-    /// #404: herdr restores a claude in its pane with its session but without its name. The pane
-    /// is that agent again: renamed in herdr, up under its name, and its role holds.
-    #[tokio::test]
-    async fn a_restored_pane_running_a_known_session_is_re_adopted_and_keeps_its_role() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
-        let c = "agent:h/s/c";
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&role_of(c, Level::RootCoordinator, None))
-            .unwrap();
-        known_and_down(&host, "c").await;
-        assert_eq!(host.view().unwrap().state.coordinator(), None);
-        host.agent_up("w:7", &serde_json::from_str(RESTORED).unwrap())
-            .await;
-        assert_eq!(host.panes.lock().unwrap()["w:7"].agent(), c);
-        assert!(
-            fake.renames
-                .lock()
-                .unwrap()
-                .contains(&("w:7".into(), "c".into()))
-        );
-        let rules: Vec<_> = host
-            .replica
-            .lock()
-            .unwrap()
-            .all()
-            .unwrap()
-            .into_iter()
-            .filter_map(|e| match e.body {
-                Body::Known(Known::AgentRenamed(r)) => Some((r.agent, r.from, r.rule)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            rules,
-            [(c.into(), Some("agent:h/s/w:7".into()), "session".into())]
-        );
-        assert_eq!(host.view().unwrap().state.coordinator(), Some(c));
+        let (host, _fake, _) = host_on_oc_hub(dir.path()).await;
+        let root = "agent:h/s/a";
+        assert!(host.publish(coordinator_role(root)).await);
+        let generation = host.client.state().await.unwrap().agents[root]
+            .session
+            .clone();
+        host.panes.lock().unwrap().remove("ses_a");
+        host.adopt("ses_a").await;
+        let hub = host.client.state().await.unwrap();
+        assert_eq!(hub.coordinator(), Some(root));
+        assert_eq!(hub.agents[root].session, generation);
+        assert_eq!(host.panes.read().running("ses_a").unwrap().agent, root);
     }
 
     #[tokio::test]
-    async fn a_session_is_remembered_across_a_host_restart_and_never_matches_a_live_agent() {
+    async fn restart_does_not_adopt_an_unregistered_same_name_session() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
-        let mut info: Value = serde_json::from_str(RESTORED).unwrap();
-        info["name"] = json!("c");
-        host.agent_up("w:5", &info).await;
-        // `c` is still up in w:5: a second pane on its session is not `c`
-        host.agent_up("w:7", &serde_json::from_str(RESTORED).unwrap())
-            .await;
-        assert_eq!(host.panes.lock().unwrap()["w:7"].agent(), "agent:h/s/w:7");
-        // what the next host start reads
-        let s = load_sessions(dir.path());
-        assert_eq!(
-            s.get("agent:h/s/c").map(|s| s.id.as_str()),
-            Some("00000000-0000-4000-8000-000000000404")
-        );
-    }
-
-    /// `name` up in `pane` with the session of `RESTORED`.
-    async fn known_up(host: &Arc<Host>, name: &str, pane: &str) {
-        let mut info: Value = serde_json::from_str(RESTORED).unwrap();
-        info["name"] = json!(name);
-        host.agent_up(pane, &info).await;
-    }
-
-    /// The fixture's agent `a`, still running in `w:1`, as `agent.list` lists it.
-    fn a_listed() -> Value {
-        json!({ "name": "a", "agent": "claude", "agent_status": "working", "pane_id": "w:1" })
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        let generation = host.client.state().await.unwrap().agents["agent:h/s/a"]
+            .session
+            .clone();
+        fake.insert_session("ses_other", "a", "h", "s", "test");
+        let host = Arc::try_unwrap(host).ok().unwrap();
+        let restarted = Arc::new(Host::new(
+            host.cfg,
+            host.client,
+            host.replica.into_inner().unwrap(),
+        ));
+        restarted.inventory().await.unwrap();
+        let hub = restarted.client.state().await.unwrap();
+        assert_eq!(hub.agents["agent:h/s/a"].pane.as_deref(), Some("ses_a"));
+        assert_eq!(hub.agents["agent:h/s/a"].session, generation);
+        assert!(restarted.panes.read().running("ses_other").is_none());
     }
 
     /// A repo `co` with a commit also on `origin/main`, and a linked worktree `wt` at it on
@@ -10486,346 +9122,285 @@ pub(crate) mod tests {
         (co, wt)
     }
 
-    /// herdr restarted under a running host: `c` was up in `w:5`, its pane came back as `w:7` at
-    /// its shell. Its lead hears once, with the command that resumes it; nothing is started and
-    /// the bare shell is no agent.
+    /// A new host process re-adopts the hub's registered V2 session.
     #[tokio::test]
-    async fn a_known_agent_back_at_its_shell_is_reported_once_to_its_lead() {
+    async fn a_new_host_readopts_the_registered_session() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&role_of(
-                "agent:h/s/c",
-                Level::Implementer,
-                Some("agent:h/s/lead"),
-            ))
-            .unwrap();
-        known_up(&host, "c", "w:5").await;
-        let before = host.key_of("agent:h/s/c");
-        *fake.list.lock().unwrap() =
-            vec![a_listed(), serde_json::from_str(RESTORED_AT_SHELL).unwrap()];
-        host.inventory().await.unwrap();
-        host.inventory().await.unwrap();
-        let got = told(&host);
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(got[0].0, "agent:h/s/lead");
-        assert!(
-            got[0].1.contains(
-                "herdr pane run w:7 'claude --resume 00000000-0000-4000-8000-000000000404'"
-            ),
-            "{}",
-            got[0].1
+        let (host, _fake, _) = host_on_oc_hub(dir.path()).await;
+        let generation = host.client.state().await.unwrap().agents["agent:h/s/a"]
+            .session
+            .clone();
+        let host = Arc::try_unwrap(host).ok().unwrap();
+        let restarted = Arc::new(Host::new(
+            host.cfg,
+            host.client,
+            host.replica.into_inner().unwrap(),
+        ));
+        restarted.inventory().await.unwrap();
+        assert_eq!(
+            restarted.panes.read().running("ses_a").unwrap().session,
+            generation
         );
-        assert!(
-            !host.key_of("agent:h/s/c").same(&before),
-            "an attempt at the old program is over"
-        );
-        // The program ended, so the fold starts its tells' rings over.
-        let log = std::fs::read_to_string(dir.path().join("spool.jsonl")).unwrap();
-        assert!(log.contains("\"agent.cleared\""), "{log}");
-        // the fake panics on any other call, a `pane.run` included
-        assert!(
-            !fake
-                .prompts
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|p| p.contains("--resume")),
-            "nothing is started"
-        );
-        let panes = host.panes.lock().unwrap();
-        assert!(!panes.contains_key("w:5"));
-        assert!(
-            matches!(panes.get("w:7"), Some(Pane::AtShell { reported: true, .. })),
-            "the shell stays known after its report: {:?}",
-            panes.keys().collect::<Vec<_>>()
+        assert_eq!(
+            restarted.client.state().await.unwrap().agents["agent:h/s/a"].session,
+            generation
         );
     }
 
-    /// An agent the hub already had down (it left its pane on purpose) is not reported.
-    #[tokio::test]
-    async fn an_agent_already_down_is_not_reported_at_its_shell() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
-        known_and_down(&host, "c").await;
-        *fake.list.lock().unwrap() =
-            vec![a_listed(), serde_json::from_str(RESTORED_AT_SHELL).unwrap()];
-        host.inventory().await.unwrap();
-        assert!(told(&host).is_empty(), "{:?}", told(&host));
-    }
-
-    /// The coordinator back at its shell (#402's reply: named, no agent, no session) is told to
-    /// every domain lead that is up, and does not hold the role from a bare shell.
-    #[tokio::test]
-    async fn the_coordinator_back_at_its_shell_is_reported_to_every_up_domain_lead() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
-        for e in [
-            role_of("agent:h/s/coordinator", Level::RootCoordinator, None),
-            role_of("agent:h/s/a", Level::DomainLead, None),
-            role_of("agent:h/s/gone", Level::DomainLead, None),
-        ] {
-            host.replica.lock().unwrap().append(&e).unwrap();
-        }
-        known_up(&host, "coordinator", "w51:p1").await;
-        let got: Value = serde_json::from_str(AT_SHELL_402).unwrap();
-        *fake.list.lock().unwrap() = vec![a_listed(), got["agent"].clone()];
-        host.inventory().await.unwrap();
-        let got = told(&host);
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(got[0].0, "agent:h/s/a");
-        assert!(
-            got[0].1.contains("herdr pane run w51:p1 'claude --resume "),
-            "{}",
-            got[0].1
-        );
-        assert_eq!(host.view().unwrap().state.coordinator(), None);
-    }
-
-    /// The #404 case end to end: a new host process on the same data dir re-adopts the pane.
-    #[tokio::test]
-    async fn a_new_host_on_the_same_data_dir_re_adopts_the_restored_pane() {
-        let dir = tempfile::tempdir().unwrap();
-        {
-            let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
-            known_and_down(&host, "c").await;
-        }
-        std::fs::remove_file(dir.path().join("herdr.sock")).unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
-        host.agent_up("w:7", &serde_json::from_str(RESTORED).unwrap())
-            .await;
-        assert_eq!(host.panes.lock().unwrap()["w:7"].agent(), "agent:h/s/c");
-        assert!(
-            fake.renames
-                .lock()
-                .unwrap()
-                .contains(&("w:7".into(), "c".into()))
-        );
-    }
-
-    /// With no domain lead up yet, the coordinator's report stays owed; a later inventory with
-    /// one up makes it, once.
-    #[tokio::test]
-    async fn the_coordinators_report_waits_for_a_domain_lead_to_be_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
-        for e in [
-            role_of("agent:h/s/coordinator", Level::RootCoordinator, None),
-            role_of("agent:h/s/dl", Level::DomainLead, None),
-        ] {
-            host.replica.lock().unwrap().append(&e).unwrap();
-        }
-        known_up(&host, "coordinator", "w:5").await;
-        let shell: Value = serde_json::from_str(RESTORED_AT_SHELL).unwrap();
-        *fake.list.lock().unwrap() = vec![shell.clone()];
-        host.inventory().await.unwrap();
-        assert!(told(&host).is_empty(), "no domain lead is up");
-        let lead =
-            json!({ "name": "dl", "agent": "claude", "agent_status": "idle", "pane_id": "w:8" });
-        *fake.list.lock().unwrap() = vec![shell, lead];
-        host.inventory().await.unwrap();
-        host.inventory().await.unwrap();
-        let got = told(&host);
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(got[0].0, "agent:h/s/dl");
-    }
-
-    /// A spawned worker at its shell is reported to its spawn's lead; an agent with no spawn
-    /// and no role to the coordinator.
-    #[tokio::test]
-    async fn a_spawned_worker_at_its_shell_is_reported_to_its_spawns_lead() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
-        let req: SpawnRequested = serde_json::from_value(json!({
-            "name": "w", "agent": "agent:h/s/w", "host": "h", "session": "s", "repo": "owner/repo",
-            "branch": "b", "profile": "p", "brief": "x", "why": "t", "lead": "agent:h/s/lead"
-        }))
-        .unwrap();
-        let ask = Envelope::new(
-            Actor {
-                kind: ActorKind::Agent,
-                id: "agent:h/s/coord".into(),
-            },
-            "p",
-            Known::SpawnRequested(Box::new(req)),
-        );
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&ask.into_event())
-            .unwrap();
-        let shell: Value = serde_json::from_str(RESTORED_AT_SHELL).unwrap();
-        known_and_down(&host, "w").await;
-        host.at_shell("w:7", &shell, &HashSet::from(["agent:h/s/w".into()]))
-            .await;
-        assert_eq!(told(&host)[0].0, "agent:h/s/lead");
-        known_and_down(&host, "x").await; // the same session, now x's
-        host.at_shell("w:9", &shell, &HashSet::from(["agent:h/s/x".into()]))
-            .await;
-        assert_eq!(told(&host)[1].0, COORDINATOR);
-    }
-
-    /// #535: an inventory's `agent.list` is a snapshot of when herdr was asked. An adoption
+    /// #535: an inventory's `agent.list` is a snapshot of when inventory began. An adoption
     /// that lands while that answer is in flight is newer than the snapshot: reconciliation
     /// must not remove it or publish its down.
     #[tokio::test]
-    async fn a_stale_inventory_does_not_take_down_a_just_adopted_agent() {
+    async fn a_stale_inventory_does_not_take_down_a_new_generation() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
-        *fake.list.lock().unwrap() = Vec::new();
-        *fake.list_delay.lock().unwrap() = 150;
-        let h = host.clone();
-        let inventory = tokio::spawn(async move { h.inventory().await });
-        for _ in 0..100 {
-            if *fake.list_calls.lock().unwrap() > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert_eq!(
-            *fake.list_calls.lock().unwrap(),
-            1,
-            "the inventory did not ask herdr"
-        );
-        let adopted = json!({ "name": "b", "agent": "claude", "agent_status": "idle" });
-        host.adopted("w:1", &adopted).await;
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        fake.hide_session("ses_a");
+        let barrier = fake.pause_next_list();
+        let inventory = tokio::spawn({
+            let host = host.clone();
+            async move { host.inventory().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), barrier.captured())
+            .await
+            .unwrap();
+        fake.insert_session("ses_new", "a", "h", "s", "test");
+        let up = host.presence(Known::AgentUp(AgentUp {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            kind: Some("build".into()),
+            state: AgentState::Idle,
+            pane: Some("ses_new".into()),
+        }));
+        let generation = up.id.clone();
+        assert!(host.publish(up).await);
+        fake.delete_session("ses_a");
+        barrier.release();
         inventory.await.unwrap().unwrap();
-        let agent = host
-            .panes
-            .lock()
-            .unwrap()
-            .get("w:1")
-            .map(|l| l.agent().to_string());
-        assert_eq!(agent.as_deref(), Some("agent:h/s/b"));
-        let downs_b = host
-            .replica
-            .lock()
-            .unwrap()
-            .all()
-            .unwrap()
-            .into_iter()
-            .filter_map(|e| match e.body {
-                Body::Known(Known::AgentDown(d)) if d.agent == "agent:h/s/b" => Some(d.reason),
-                _ => None,
-            })
-            .count();
-        assert_eq!(downs_b, 0, "the stale list downed the adoption");
-    }
-
-    /// #535: two panes under one name. Closing the one the hub holds the agent in passes its
-    /// session to the other, so the other's close still ends the agent.
-    #[tokio::test]
-    async fn a_same_name_pane_takes_over_the_session_and_can_end_the_agent() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
-        host.agent_up("w:2", &info).await;
-        let up = |host: &Host| {
-            let view = host.view().unwrap();
-            view.state.agents.contains_key("agent:h/s/a")
-        };
-        host.agent_down("w:2", "pane closed").await;
-        assert!(up(&host), "w:1 still runs it");
-        host.agent_down("w:1", "pane closed").await;
-        assert!(!up(&host), "the last pane's close ends it");
-    }
-
-    /// #535: a pane that closes while `agent.list` is in flight stays closed.
-    #[tokio::test]
-    async fn a_stale_inventory_does_not_bring_back_a_closed_pane() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
-        let row =
-            json!({ "name": "a", "agent": "claude", "agent_status": "idle", "pane_id": "w:1" });
-        *fake.list.lock().unwrap() = vec![row];
-        *fake.list_delay.lock().unwrap() = 150;
-        let h = host.clone();
-        let inventory = tokio::spawn(async move { h.inventory().await });
-        for _ in 0..100 {
-            if *fake.list_calls.lock().unwrap() > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        host.agent_down("w:1", "pane closed").await;
-        inventory.await.unwrap().unwrap();
-        assert!(!host.panes.lock().unwrap().contains_key("w:1"));
-        let view = host.view().unwrap();
-        assert!(!view.state.agents.contains_key("agent:h/s/a"));
-    }
-
-    /// #535: closing the pane that does not hold the session must not push its stale one on
-    /// the pane that does.
-    #[tokio::test]
-    async fn closing_the_older_same_name_pane_leaves_the_newer_session_able_to_end() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
-        host.agent_up("w:2", &info).await;
-        host.agent_down("w:1", "pane closed").await;
-        host.agent_down("w:2", "pane closed").await;
-        let view = host.view().unwrap();
-        assert!(!view.state.agents.contains_key("agent:h/s/a"));
-    }
-
-    #[tokio::test]
-    async fn an_adopted_pane_is_up_under_its_new_name_and_the_old_record_goes_down() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
-        let info = json!({ "name": "b", "agent": "claude", "agent_status": "idle" });
-        host.adopted("w:1", &info).await;
-        assert_eq!(host.panes.lock().unwrap()["w:1"].agent(), "agent:h/s/b");
-        let downs: Vec<_> = host
-            .replica
-            .lock()
-            .unwrap()
-            .all()
-            .unwrap()
-            .into_iter()
-            .filter_map(|e| match e.body {
-                Body::Known(Known::AgentDown(d)) => Some((d.agent, d.reason)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            downs,
-            [("agent:h/s/a".to_string(), Some("adopted as b".to_string()))]
+        let hub = host.client.state().await.unwrap();
+        assert_eq!(hub.agents["agent:h/s/a"].session, generation);
+        assert_eq!(hub.agents["agent:h/s/a"].pane.as_deref(), Some("ses_new"));
+        assert!(
+            !host
+                .client
+                .all_events()
+                .await
+                .unwrap()
+                .iter()
+                .any(|e| matches!(&e.body, Body::Known(Known::AgentDown(d))
+                if d.agent == "agent:h/s/a" && d.session.as_deref() == Some(generation.as_str())))
         );
     }
 
+    /// Same-name sessions never inherit one another's generations.
     #[tokio::test]
-    async fn adopting_a_pane_with_no_agent_in_it_registers_nothing() {
+    async fn a_same_name_session_does_not_take_over_the_new_generation() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
-        host.adopted("w:9", &json!({ "name": "b", "agent_status": "idle" }))
-            .await;
-        assert!(!host.panes.lock().unwrap().contains_key("w:9"));
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        let old = host.client.state().await.unwrap().agents["agent:h/s/a"]
+            .session
+            .clone();
+        fake.insert_session("ses_new", "a", "h", "s", "test");
+        let up = host.presence(Known::AgentUp(AgentUp {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            kind: Some("build".into()),
+            state: AgentState::Idle,
+            pane: Some("ses_new".into()),
+        }));
+        let generation = up.id.clone();
+        assert_ne!(old, generation);
+        assert!(host.publish(up).await);
+        host.inventory().await.unwrap();
+        fake.delete_session("ses_new");
+        host.inventory().await.unwrap();
+        assert!(
+            !host
+                .client
+                .state()
+                .await
+                .unwrap()
+                .agents
+                .contains_key("agent:h/s/a"),
+            "an older same-name session must not take over"
+        );
+        let events = host.client.all_events().await.unwrap();
+        assert_eq!(events.iter().filter(|e| matches!(&e.body,
+            Body::Known(Known::AgentDown(d))
+                if d.agent == "agent:h/s/a" && d.session.as_deref() == Some(generation.as_str())
+        )).count(), 1, "only the deleted generation is ended");
+    }
+
+    /// A session deleted while the list is in flight stays deleted.
+    #[tokio::test]
+    async fn a_stale_inventory_does_not_bring_back_a_deleted_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        let barrier = fake.pause_next_list();
+        let inventory = tokio::spawn({
+            let host = host.clone();
+            async move { host.inventory().await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), barrier.captured())
+            .await
+            .unwrap();
+        fake.delete_session("ses_a");
+        host.agent_down("ses_a", "OpenCode session deleted").await;
+        assert!(
+            !host
+                .client
+                .state()
+                .await
+                .unwrap()
+                .agents
+                .contains_key("agent:h/s/a")
+        );
+        barrier.release();
+        inventory.await.unwrap().unwrap();
+        assert!(host.panes.read().running("ses_a").is_none());
+        assert!(
+            !host
+                .client
+                .state()
+                .await
+                .unwrap()
+                .agents
+                .contains_key("agent:h/s/a"),
+            "a stale list must not resurrect a closed generation"
+        );
+    }
+
+    /// Closing the old session cannot prevent the current generation from ending.
+    #[tokio::test]
+    async fn closing_the_older_session_leaves_the_newer_able_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        fake.insert_session("ses_new", "a", "h", "s", "test");
+        let up = host.presence(Known::AgentUp(AgentUp {
+            agent: "agent:h/s/a".into(),
+            host: "h".into(),
+            kind: Some("build".into()),
+            state: AgentState::Idle,
+            pane: Some("ses_new".into()),
+        }));
+        let generation = up.id.clone();
+        assert!(host.publish(up).await);
+        host.inventory().await.unwrap();
+        let replacement_key = host.key_of("agent:h/s/a");
+        fake.delete_session("ses_a");
+        host.inventory().await.unwrap();
+        assert_eq!(
+            host.client.state().await.unwrap().agents["agent:h/s/a"].session,
+            generation
+        );
+        assert!(
+            host.key_of("agent:h/s/a").same(&replacement_key),
+            "ending the old session must not invalidate the replacement's delivery key"
+        );
+        fake.delete_session("ses_new");
+        host.inventory().await.unwrap();
+        assert!(
+            !host
+                .client
+                .state()
+                .await
+                .unwrap()
+                .agents
+                .contains_key("agent:h/s/a")
+        );
     }
 
     #[tokio::test]
-    async fn a_closed_pane_takes_its_agents_scratch_dir_and_a_left_one_does_not() {
+    async fn changed_metadata_cannot_reassign_a_registered_session() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        let old = host.client.state().await.unwrap().agents["agent:h/s/a"]
+            .session
+            .clone();
+        fake.insert_session("ses_a", "b", "h", "s", "test");
+        host.adopt("ses_a").await;
+        let hub = host.client.state().await.unwrap();
+        assert_eq!(
+            hub.agents["agent:h/s/a"].session, old,
+            "metadata changes cannot impersonate or end the registered generation"
+        );
+        assert!(
+            !hub.agents.contains_key("agent:h/s/b"),
+            "unproved metadata is not a spawn"
+        );
+        assert!(!host.client.all_events().await.unwrap().iter().any(
+            |e| matches!(&e.body, Body::Known(Known::AgentDown(d)) if d.agent == "agent:h/s/a")
+        ));
+    }
+
+    #[tokio::test]
+    async fn adopting_unmanaged_or_missing_sessions_registers_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        fake.insert_unmanaged("ses_unmanaged");
+        host.adopt("ses_unmanaged").await;
+        host.adopt("ses_missing").await;
+        assert!(host.panes.read().running("ses_unmanaged").is_none());
+        assert_eq!(host.client.state().await.unwrap().agents.len(), 1);
+        assert!(!host.client.all_events().await.unwrap().iter().any(|e|
+            matches!(&e.body, Body::Known(Known::AgentUp(up)) if up.pane.as_deref() == Some("ses_unmanaged"))));
+    }
+
+    #[tokio::test]
+    async fn scratch_cleanup_requires_confirmed_session_absence() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
         let scratch = crate::tmpdir::dir("agent:h/s/a").unwrap();
         std::fs::create_dir_all(&scratch).unwrap();
         std::fs::write(scratch.join("x"), "x").unwrap();
-        host.agent_down("w:1", "agent left the pane").await;
-        assert!(scratch.exists(), "a live shell may still use it");
-        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
-        host.agent_up("w:1", &info).await;
-        host.agent_down("w:1", "pane closed").await;
-        assert!(!scratch.exists());
+        fake.hide_session("ses_a");
+        fake.fail_get(true);
+        host.inventory().await.unwrap();
+        assert!(
+            scratch.exists(),
+            "unknown session state cannot authorize cleanup"
+        );
+        fake.fail_get(false);
+        fake.delete_session("ses_a");
+        host.inventory().await.unwrap();
+        assert!(
+            !host
+                .client
+                .state()
+                .await
+                .unwrap()
+                .agents
+                .contains_key("agent:h/s/a")
+        );
+        assert!(!scratch.exists(), "hub-confirmed down permits cleanup");
+    }
+
+    #[tokio::test]
+    async fn spooled_down_does_not_authorize_scratch_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_oc(dir.path()).await;
+        let scratch = crate::tmpdir::dir("agent:h/s/a").unwrap();
+        std::fs::create_dir_all(&scratch).unwrap();
+        std::fs::write(scratch.join("unconfirmed"), "keep").unwrap();
+        let before = host.key_of("agent:h/s/a");
+        host.agent_down("ses_a", "pane closed").await;
+        assert!(
+            scratch.join("unconfirmed").exists(),
+            "a down only on the spool does not authorize deleting scratch"
+        );
+        assert!(
+            host.key_of("agent:h/s/a").same(&before),
+            "an unconfirmed down cannot invalidate a possibly newer incarnation"
+        );
+        crate::tmpdir::remove(&scratch).unwrap();
     }
 
     #[tokio::test]
     async fn relayed_tells_to_a_busy_coordinator_are_rung_as_one_digest() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        fake.set_active("ses_a", true);
         let root = "agent:h/s/a";
-        let role = coordinator_role(root).into_event();
-        host.replica.lock().unwrap().append(&role).unwrap();
+        assert!(host.publish(coordinator_role(root)).await);
         let now = chrono::Utc::now();
         let mut ids = Vec::new();
         for (n, text) in ["first", "second", "third", "fourth", "fifth"]
@@ -10838,16 +9413,19 @@ pub(crate) mod tests {
                 now - chrono::Duration::seconds(134 - n as i64),
             );
             ids.push(tell.id.clone());
-            host.replica.lock().unwrap().append(&tell).unwrap();
+            let tell: Envelope<Known> =
+                serde_json::from_value(serde_json::to_value(tell).unwrap()).unwrap();
+            assert!(host.publish(tell).await);
         }
         tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
-        assert!(
-            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
-            "the digest was rung"
-        );
+        assert!(until(|| fake.enqueues() > 0).await, "the digest was rung");
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let prompts = fake.prompts.lock().unwrap().clone();
+        let prompts: Vec<String> = fake
+            .inbox("ses_a")
+            .iter()
+            .map(|item| item["payload"]["text"].as_str().unwrap().to_owned())
+            .collect();
         assert_eq!(prompts.len(), 1, "{prompts:?}");
         assert!(prompts[0].contains("TELL-DIGEST digest:"), "{prompts:?}");
         for (text, id) in ["first", "second", "third", "fourth", "fifth"]
@@ -10858,10 +9436,9 @@ pub(crate) mod tests {
             assert!(prompts[0].contains(id), "{prompts:?}");
         }
         let digests: Vec<MsgSent> = host
-            .replica
-            .lock()
-            .unwrap()
-            .all()
+            .client
+            .all_events()
+            .await
             .unwrap()
             .into_iter()
             .filter_map(|e| match e.body {
@@ -10898,92 +9475,59 @@ pub(crate) mod tests {
             "[coordinator]\nrotate_at_tokens = 150000\n",
         )
         .unwrap();
-        let (host, _fake, _) =
-            fake_host_cfg(dir.path(), "working", "claude", ("> ", true), Some(cfgdir)).await;
+        let (host, fake, _) = host_on_oc_cfg(dir.path(), Some(cfgdir)).await;
         let root = "agent:h/s/a";
         host.replica
             .lock()
             .unwrap()
             .append(&coordinator_role(root).into_event())
             .unwrap();
-        crate::rotate::store_context(
-            dir.path(),
-            root,
-            &json!({
-                "session_id": "sess-1",
-                "context_window": { "current_usage": { "cache_read_input_tokens": 149000 } }
-            }),
-        );
-        let mut warned = false;
-        host.rotate_once(&mut warned).await;
-        assert!(rotate_nudges(&host).is_empty(), "under the threshold");
-        crate::rotate::store_context(
-            dir.path(),
-            root,
-            &json!({
-                "session_id": "sess-1",
-                "context_window": { "current_usage": { "cache_read_input_tokens": 151000 } }
-            }),
-        );
-        host.rotate_once(&mut warned).await;
-        let nudges = rotate_nudges(&host);
-        assert_eq!(nudges.len(), 1, "{nudges:?}");
-        assert_eq!(nudges[0].to, root);
-        host.rotate_once(&mut warned).await;
+        fake.set_context_usage("ses_a", json!({"sessionID": "ses_a", "compactionCount": 0, "throughSeq": 0, "window": {"measured": 149000}}));
+        host.rotate_once(&mut false).await;
+        assert!(rotate_nudges(&host).is_empty(), "under threshold");
+        fake.set_context_usage("ses_a", json!({"sessionID": "ses_a", "compactionCount": 0, "throughSeq": 0, "window": {"measured": 151000}}));
+        host.rotate_once(&mut false).await;
+        assert_eq!(rotate_nudges(&host).len(), 1);
+        assert_eq!(rotate_nudges(&host)[0].to, root);
+        host.rotate_once(&mut false).await;
         assert_eq!(
             rotate_nudges(&host).len(),
             1,
-            "the same session is not nudged twice"
+            "same generation is not nudged twice"
         );
-        // The rotation: the old session leaves the pane, the fresh one comes up under the name.
-        let by_host = |body| {
-            Envelope::new(
-                Actor {
-                    kind: ActorKind::Host,
-                    id: "host:h".into(),
-                },
-                "p",
-                body,
-            )
-            .into_event()
-        };
-        for e in [
-            by_host(Known::AgentDown(crate::event::AgentDown {
-                agent: root.into(),
-                reason: Some("agent left the pane".into()),
-                session: None,
-            })),
-            by_host(Known::AgentUp(crate::event::AgentUp {
-                agent: root.into(),
-                host: "h".into(),
-                kind: Some("claude".into()),
-                state: AgentState::Working,
-                pane: Some("w:1".into()),
-            })),
-            coordinator_role(root).into_event(),
-        ] {
-            host.replica.lock().unwrap().append(&e).unwrap();
-        }
-        crate::rotate::store_context(
-            dir.path(),
-            root,
-            &json!({
-                "session_id": "sess-2",
-                "context_window": { "current_usage": { "cache_read_input_tokens": 152000 } }
-            }),
-        );
-        host.rotate_once(&mut warned).await;
+
+        let old_generation = host
+            .view()
+            .unwrap()
+            .state
+            .session_of(root)
+            .unwrap()
+            .to_string();
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&down_of(root, &old_generation).into_event())
+            .unwrap();
+        fake.insert_session("ses_new", "a", "h", "s", "test");
+        let up = host.presence(Known::AgentUp(AgentUp {
+            agent: root.into(),
+            host: "h".into(),
+            kind: Some("build".into()),
+            state: AgentState::Idle,
+            pane: Some("ses_new".into()),
+        }));
+        assert!(host.publish(up).await);
+        fake.set_context_usage("ses_new", json!({"sessionID": "ses_new", "compactionCount": 0, "throughSeq": 0, "window": {"measured": 152000}}));
+        host.rotate_once(&mut false).await;
         assert_eq!(
             rotate_nudges(&host).len(),
             2,
-            "the rotated session may trigger anew"
+            "new generation uses its own usage"
         );
     }
 
-    /// #414: a session that rotated on its own, never nudged, leaves its snapshot over the
-    /// threshold behind; the host must not nudge the fresh session from it.
     #[tokio::test]
-    async fn a_rotated_session_is_never_nudged_from_its_leftover_snapshot() {
+    async fn unavailable_or_stale_session_usage_never_nudges_the_coordinator() {
         let dir = tempfile::tempdir().unwrap();
         let cfgdir = dir.path().join("cfg");
         std::fs::create_dir_all(&cfgdir).unwrap();
@@ -10992,187 +9536,38 @@ pub(crate) mod tests {
             "[coordinator]\nrotate_at_tokens = 150000\n",
         )
         .unwrap();
-        let (host, _fake, _) =
-            fake_host_cfg(dir.path(), "working", "claude", ("> ", true), Some(cfgdir)).await;
+        let (host, fake, _) = host_on_oc_cfg(dir.path(), Some(cfgdir)).await;
         let root = "agent:h/s/a";
         host.replica
             .lock()
             .unwrap()
             .append(&coordinator_role(root).into_event())
             .unwrap();
-        let at = |session: &str, pct: f64| {
-            crate::rotate::store_context(
-                dir.path(),
-                root,
-                &json!({
-                    "session_id": session,
-                    "context_window": { "current_usage": { "cache_read_input_tokens": (pct * 2000.0) as u64 } }
-                }),
-            )
-        };
-        at("sess-old", 85.0);
-        crate::rotate::retire_session(dir.path(), root);
-        let mut warned = false;
-        host.rotate_once(&mut warned).await;
+        fake.set_context_usage("ses_old", json!({"sessionID": "ses_old", "compactionCount": 0, "throughSeq": 0, "window": {"measured": 190000}}));
+        host.rotate_once(&mut false).await;
         assert!(
             rotate_nudges(&host).is_empty(),
-            "the rotated session's snapshot"
+            "another session's usage is not evidence"
         );
-        at("sess-new", 76.0);
-        host.rotate_once(&mut warned).await;
-        assert_eq!(
-            rotate_nudges(&host).len(),
-            1,
-            "the fresh session may trigger"
-        );
-    }
-
-    /// A nudge belongs to the incarnation it named. When a fresh coordinator is already up,
-    /// the host moves the stale local nudge through `NewIncarnation` before it ever acts on it.
-    #[tokio::test]
-    async fn a_new_incarnation_resets_a_stale_rotation_nudge() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfgdir = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfgdir).unwrap();
-        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
-        let (host, _fake, _) = fake_host_cfg(
-            dir.path(),
-            "working",
-            "claude",
-            ("> ", true),
-            Some(cfgdir.clone()),
-        )
-        .await;
-        let root = "agent:h/s/a";
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&coordinator_role(root).into_event())
-            .unwrap();
-        crate::rotate::update_rotation(
-            &cfgdir,
-            &crate::rotate::RotationEvent::Nudge {
-                session: "the-old-incarnation".into(),
-                at: Utc::now(),
-                why: "context".into(),
-            },
-        )
-        .await
-        .unwrap();
+        fake.set_context_usage("ses_a", json!({"sessionID": "ses_old", "compactionCount": 0, "throughSeq": 0, "window": {"measured": 151000}}));
         host.rotate_once(&mut false).await;
-        assert_eq!(
-            crate::rotate::read_rotation(&cfgdir).await.unwrap(),
-            crate::rotate::Rotation::Idle { last_attempt: 0 }
+        assert!(
+            rotate_nudges(&host).is_empty(),
+            "mismatched session identity is rejected"
         );
+        fake.set_context_usage("ses_a", json!({"sessionID": "ses_a", "compactionCount": 0, "throughSeq": 0, "window": {"measured": 151000}}));
+        fake.fail_status(true);
+        host.rotate_once(&mut false).await;
+        assert!(
+            rotate_nudges(&host).is_empty(),
+            "unknown status is not idle proof"
+        );
+        fake.fail_status(false);
+        host.rotate_once(&mut false).await;
+        assert_eq!(rotate_nudges(&host).len(), 1);
     }
 
-    /// The rotation file is machine-local. A coordinator now up on another host is not the new
-    /// incarnation of this machine's nudge or swap, however new its fleet session is.
-    #[tokio::test]
-    async fn a_remote_coordinator_never_completes_this_machines_rotation_file() {
-        for rotating in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let cfgdir = dir.path().join("cfg");
-            std::fs::create_dir_all(&cfgdir).unwrap();
-            std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
-            let (host, _fake, _) = fake_host_cfg(
-                dir.path(),
-                "working",
-                "claude",
-                ("> ", true),
-                Some(cfgdir.clone()),
-            )
-            .await;
-            let remote = "agent:remote/s/coordinator";
-            host.replica
-                .lock()
-                .unwrap()
-                .append(
-                    &Envelope::new(
-                        Actor {
-                            kind: ActorKind::Host,
-                            id: "host:remote".into(),
-                        },
-                        "p",
-                        Known::AgentUp(crate::event::AgentUp {
-                            agent: remote.into(),
-                            host: "remote".into(),
-                            kind: Some("claude".into()),
-                            state: crate::event::AgentState::Idle,
-                            pane: Some("w:1".into()),
-                        }),
-                    )
-                    .into_event(),
-                )
-                .unwrap();
-            host.replica
-                .lock()
-                .unwrap()
-                .append(&coordinator_role(remote).into_event())
-                .unwrap();
-            let old = "the-old-local-incarnation";
-            if rotating {
-                let pid = std::process::id();
-                crate::rotate::update_rotation(
-                    &cfgdir,
-                    &crate::rotate::RotationEvent::Start {
-                        session: old.into(),
-                        attempt: 1,
-                        agent: "agent:h/s/a".into(),
-                        pid,
-                        pid_started: crate::rotate::process_started(pid),
-                        started: Utc::now(),
-                        handover: "handover".into(),
-                        pane: "w:1".into(),
-                    },
-                )
-                .await
-                .unwrap();
-                for step in [
-                    crate::rotate::Step::ExitSent {
-                        dialog_answered: false,
-                    },
-                    crate::rotate::Step::OldGone,
-                ] {
-                    crate::rotate::update_rotation(
-                        &cfgdir,
-                        &crate::rotate::RotationEvent::Step {
-                            attempt: 1,
-                            session: old.into(),
-                            step,
-                        },
-                    )
-                    .await
-                    .unwrap();
-                }
-            } else {
-                crate::rotate::update_rotation(
-                    &cfgdir,
-                    &crate::rotate::RotationEvent::Nudge {
-                        session: old.into(),
-                        at: Utc::now(),
-                        why: "context".into(),
-                    },
-                )
-                .await
-                .unwrap();
-            }
-            host.rotate_once(&mut false).await;
-            let file = crate::rotate::read_rotation(&cfgdir).await.unwrap();
-            assert!(
-                matches!(
-                    file,
-                    crate::rotate::Rotation::Nudged { .. } if !rotating
-                ) || matches!(
-                    file,
-                    crate::rotate::Rotation::Rotating { .. } if rotating
-                ),
-                "the remote incarnation changed the local file: {file:?}"
-            );
-        }
-    }
-
-    /// The host's `agent.down` of `agent`'s session `session`: the old incarnation left.
+    /// The host's down event for a specific generation, never a newer replacement.
     fn down_of(agent: &str, session: &str) -> Envelope<Known> {
         Envelope::new(
             Actor {
@@ -11182,721 +9577,184 @@ pub(crate) mod tests {
             "p",
             Known::AgentDown(crate::event::AgentDown {
                 agent: agent.into(),
-                reason: Some("agent left the pane".into()),
+                reason: Some("OpenCode session archived".into()),
                 session: Some(session.into()),
             }),
         )
     }
 
-    /// The recovery that proves a dead finish child did its work: a fresh local incarnation
-    /// after `OldGone` completes the attempt instead of publishing a false failure.
     #[tokio::test]
-    async fn a_local_new_incarnation_completes_a_dead_childs_rotation() {
+    async fn v2_finish_recovery_stays_pending_when_opencode_is_unavailable() {
         let dir = tempfile::tempdir().unwrap();
         let cfgdir = dir.path().join("cfg");
         std::fs::create_dir_all(&cfgdir).unwrap();
-        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
-        let (host, _fake, _) = fake_host_cfg(
-            dir.path(),
-            "working",
-            "claude",
-            ("> ", true),
-            Some(cfgdir.clone()),
+        std::fs::write(
+            cfgdir.join("fleet.toml"),
+            "brief = \"b.md\"\n[profiles.p]\nkind = \"claude\"\n[[rules]]\nprofile = \"p\"\n",
         )
-        .await;
+        .unwrap();
+        let (mut host, fake, _) = host_on_oc_cfg(dir.path(), Some(cfgdir.clone())).await;
+        Arc::get_mut(&mut host)
+            .unwrap()
+            .cfg
+            .checkouts
+            .insert("org/repo".into(), dir.path().into());
         let root = "agent:h/s/a";
         host.replica
             .lock()
             .unwrap()
             .append(&coordinator_role(root).into_event())
             .unwrap();
-        let old_session = host
+        connect_seeded_hub(&mut host, dir.path()).await;
+        let generation = host
             .view()
             .unwrap()
             .state
             .session_of(root)
             .unwrap()
             .to_string();
-        crate::rotate::update_rotation(
-            &cfgdir,
-            &crate::rotate::RotationEvent::Start {
-                session: old_session.clone(),
-                attempt: 1,
-                agent: root.into(),
-                pid: 4242,
-                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
-                started: Utc::now(),
-                handover: "handover".into(),
-                pane: "w:1".into(),
-            },
-        )
-        .await
+        let spawn: crate::event::SpawnRequested = serde_json::from_value(json!({
+            "name":"a", "agent":root, "host":"h", "session":"s", "repo":"org/repo",
+            "branch":"main", "profile":"p", "brief":"initial", "why":"test"
+        }))
         .unwrap();
-        for step in [
-            crate::rotate::Step::ExitSent {
-                dialog_answered: false,
-            },
-            crate::rotate::Step::OldGone,
-        ] {
-            crate::rotate::update_rotation(
-                &cfgdir,
-                &crate::rotate::RotationEvent::Step {
-                    attempt: 1,
-                    session: old_session.clone(),
-                    step,
-                },
-            )
-            .await
-            .unwrap();
+        assert!(crate::spawn::host_profile(dir.path(), Some(&cfgdir), &spawn).is_ok());
+        let job = crate::rotate::RotationJob {
+            attempt: 1,
+            agent: root.into(),
+            host: "h".into(),
+            server: "s".into(),
+            old_session: "ses_a".into(),
+            old_generation: generation.clone(),
+            project: "p".into(),
+            spawn,
+            brief: "continue".into(),
+            completed: false,
+        };
+        crate::rotate::queue_job(&cfgdir, &job).await.unwrap();
+        fake.fail_get(true);
+        for _ in 0..2 {
+            host.rotate_once(&mut false).await;
         }
-        let up = Envelope::new(
+        let saved = crate::rotate::read_job(&cfgdir).unwrap().unwrap();
+        assert!(
+            !saved.completed,
+            "unknown session state is never completion proof"
+        );
+        assert_eq!(saved.old_generation, generation);
+        assert_eq!(
+            fake.enqueues(),
+            0,
+            "no replacement input while the old session is unknown"
+        );
+        assert!(
+            !host
+                .replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .any(|event| matches!(&event.body, Body::Known(Known::RotateFailed(_)))),
+            "an unavailable server is not a failed rotation"
+        );
+        fake.fail_get(false);
+        assert!(
+            !fake.oc.get("ses_a").await.unwrap().unwrap().archived,
+            "old coordinator stays available"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_rotation_failure_is_republished_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfgdir = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfgdir).unwrap();
+        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
+        let (host, _, _) = host_on_oc_cfg(dir.path(), Some(cfgdir.clone())).await;
+        let root = "agent:h/s/a";
+        host.replica
+            .lock()
+            .unwrap()
+            .append(&coordinator_role(root).into_event())
+            .unwrap();
+        let session = host
+            .view()
+            .unwrap()
+            .state
+            .session_of(root)
+            .unwrap()
+            .to_string();
+        std::fs::write(
+            crate::rotate::rotation_path(&cfgdir),
+            serde_json::to_vec(&json!({
+                "state":"failed", "attempt":1, "session":session,
+                "reason":"input was not written", "at_shell":false, "at":Utc::now()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let started = Envelope::new(
             Actor {
-                kind: ActorKind::Host,
-                id: "host:h".into(),
+                kind: ActorKind::Agent,
+                id: root.into(),
             },
             "p",
-            Known::AgentUp(crate::event::AgentUp {
+            Known::RotateStarted(crate::event::RotateStarted {
                 agent: root.into(),
-                host: "h".into(),
-                kind: Some("claude".into()),
-                state: crate::event::AgentState::Idle,
-                pane: Some("w:1".into()),
+                session: session.clone(),
+                attempt: 1,
             }),
-        )
-        .into_event();
-        let new_session = up.id.clone();
-        // No `agent.down` of the old session first: a lost down must not wedge the rotation.
-        host.replica.lock().unwrap().append(&up).unwrap();
-        std::fs::write(crate::rotate::rotating_path(&cfgdir), "handover").unwrap();
-        host.rotate_once(&mut false).await;
-        assert!(
-            matches!(
-                crate::rotate::read_rotation(&cfgdir).await.unwrap(),
-                crate::rotate::Rotation::Done {
-                    attempt: 1,
-                    new_session: Some(got),
-                    ..
-                } if got == new_session
-            ),
-            "the local incarnation completes the rotation"
         );
-        assert!(
-            !crate::rotate::rotating_path(&cfgdir).exists()
-                && cfgdir.join("coordinator-handover.md.used").exists(),
-            "the dead child's handover is marked used"
-        );
-        assert!(
-            !host
-                .replica
-                .lock()
-                .unwrap()
-                .all()
-                .unwrap()
-                .iter()
-                .any(|e| matches!(&e.body, Body::Known(Known::RotateFailed(_)))),
-            "no false rotate.failed"
-        );
-    }
-
-    /// `OldGone` is proof the agent now in the pane is not the session being rotated away. A
-    /// dead child whose replacement herdr already sees is a success even before that agent's
-    /// `agent.up` has folded into the fleet replica.
-    #[tokio::test]
-    async fn a_dead_childs_agent_in_the_pane_completes_without_waiting_for_fleet_up() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfgdir = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfgdir).unwrap();
-        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
-        let (host, _fake, _) = fake_host_cfg(
-            dir.path(),
-            "working",
-            "claude",
-            ("> ", true),
-            Some(cfgdir.clone()),
-        )
-        .await;
-        let root = "agent:h/s/a";
         host.replica
             .lock()
             .unwrap()
-            .append(&coordinator_role(root).into_event())
-            .unwrap();
-        let old_session = host
-            .view()
-            .unwrap()
-            .state
-            .session_of(root)
-            .unwrap()
-            .to_string();
-        crate::rotate::update_rotation(
-            &cfgdir,
-            &crate::rotate::RotationEvent::Start {
-                session: old_session.clone(),
-                attempt: 1,
-                agent: root.into(),
-                pid: 4242,
-                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
-                started: Utc::now(),
-                handover: "handover".into(),
-                pane: "w:1".into(),
-            },
-        )
-        .await
-        .unwrap();
-        for step in [
-            crate::rotate::Step::ExitSent {
-                dialog_answered: false,
-            },
-            crate::rotate::Step::OldGone,
-        ] {
-            crate::rotate::update_rotation(
-                &cfgdir,
-                &crate::rotate::RotationEvent::Step {
-                    attempt: 1,
-                    session: old_session.clone(),
-                    step,
-                },
-            )
-            .await
-            .unwrap();
-        }
-        std::fs::write(crate::rotate::rotating_path(&cfgdir), "handover").unwrap();
-        host.rotate_once(&mut false).await;
-        assert!(
-            matches!(
-                crate::rotate::read_rotation(&cfgdir).await.unwrap(),
-                crate::rotate::Rotation::Done {
-                    attempt: 1,
-                    new_session: None,
-                    ..
-                }
-            ),
-            "herdr's agent in the pane is the success proof"
-        );
-        assert!(
-            !crate::rotate::rotating_path(&cfgdir).exists()
-                && cfgdir.join("coordinator-handover.md.used").exists(),
-            "the dead child's handover is marked used"
-        );
-        assert!(
-            !host
-                .replica
-                .lock()
-                .unwrap()
-                .all()
-                .unwrap()
-                .iter()
-                .any(|e| matches!(&e.body, Body::Known(Known::RotateFailed(_)))),
-            "no false rotate.failed"
-        );
-    }
-
-    /// A dead finish child is not a silent lock: the host fails the attempt through the file,
-    /// puts the session-and-attempt failure on the fleet record, and tells the coordinator.
-    #[tokio::test]
-    async fn a_dead_finish_child_is_recovered_and_reported() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfgdir = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfgdir).unwrap();
-        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
-        let (host, _fake, _) = fake_host_cfg(
-            dir.path(),
-            "working",
-            "claude",
-            ("> ", true),
-            Some(cfgdir.clone()),
-        )
-        .await;
-        let root = "agent:h/s/a";
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&coordinator_role(root).into_event())
-            .unwrap();
-        let session = host
-            .view()
-            .unwrap()
-            .state
-            .session_of(root)
-            .unwrap()
-            .to_string();
-        crate::rotate::update_rotation(
-            &cfgdir,
-            &crate::rotate::RotationEvent::Start {
-                session: session.clone(),
-                attempt: 1,
-                agent: root.into(),
-                pid: 4242,
-                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
-                started: Utc::now(),
-                handover: "handover".into(),
-                pane: "w:1".into(),
-            },
-        )
-        .await
-        .unwrap();
-        host.replica
-            .lock()
-            .unwrap()
-            .append(
-                &Envelope::new(
-                    Actor {
-                        kind: ActorKind::Agent,
-                        id: root.into(),
-                    },
-                    "p",
-                    Known::RotateStarted(crate::event::RotateStarted {
-                        agent: root.into(),
-                        session: session.clone(),
-                        attempt: 1,
-                    }),
-                )
-                .into_event(),
-            )
+            .append(&started.into_event())
             .unwrap();
         host.rotate_once(&mut false).await;
-        assert!(matches!(
-            crate::rotate::read_rotation(&cfgdir).await.unwrap(),
-            crate::rotate::Rotation::Failed { attempt: 1, .. }
-        ));
+        host.rotate_once(&mut false).await;
         let events = host.replica.lock().unwrap().all().unwrap();
-        let failed = events.iter().find_map(|e| match &e.body {
-            Body::Known(Known::RotateFailed(f)) => Some(f),
-            _ => None,
-        });
-        let failed = failed.expect("rotate.failed is on the record");
-        assert_eq!(failed.agent, root);
-        assert_eq!(failed.session.as_deref(), Some(session.as_str()));
-        assert_eq!(failed.attempt, Some(1));
-        assert_eq!(failed.at_shell, Some(false));
-        assert!(
-            events.iter().any(|e| matches!(
-                &e.body,
-                Body::Known(Known::MsgSent(m))
-                    if m.kind == "BLOCKED" && m.text.contains("attempt 1") && m.to == COORDINATOR
-            )),
-            "the coordinator is told"
-        );
-        assert!(
-            matches!(
-                crate::state::State::fold(&events).rotations[root],
-                crate::state::Rotation::Failed { attempt: 1, .. }
-            ),
-            "the host-written failure folds"
-        );
-    }
-
-    /// The file failed an attempt whose `rotate.failed` never reached the record (refused,
-    /// lost, or a crash between the write and the report): the record still says `Rotating`
-    /// and would drop every later rotation fact. The host says the failure again, once.
-    #[tokio::test]
-    async fn a_failure_the_record_never_heard_is_published_again_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfgdir = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfgdir).unwrap();
-        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
-        let (host, _fake, _) = fake_host_cfg(
-            dir.path(),
-            "working",
-            "claude",
-            ("> ", true),
-            Some(cfgdir.clone()),
-        )
-        .await;
-        let root = "agent:h/s/a";
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&coordinator_role(root).into_event())
-            .unwrap();
-        let session = host
-            .view()
-            .unwrap()
-            .state
-            .session_of(root)
-            .unwrap()
-            .to_string();
-        crate::rotate::update_rotation(
-            &cfgdir,
-            &crate::rotate::RotationEvent::Start {
-                session: session.clone(),
-                attempt: 1,
-                agent: root.into(),
-                pid: std::process::id(),
-                pid_started: crate::rotate::process_started(std::process::id()),
-                started: Utc::now(),
-                handover: "handover".into(),
-                pane: "w:1".into(),
-            },
-        )
-        .await
-        .unwrap();
-        crate::rotate::fail_rotation(
-            &cfgdir,
-            1,
-            &session,
-            "the prompt did not write".into(),
-            false,
-        )
-        .await
-        .unwrap();
-        host.replica
-            .lock()
-            .unwrap()
-            .append(
-                &Envelope::new(
-                    Actor {
-                        kind: ActorKind::Agent,
-                        id: root.into(),
-                    },
-                    "p",
-                    Known::RotateStarted(crate::event::RotateStarted {
-                        agent: root.into(),
-                        session: session.clone(),
-                        attempt: 1,
-                    }),
-                )
-                .into_event(),
-            )
-            .unwrap();
-        let failures = |host: &Host| {
-            host.replica
-                .lock()
-                .unwrap()
-                .all()
-                .unwrap()
+        assert_eq!(
+            events
                 .iter()
                 .filter(|e| matches!(&e.body, Body::Known(Known::RotateFailed(_))))
-                .count()
-        };
-        host.rotate_once(&mut false).await;
-        assert_eq!(failures(&host), 1, "the lost failure is published again");
-        let events = host.replica.lock().unwrap().all().unwrap();
-        assert!(
-            matches!(
-                crate::state::State::fold(&events).rotations[root],
-                crate::state::Rotation::Failed { attempt: 1, .. }
-            ),
-            "the record now knows the failure"
+                .count(),
+            1
         );
-        host.rotate_once(&mut false).await;
-        assert_eq!(
-            failures(&host),
-            1,
-            "once the record knows, it is not said again"
-        );
-        let tells = host
-            .replica
-            .lock()
-            .unwrap()
-            .all()
-            .unwrap()
-            .iter()
-            .filter(|e| {
-                matches!(&e.body, Body::Known(Known::MsgSent(m))
-                if m.kind == "BLOCKED" && m.reference == "coordinator-rotate")
-            })
-            .count();
-        assert_eq!(
-            tells, 1,
-            "the coordinator is told once with the republished failure"
-        );
+        assert!(matches!(
+            crate::state::State::fold(&events).rotations[root],
+            crate::state::Rotation::Failed { attempt: 1, .. }
+        ));
+        assert_eq!(events.iter().filter(|e| matches!(&e.body, Body::Known(Known::MsgSent(m)) if m.kind == "BLOCKED" && m.reference == "coordinator-rotate")).count(), 1);
     }
 
-    /// The swap's step is the witness of how far a dead finish child got. Past the old
-    /// session's exit with the pane unreadable, the new session may be starting in it:
-    /// the host waits for the new incarnation instead of punishing a success. At a proved
-    /// shell the seat is empty and the failure is real.
-    #[tokio::test]
-    async fn a_dead_finish_past_the_exit_is_failed_only_at_a_shell() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfgdir = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfgdir).unwrap();
-        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
-        let (host, fake, _) = fake_host_cfg(
-            dir.path(),
-            "working",
-            "claude",
-            ("> ", true),
-            Some(cfgdir.clone()),
-        )
-        .await;
-        *fake.blind.lock().unwrap() = true;
-        let root = "agent:h/s/a";
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&coordinator_role(root).into_event())
-            .unwrap();
-        let session = host
-            .view()
-            .unwrap()
-            .state
-            .session_of(root)
-            .unwrap()
-            .to_string();
-        crate::rotate::update_rotation(
-            &cfgdir,
-            &crate::rotate::RotationEvent::Start {
-                session: session.clone(),
-                attempt: 1,
-                agent: root.into(),
-                pid: 4242,
-                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
-                started: Utc::now(),
-                handover: "handover".into(),
-                pane: "w:1".into(),
-            },
-        )
-        .await
-        .unwrap();
-        for step in [
-            crate::rotate::Step::ExitSent {
-                dialog_answered: false,
-            },
-            crate::rotate::Step::OldGone,
-            crate::rotate::Step::Starting { tries: 1 },
-        ] {
-            crate::rotate::update_rotation(
-                &cfgdir,
-                &crate::rotate::RotationEvent::Step {
-                    attempt: 1,
-                    session: session.clone(),
-                    step,
-                },
-            )
-            .await
-            .unwrap();
+    async fn host_on_oc_cfg(
+        dir: &Path,
+        cfg: Option<PathBuf>,
+    ) -> (Arc<Host>, crate::opencode_fake::FakeOc, u64) {
+        let (mut host, fake, epoch) = host_on_oc(dir).await;
+        Arc::get_mut(&mut host).unwrap().cfg.config_dir = cfg;
+        (host, fake, epoch)
+    }
+
+    /// Recovery must be acknowledged by the hub, not merely spooled locally.
+    async fn host_on_oc_hub(dir: &Path) -> (Arc<Host>, crate::opencode_fake::FakeOc, u64) {
+        let (mut host, fake, epoch) = host_on_oc(dir).await;
+        connect_seeded_hub(&mut host, dir).await;
+        (host, fake, epoch)
+    }
+
+    async fn connect_seeded_hub(host: &mut Arc<Host>, dir: &Path) {
+        let store = Store::open(&dir.join("hub.db")).unwrap();
+        for event in host.replica.lock().unwrap().all().unwrap() {
+            store.append(&event).unwrap();
         }
-        host.rotate_once(&mut false).await;
-        assert!(
-            matches!(
-                crate::rotate::read_rotation(&cfgdir).await.unwrap(),
-                crate::rotate::Rotation::Rotating { attempt: 1, .. }
-            ),
-            "the pane is busy past the exit: the new session may be starting, no failure yet"
-        );
-        assert!(
-            !host
-                .replica
-                .lock()
-                .unwrap()
-                .all()
-                .unwrap()
-                .iter()
-                .any(|e| matches!(&e.body, Body::Known(Known::RotateFailed(_)))),
-            "no rotate.failed for a rotation that may have succeeded"
-        );
-        *fake.left.lock().unwrap() = true;
-        *fake.blind.lock().unwrap() = false;
-        host.rotate_once(&mut false).await;
-        assert!(
-            matches!(
-                crate::rotate::read_rotation(&cfgdir).await.unwrap(),
-                crate::rotate::Rotation::Failed { attempt: 1, .. }
-            ),
-            "at a proved shell the seat is empty: the failure is real"
-        );
-        assert!(
-            host.replica
-                .lock()
-                .unwrap()
-                .all()
-                .unwrap()
-                .iter()
-                .any(|e| matches!(
-                    &e.body,
-                    Body::Known(Known::MsgSent(m))
-                        if m.kind == "BLOCKED"
-                            && m.to == COORDINATOR
-                            && m.text.contains("agent-fleet coordinator claude --pane w:1")
-                )),
-            "the coordinator copy carries the start command and waits for the next holder"
-        );
-    }
-
-    /// A dead finish child past the exit with an unreadable pane gets a bounded grace for
-    /// the new incarnation to appear. Past it the silence is a failed rotation recovery,
-    /// not a wedge.
-    #[tokio::test]
-    async fn a_dead_finish_unreadable_past_the_exit_is_failed_after_the_incarnation_grace() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfgdir = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfgdir).unwrap();
-        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
-        let (host, fake, _) = fake_host_cfg(
-            dir.path(),
-            "working",
-            "claude",
-            ("> ", true),
-            Some(cfgdir.clone()),
-        )
-        .await;
-        *fake.blind.lock().unwrap() = true;
-        let root = "agent:h/s/a";
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&coordinator_role(root).into_event())
-            .unwrap();
-        let session = host
-            .view()
-            .unwrap()
-            .state
-            .session_of(root)
-            .unwrap()
-            .to_string();
-        crate::rotate::update_rotation(
-            &cfgdir,
-            &crate::rotate::RotationEvent::Start {
-                session: session.clone(),
-                attempt: 1,
-                agent: root.into(),
-                pid: 4242,
-                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
-                started: Utc::now(),
-                handover: "handover".into(),
-                pane: "w:1".into(),
-            },
-        )
-        .await
-        .unwrap();
-        for step in [
-            crate::rotate::Step::ExitSent {
-                dialog_answered: false,
-            },
-            crate::rotate::Step::OldGone,
-            crate::rotate::Step::Starting { tries: 1 },
-        ] {
-            crate::rotate::update_rotation(
-                &cfgdir,
-                &crate::rotate::RotationEvent::Step {
-                    attempt: 1,
-                    session: session.clone(),
-                    step,
-                },
-            )
-            .await
-            .unwrap();
-        }
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .open(crate::rotate::rotation_path(&cfgdir))
-            .unwrap();
-        file.set_times(std::fs::FileTimes::new().set_modified(
-            std::time::SystemTime::now()
-                - crate::rotate::INCARNATION_GRACE
-                - Duration::from_secs(1),
-        ))
-        .unwrap();
-        host.rotate_once(&mut false).await;
-        assert!(
-            matches!(
-                crate::rotate::read_rotation(&cfgdir).await.unwrap(),
-                crate::rotate::Rotation::Failed { attempt: 1, .. }
-            ),
-            "past the grace a dead child is recovered even though the pane is unreadable"
-        );
-        assert!(
-            host.replica
-                .lock()
-                .unwrap()
-                .all()
-                .unwrap()
-                .iter()
-                .any(|e| matches!(&e.body, Body::Known(Known::RotateFailed(_)))),
-            "the recovery is on the fleet record"
-        );
-    }
-
-    /// Recovery reports the agent whose attempt died, not whoever holds the coordinator role
-    /// when the host notices. Even a role move in between does not lose the failure's fold:
-    /// the already accepted start is the proof that attempt was the coordinator's.
-    #[tokio::test]
-    async fn a_dead_finish_is_reported_for_the_rotating_agent_after_a_role_move() {
-        let dir = tempfile::tempdir().unwrap();
-        let cfgdir = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfgdir).unwrap();
-        std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
-        let (host, _fake, _) = fake_host_cfg(
-            dir.path(),
-            "working",
-            "claude",
-            ("> ", true),
-            Some(cfgdir.clone()),
-        )
-        .await;
-        let root = "agent:h/s/a";
-        let other = "agent:h/s/other";
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&coordinator_role(root).into_event())
-            .unwrap();
-        let session = host
-            .view()
-            .unwrap()
-            .state
-            .session_of(root)
-            .unwrap()
-            .to_string();
-        crate::rotate::update_rotation(
-            &cfgdir,
-            &crate::rotate::RotationEvent::Start {
-                session: session.clone(),
-                attempt: 1,
-                agent: root.into(),
-                pid: 4242,
-                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
-                started: Utc::now(),
-                handover: "handover".into(),
-                pane: "w:1".into(),
-            },
-        )
-        .await
-        .unwrap();
-        host.replica
-            .lock()
-            .unwrap()
-            .append(
-                &Envelope::new(
-                    Actor {
-                        kind: ActorKind::Agent,
-                        id: root.into(),
-                    },
-                    "p",
-                    Known::RotateStarted(crate::event::RotateStarted {
-                        agent: root.into(),
-                        session: session.clone(),
-                        attempt: 1,
-                    }),
-                )
-                .into_event(),
-            )
-            .unwrap();
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&coordinator_role(other).into_event())
-            .unwrap();
-        host.rotate_once(&mut false).await;
-        let events = host.replica.lock().unwrap().all().unwrap();
-        let failed = events.iter().find_map(|e| match &e.body {
-            Body::Known(Known::RotateFailed(f)) => Some(f),
-            _ => None,
-        });
-        let failed = failed.expect("rotate.failed is on the record");
-        assert_eq!(
-            failed.agent, root,
-            "the attempt's agent, not the new holder"
-        );
-        assert!(
-            matches!(
-                crate::state::State::fold(&events).rotations[root],
-                crate::state::Rotation::Failed { attempt: 1, .. }
-            ),
-            "the correct attribution also folds after the role move"
-        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = crate::hub::router(crate::hub::Hub::new(store).unwrap(), "t".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Arc::get_mut(host).unwrap().client =
+            Client::new(&base, "t".into(), dir.join("hub-spool.jsonl"));
     }
 
     /// The rotation file is the nudge authority: a nudge already recorded there holds even
@@ -11912,14 +9770,7 @@ pub(crate) mod tests {
             "[coordinator]\nrotate_at_tokens = 150000\n",
         )
         .unwrap();
-        let (host, _fake, _) = fake_host_cfg(
-            dir.path(),
-            "working",
-            "claude",
-            ("> ", true),
-            Some(cfgdir.clone()),
-        )
-        .await;
+        let (host, fake, _) = host_on_oc_cfg(dir.path(), Some(cfgdir.clone())).await;
         let root = "agent:h/s/a";
         host.replica
             .lock()
@@ -11933,12 +9784,11 @@ pub(crate) mod tests {
             .session_of(root)
             .unwrap()
             .to_string();
-        crate::rotate::store_context(
-            dir.path(),
-            root,
-            &json!({
-                "session_id": session.clone(),
-                "context_window": { "current_usage": { "cache_read_input_tokens": 190000 } }
+        fake.set_context_usage(
+            "ses_a",
+            json!({
+                "sessionID": "ses_a", "throughSeq": 0, "compactionCount": 0,
+                "window": { "measured": 190000 }
             }),
         );
         crate::rotate::update_rotation(
@@ -11957,59 +9807,30 @@ pub(crate) mod tests {
             "the file's nudged state holds even without a folded rotate.nudged"
         );
 
-        crate::rotate::update_rotation(
-            &cfgdir,
-            &crate::rotate::RotationEvent::Start {
-                session: session.clone(),
-                attempt: 1,
-                agent: root.into(),
-                pid: 1,
-                pid_started: None,
-                started: Utc::now(),
-                handover: "handover".into(),
-                pane: "w:1".into(),
-            },
+        // A failed rotation written by a previous version must still gate V2 nudges.
+        std::fs::write(
+            crate::rotate::rotation_path(&cfgdir),
+            serde_json::to_vec(&json!({
+                "state":"failed", "attempt":1, "session":session,
+                "reason":"the old session stayed", "at_shell":false,
+                "at":Utc::now() - chrono::Duration::minutes(1)
+            }))
+            .unwrap(),
         )
-        .await
         .unwrap();
-        crate::rotate::update_rotation(
-            &cfgdir,
-            &crate::rotate::RotationEvent::Fail {
-                attempt: 1,
-                session: session.clone(),
-                reason: "the old session stayed".into(),
-                at_shell: false,
-                at: Utc::now() - chrono::Duration::minutes(1),
-            },
-        )
-        .await
-        .unwrap();
-        crate::rotate::retire_session(dir.path(), root);
         host.rotate_once(&mut false).await;
         assert!(
             rotate_nudges(&host).is_empty(),
             "the file's failed state holds the same session back until a compaction or 6 h"
         );
-        host.replica
-            .lock()
-            .unwrap()
-            .append(
-                &Envelope::new(
-                    Actor {
-                        kind: ActorKind::Agent,
-                        id: root.into(),
-                    },
-                    "p",
-                    Known::AgentSignal(AgentSignal {
-                        agent: root.into(),
-                        program: "claude".into(),
-                        signal: "compacting".into(),
-                        detail: None,
-                    }),
-                )
-                .into_event(),
-            )
-            .unwrap();
+        fake.push_compaction("ses_a", 0, "auto");
+        fake.set_context_usage(
+            "ses_a",
+            json!({
+                "sessionID": "ses_a", "throughSeq": 0, "compactionCount": 1,
+                "window": { "measured": 190000 }
+            }),
+        );
         host.rotate_once(&mut false).await;
         assert_eq!(
             rotate_nudges(&host).len(),
@@ -12029,14 +9850,7 @@ pub(crate) mod tests {
             "[coordinator]\nrotate_at_tokens = 150000\n",
         )
         .unwrap();
-        let (host, _fake, _) = fake_host_cfg(
-            dir.path(),
-            "working",
-            "claude",
-            ("> ", true),
-            Some(cfgdir.clone()),
-        )
-        .await;
+        let (host, fake, _) = host_on_oc_cfg(dir.path(), Some(cfgdir.clone())).await;
         let root = "agent:h/s/a";
         host.replica
             .lock()
@@ -12050,67 +9864,48 @@ pub(crate) mod tests {
             .session_of(root)
             .unwrap()
             .to_string();
-        crate::rotate::store_context(
-            dir.path(),
-            root,
-            &json!({
-                "session_id": session,
-                "context_window": { "current_usage": { "cache_read_input_tokens": 190000 } }
+        fake.set_context_usage(
+            "ses_a",
+            json!({
+                "sessionID": "ses_a", "throughSeq": 0, "compactionCount": 0,
+                "window": { "measured": 190000 }
             }),
         );
-        let pid = std::process::id();
-        let start = crate::rotate::RotationEvent::Start {
-            session: session.clone(),
-            attempt: 1,
-            agent: root.into(),
-            pid,
-            pid_started: crate::rotate::process_started(pid),
-            started: Utc::now(),
-            handover: "handover".into(),
-            pane: "w:1".into(),
-        };
-        crate::rotate::update_rotation(&cfgdir, &start)
-            .await
-            .unwrap();
+        // Legacy in-flight rotation records must remain a conservative gate.
+        std::fs::write(
+            crate::rotate::rotation_path(&cfgdir),
+            serde_json::to_vec(&json!({
+                "state":"rotating", "attempt":1, "session":session, "agent":root,
+                "pid":1, "pid_started":null, "started":Utc::now(),
+                "step":{"step":"waiting_rest"}, "handover":"handover", "pane":"ses_a"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         host.rotate_once(&mut false).await;
         assert!(rotate_nudges(&host).is_empty(), "a rotation is in flight");
-        for step in [
-            crate::rotate::Step::ExitSent {
-                dialog_answered: false,
-            },
-            crate::rotate::Step::OldGone,
-        ] {
-            crate::rotate::update_rotation(
-                &cfgdir,
-                &crate::rotate::RotationEvent::Step {
-                    attempt: 1,
-                    session: session.clone(),
-                    step,
-                },
-            )
-            .await
-            .unwrap();
-        }
-        crate::rotate::update_rotation(
-            &cfgdir,
-            &crate::rotate::RotationEvent::Finish {
-                attempt: 1,
-                session: session.clone(),
-                new_session: Some("sess-2".into()),
-            },
+        std::fs::write(
+            crate::rotate::rotation_path(&cfgdir),
+            serde_json::to_vec(&json!({
+                "state":"done", "attempt":1, "session":session, "new_session":"ses_new"
+            }))
+            .unwrap(),
         )
-        .await
         .unwrap();
         host.replica
             .lock()
             .unwrap()
             .append(&down_of(root, &session).into_event())
             .unwrap();
-        host.agent_up(
-            "w:1",
-            &json!({ "name": "a", "agent": "claude", "agent_status": "working" }),
-        )
-        .await;
+        fake.insert_session("ses_new", "a", "h", "s", "test");
+        let up = host.presence(Known::AgentUp(AgentUp {
+            agent: root.into(),
+            host: "h".into(),
+            kind: Some("build".into()),
+            state: AgentState::Working,
+            pane: Some("ses_new".into()),
+        }));
+        assert!(host.publish(up).await);
         let fresh = host
             .view()
             .unwrap()
@@ -12118,12 +9913,12 @@ pub(crate) mod tests {
             .session_of(root)
             .unwrap()
             .to_string();
-        crate::rotate::store_context(
-            dir.path(),
-            root,
-            &json!({
-                "session_id": fresh,
-                "context_window": { "current_usage": { "cache_read_input_tokens": 190000 } }
+        assert_ne!(fresh, session, "replacement has a fresh generation");
+        fake.set_context_usage(
+            "ses_new",
+            json!({
+                "sessionID": "ses_new", "throughSeq": 0, "compactionCount": 0,
+                "window": { "measured": 190000 }
             }),
         );
         host.rotate_once(&mut false).await;
@@ -12140,20 +9935,18 @@ pub(crate) mod tests {
         let cfgdir = dir.path().join("cfg");
         std::fs::create_dir_all(&cfgdir).unwrap();
         std::fs::write(cfgdir.join("fleet.toml"), "").unwrap();
-        let (host, _fake, _) =
-            fake_host_cfg(dir.path(), "working", "claude", ("> ", true), Some(cfgdir)).await;
+        let (host, fake, _) = host_on_oc_cfg(dir.path(), Some(cfgdir)).await;
         let root = "agent:h/s/a";
         host.replica
             .lock()
             .unwrap()
             .append(&coordinator_role(root).into_event())
             .unwrap();
-        crate::rotate::store_context(
-            dir.path(),
-            root,
-            &json!({
-                "session_id": "sess-1",
-                "context_window": { "current_usage": { "cache_read_input_tokens": 190000 } }
+        fake.set_context_usage(
+            "ses_a",
+            json!({
+                "sessionID":"ses_a", "throughSeq":0, "compactionCount":0,
+                "window":{"measured":190000}
             }),
         );
         host.rotate_once(&mut false).await;
@@ -12166,7 +9959,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_ready_relay_flushes_the_coordinator_digest_inside_the_window() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.set_active("ses_a", true);
         let root = "agent:h/s/a";
         let role = coordinator_role(root).into_event();
         host.replica.lock().unwrap().append(&role).unwrap();
@@ -12178,10 +9972,14 @@ pub(crate) mod tests {
         tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
         assert!(
-            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            until(|| fake.enqueues() > 0).await,
             "READY flushed the digest"
         );
-        let prompts = fake.prompts.lock().unwrap().clone();
+        let prompts: Vec<String> = fake
+            .inbox("ses_a")
+            .iter()
+            .map(|m| m["payload"]["text"].as_str().unwrap().to_string())
+            .collect();
         assert_eq!(prompts.len(), 1, "{prompts:?}");
         assert!(prompts[0].contains("TELL-DIGEST digest:"), "{prompts:?}");
         assert!(
@@ -12193,7 +9991,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_forced_relay_to_a_busy_coordinator_is_rung_at_once_not_digested() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, fake, _) = fake_host(dir.path(), "working", "claude", ("> ", true)).await;
+        let (host, fake, _) = host_on_oc(dir.path()).await;
+        fake.set_active("ses_a", true);
         let root = "agent:h/s/a";
         let role = coordinator_role(root).into_event();
         host.replica.lock().unwrap().append(&role).unwrap();
@@ -12207,11 +10006,15 @@ pub(crate) mod tests {
         tokio::spawn(host.clone().delivery_loop());
         host.wake.notify_one();
         assert!(
-            until(|| !fake.prompts.lock().unwrap().is_empty()).await,
+            until(|| fake.enqueues() > 0).await,
             "the forced tell was rung"
         );
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let prompts = fake.prompts.lock().unwrap().clone();
+        let prompts: Vec<String> = fake
+            .inbox("ses_a")
+            .iter()
+            .map(|m| m["payload"]["text"].as_str().unwrap().to_string())
+            .collect();
         assert_eq!(prompts.len(), 1, "{prompts:?}");
         assert!(
             prompts[0].contains("DONE owner/repo#1: done [forced past"),
@@ -12263,7 +10066,8 @@ pub(crate) mod tests {
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            oc: crate::opencode::Oc::new("http://127.0.0.1:1", "test", "s"),
+
             replica: replica.clone(),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -12345,7 +10149,8 @@ profile = "work"
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            oc: crate::opencode::Oc::new("http://127.0.0.1:1", "test", "s"),
+
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -12391,7 +10196,8 @@ profile = "work"
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            oc: crate::opencode::Oc::new("http://127.0.0.1:1", "test", "s"),
+
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -12449,7 +10255,8 @@ profile = "work"
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            oc: crate::opencode::Oc::new("http://127.0.0.1:1", "test", "s"),
+
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -12564,7 +10371,8 @@ profile = "work"
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            oc: crate::opencode::Oc::new("http://127.0.0.1:1", "test", "s"),
+
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -12600,7 +10408,8 @@ profile = "work"
         let cfg = Config {
             host: "h".into(),
             session: "s".into(),
-            herdr_socket: dir.path().join("none.sock"),
+            oc: crate::opencode::Oc::new("http://127.0.0.1:1", "test", "s"),
+
             replica: dir.path().join("replica.db"),
             data_dir: dir.path().to_path_buf(),
             repos: Vec::new(),
@@ -12707,7 +10516,7 @@ profile = "work"
         std::os::unix::fs::symlink(&repo, &link).unwrap();
         let w = WorktreeState {
             host: "h".into(),
-            herdr: false,
+            fleet_managed: false,
             path: repo.canonicalize().unwrap().to_string_lossy().into(),
             repo: link.to_string_lossy().into(),
             branch: Some("main".into()),
@@ -12722,400 +10531,6 @@ profile = "work"
         let (path, linked) = worktree_ground(&w);
         assert_eq!(path, repo.canonicalize().unwrap().to_string_lossy());
         assert!(!linked, "a main checkout is never unheld-worktree ground");
-    }
-
-    #[test]
-    fn a_linked_tree_outside_herdr_worktrees_is_never_unheld_kill_ground() {
-        let now = Utc::now();
-        let stray = scan::Proc {
-            ppid: 1,
-            cpu_ms: 0,
-            rss_kb: 10,
-            name: "node".into(),
-            cwd: Some("/repo/main/.claude/worktrees/x/x".into()),
-            deleted: false,
-            args: None,
-            started: Some(now - chrono::Duration::hours(1)),
-            pgid: Some(41),
-            sid: None,
-            zombie: false,
-            service: None,
-        };
-        let procs = scan::Procs(HashMap::from([(41, stray.clone())]));
-        let before = scan::Procs(HashMap::from([(41, stray)]));
-        let all = vec![
-            ("/herdr/repo/free".to_string(), true),
-            ("/repo/main/.claude/worktrees/x".to_string(), true),
-        ];
-        let owners = HashMap::new();
-        let claimed = HashSet::new();
-        let up = HashSet::new();
-        let assigned = Vec::new();
-        let recorded = Vec::new();
-        let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
-        let unanswered = HashSet::new();
-        let marked = |_: &str, _: Option<&str>| false;
-        let ground = Ground {
-            trees: &HashMap::new(),
-            now: Utc::now(),
-            all: &all,
-            assigned: &assigned,
-            owners: &owners,
-            claimed: &claimed,
-            up: &up,
-            recorded: &recorded,
-            on_disk: &on_disk,
-            unanswered: &unanswered,
-            marked: &marked,
-        };
-        let unheld = unheld_worktrees(&ground, Some("/herdr"));
-        assert_eq!(unheld, vec!["/herdr/repo/free"]);
-        assert!(
-            scan::unheld_strays(&procs, &before, &unheld, &HashSet::new(), now).is_empty(),
-            "a person's own tree outside herdr's root is never kill ground"
-        );
-        assert!(
-            unheld_worktrees(&ground, None).is_empty(),
-            "without herdr's root there is no unheld ground"
-        );
-    }
-
-    #[test]
-    fn a_scratch_worktree_named_for_a_live_agent_is_held_until_it_is_gone() {
-        // #317: `<agent>-check`, made by the agent itself, not by spawn.
-        let now = Utc::now();
-        let stray = scan::Proc {
-            ppid: 1,
-            cpu_ms: 0,
-            rss_kb: 10,
-            name: "cargo".into(),
-            cwd: Some("/herdr/repo/dv-3976-check/gen".into()),
-            deleted: false,
-            args: None,
-            started: Some(now - chrono::Duration::hours(1)),
-            pgid: Some(41),
-            sid: None,
-            zombie: false,
-            service: None,
-        };
-        let procs = scan::Procs(HashMap::from([(41, stray.clone())]));
-        let before = scan::Procs(HashMap::from([(41, stray)]));
-        let all = vec![("/herdr/repo/dv-3976-check".to_string(), true)];
-        let proved = |names: &[&str]| {
-            let (owners, up, assigned, recorded) =
-                (HashMap::new(), HashSet::new(), Vec::new(), Vec::new());
-            let no_marker = |_: &str, _: Option<&str>| false;
-            let claimed: HashSet<String> = named_claims(&all, "/herdr", names, &owners, &no_marker)
-                .into_iter()
-                .collect();
-            let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
-            let unanswered = HashSet::new();
-            let marked = |_: &str, _: Option<&str>| false;
-            let ground = Ground {
-                trees: &HashMap::new(),
-                now: Utc::now(),
-                all: &all,
-                assigned: &assigned,
-                owners: &owners,
-                claimed: &claimed,
-                up: &up,
-                recorded: &recorded,
-                on_disk: &on_disk,
-                unanswered: &unanswered,
-                marked: &marked,
-            };
-            let unheld = unheld_worktrees(&ground, Some("/herdr"));
-            scan::unheld_strays(&procs, &before, &unheld, &HashSet::new(), now)
-        };
-        assert!(proved(&["dv-3976", "s-1"]).is_empty(), "held by dv-3976");
-        assert!(!proved(&["dv-39761"]).is_empty(), "dv-39761 is no claimant");
-        assert_eq!(
-            proved(&[]),
-            HashMap::from([(41, scan::UNHELD_WHY)]),
-            "its agent gone: an orphan"
-        );
-        // A tree the fleet spawned keeps its recorded owner: no name match claims it.
-        let owners = HashMap::from([(all[0].0.clone(), vec!["agent:h/s/gone".to_string()])]);
-        let no_marker = |_: &str, _: Option<&str>| false;
-        assert!(named_claims(&all, "/herdr", &["dv-3976"], &owners, &no_marker).is_empty());
-        let marker = |_: &str, _: Option<&str>| true;
-        assert!(named_claims(&all, "/herdr", &["dv-3976"], &HashMap::new(), &marker).is_empty());
-    }
-
-    #[test]
-    fn a_tree_named_for_an_up_agent_or_its_up_lead_is_held_on_any_host() {
-        // #366: a worker on host a made `book-<lead>` over ssh on host h: no spawn record.
-        let all = vec![
-            ("/herdr/repo/af-lead-review".to_string(), true), // fleet-made, recorded owner gone
-            ("/herdr/repo/book-af-lead".to_string(), true),
-            ("/herdr/repo/s-366-check".to_string(), true),
-            ("/herdr/repo/s-366-marked".to_string(), true), // fleet-made, marker only
-        ];
-        let ev = |known: Known| {
-            Envelope::new(
-                Actor {
-                    kind: ActorKind::Host,
-                    id: "host:a".into(),
-                },
-                "p",
-                known,
-            )
-            .into_event()
-        };
-        let up = |agent: &str| {
-            ev(Known::AgentUp(AgentUp {
-                agent: agent.into(),
-                host: "a".into(),
-                kind: Some("claude".into()),
-                state: AgentState::Working,
-                pane: Some("w:1".into()),
-            }))
-        };
-        let down = |agent: &str| {
-            ev(Known::AgentDown(AgentDown {
-                agent: agent.into(),
-                reason: None,
-                session: None,
-            }))
-        };
-        let role = |agent: &str, level: Level, lead: Option<&str>| {
-            ev(Known::AgentRole(AgentRole {
-                agent: agent.into(),
-                level: Some(level),
-                lead: lead.map(Into::into),
-                domain: None,
-            }))
-        };
-        let (coord, lead, worker) = ("agent:a/s/coord", "agent:a/s/af-lead", "agent:a/s/s-366");
-        let roles = [
-            role(coord, Level::RootCoordinator, None),
-            role(lead, Level::ImplementationLead, Some(coord)),
-            role(worker, Level::Implementer, Some(lead)),
-        ];
-        let owners = HashMap::from([(
-            "/herdr/repo/af-lead-review".to_string(),
-            vec!["agent:a/s/gone".to_string()],
-        )]);
-        let marker = |p: &str, _: Option<&str>| p.ends_with("-marked");
-        let held = |events: &[Event]| {
-            let mut s = State::default();
-            for e in roles.iter().chain(events) {
-                s.apply(e);
-            }
-            up_named_claims(&all, "/herdr", &s, &owners, &marker)
-        };
-        let both = vec!["/herdr/repo/book-af-lead", "/herdr/repo/s-366-check"];
-        // a tree the fleet made keeps its recorded owner: no name match claims it
-        assert_eq!(held(&[up(coord), up(lead), up(worker)]), both);
-        // the worker down, its direct lead up: the worker's tree is still held
-        assert_eq!(held(&[up(coord), up(lead), up(worker), down(worker)]), both);
-        // its lead down too: the root coordinator above them holds nothing, or every
-        // hand-made tree of every worker it ever spawned would stay held while it runs
-        assert_eq!(
-            held(&[up(coord), up(lead), up(worker), down(worker), down(lead)]),
-            Vec::<String>::new()
-        );
-        // and a worker the root coordinator leads directly holds nothing once it is down
-        let direct = role(worker, Level::Implementer, Some(coord));
-        assert!(held(&[up(coord), up(worker), direct, down(worker)]).is_empty());
-    }
-
-    #[test]
-    fn an_unheld_worktree_stray_is_proved_until_a_live_agent_holds_it() {
-        let now = Utc::now();
-        let stray = scan::Proc {
-            ppid: 1,
-            cpu_ms: 0,
-            rss_kb: 10,
-            name: "node".into(),
-            cwd: Some("/wt/free/x".into()),
-            deleted: false,
-            args: None,
-            started: Some(now - chrono::Duration::hours(1)),
-            pgid: Some(40),
-            sid: None,
-            zombie: false,
-            service: None,
-        };
-        let procs = scan::Procs(HashMap::from([(40, stray.clone())]));
-        let before = scan::Procs(HashMap::from([(40, stray.clone())]));
-        let all = vec![
-            ("/wt/free".to_string(), true),
-            ("/wt/main".to_string(), false),
-        ];
-        let owners = HashMap::new();
-        let claimed = HashSet::new();
-        let up = HashSet::new();
-        let recorded = Vec::new();
-        let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
-        let unanswered = HashSet::new();
-        let marked = |_: &str, _: Option<&str>| false;
-        let no_one = State::default();
-        let assigned: Vec<String> = no_one
-            .assigned_worktrees("h")
-            .into_iter()
-            .filter_map(|(_, t)| t)
-            .collect();
-        let ground = Ground {
-            trees: &HashMap::new(),
-            now: Utc::now(),
-            all: &all,
-            assigned: &assigned,
-            owners: &owners,
-            claimed: &claimed,
-            up: &up,
-            recorded: &recorded,
-            on_disk: &on_disk,
-            unanswered: &unanswered,
-            marked: &marked,
-        };
-        let unheld = unheld_worktrees(&ground, Some("/wt"));
-        assert_eq!(unheld, vec!["/wt/free"], "a main checkout is never unheld");
-        let claimed_one: HashSet<String> = ["/wt/free".to_string()].into_iter().collect();
-        let ground = Ground {
-            trees: &HashMap::new(),
-            now: Utc::now(),
-            claimed: &claimed_one,
-            ..ground
-        };
-        assert!(
-            unheld_worktrees(&ground, Some("/wt")).is_empty(),
-            "a spawn in flight claims the tree"
-        );
-        let exclude = HashSet::new();
-        assert_eq!(
-            scan::unheld_strays(&procs, &before, &unheld, &exclude, now),
-            HashMap::from([(40, scan::UNHELD_WHY)]),
-            "a folded state with no agent for the tree proves the stray"
-        );
-
-        // The same process once a live agent's answered spawn assigns the tree: visible, not
-        // killable, as `LIVE_WHY`.
-        let agent = "agent:h/s/a";
-        let req: SpawnRequested = serde_json::from_value(json!({
-            "name": "a", "agent": agent, "host": "h", "session": "s", "repo": "owner/repo",
-            "branch": "b", "profile": "p", "brief": "x", "why": "t"
-        }))
-        .unwrap();
-        let ask = Envelope::new(
-            Actor {
-                kind: ActorKind::Agent,
-                id: "agent:h/s/coord".into(),
-            },
-            "p",
-            Known::SpawnRequested(Box::new(req)),
-        );
-        let answer = Envelope::new(
-            Actor {
-                kind: ActorKind::Host,
-                id: "host:h".into(),
-            },
-            "p",
-            Known::SpawnResult(SpawnResult {
-                agent: agent.into(),
-                ok: true,
-                pane: Some("w:1".into()),
-                worktree: Some("/wt/free".into()),
-                error: None,
-            }),
-        )
-        .re(ask.id.clone());
-        let up_event = Envelope::new(
-            Actor {
-                kind: ActorKind::Host,
-                id: "host:h".into(),
-            },
-            "p",
-            Known::AgentUp(AgentUp {
-                agent: agent.into(),
-                host: "h".into(),
-                kind: Some("claude".into()),
-                state: AgentState::Working,
-                pane: Some("w:1".into()),
-            }),
-        );
-        let mut state = State::default();
-        for e in [ask, answer, up_event] {
-            state.apply(&e.into_event());
-        }
-        let assigned: Vec<String> = state
-            .assigned_worktrees("h")
-            .into_iter()
-            .filter_map(|(_, t)| t)
-            .collect();
-        let ground = Ground {
-            trees: &HashMap::new(),
-            now: Utc::now(),
-            all: &all,
-            assigned: &assigned,
-            owners: &owners,
-            claimed: &claimed,
-            up: &up,
-            recorded: &recorded,
-            on_disk: &on_disk,
-            unanswered: &unanswered,
-            marked: &marked,
-        };
-        assert!(unheld_worktrees(&ground, Some("/wt")).is_empty());
-        assert_eq!(
-            scan::live_strays(&procs, &before, &assigned, &exclude, now, scan::ORPHAN_MIN),
-            HashMap::from([(40, scan::LIVE_WHY)])
-        );
-    }
-
-    #[test]
-    fn dead_worktrees_split_the_fleets_graves_from_live_ground() {
-        let all = vec![
-            ("/r/main".to_string(), false),      // a main checkout: live always
-            ("/hd/w/a".to_string(), true),       // record, owner down: retired
-            ("/hd/w/b".to_string(), true),       // record, but assigned: live
-            ("/else/c".to_string(), true),       // record, owner down: retired
-            ("/else/d".to_string(), true),       // record, owner up: live
-            ("/else/h".to_string(), true),       // human's herdr tree, no record: live
-            ("/hd/w/a/inner".to_string(), true), // live nested inside a retired root
-            ("/hd/w/next".to_string(), true),    // a pending spawn's claim: live
-            ("/hd/w/marked".to_string(), true),  // no record, spawn's marker: retired
-        ];
-        // first cwd inside the tree claims it; an assigned cwd also claims an off-disk record
-        let assigned = vec!["/hd/w/b/sub".to_string(), "/hd/w/assigned/x".to_string()];
-        let owners = HashMap::from([
-            ("/hd/w/a".to_string(), vec!["gone-agent".to_string()]),
-            ("/hd/w/b".to_string(), vec!["up-agent".to_string()]),
-            ("/else/c".to_string(), vec!["gone-agent".to_string()]),
-            ("/else/d".to_string(), vec!["up-agent".to_string()]),
-            ("/hd/w/a/inner".to_string(), vec!["up-agent".to_string()]),
-        ]);
-        let claimed = HashSet::from(["/hd/w/next".to_string()]);
-        let up = HashSet::from(["up-agent".to_string()]);
-        let recorded = vec![
-            ("/hd/w/old".to_string(), "/r/main".to_string()), // gone, unmarked: live ground
-            ("/hd/w/old-f".to_string(), "/r/main".to_string()), // gone, marked: a grave
-            ("/hd/w/b".to_string(), "/r/main".to_string()),   // on disk: not gone
-            ("/hd/w/assigned".to_string(), "/r/main".to_string()), // off disk, assigned
-            ("/hd/w/silent".to_string(), "/r/mum".to_string()), // repo did not answer: never gone
-        ];
-        let on_disk: HashSet<String> = all.iter().map(|(p, _)| p.clone()).collect();
-        let unanswered: HashSet<String> = ["/r/mum".to_string()].into_iter().collect();
-        let marked = |p: &str, _repo: Option<&str>| matches!(p, "/hd/w/marked" | "/hd/w/old-f");
-        let (retired, gone, live) = dead_worktrees(&Ground {
-            trees: &HashMap::new(),
-            now: Utc::now(),
-            all: &all,
-            assigned: &assigned,
-            owners: &owners,
-            claimed: &claimed,
-            up: &up,
-            recorded: &recorded,
-            on_disk: &on_disk,
-            unanswered: &unanswered,
-            marked: &marked,
-        });
-        assert_eq!(retired, vec!["/hd/w/a", "/else/c", "/hd/w/marked"]);
-        assert_eq!(gone, vec!["/hd/w/old-f"]);
-        assert!(live.contains(&"/hd/w/a/inner".to_string()));
-        assert!(live.contains(&"/else/h".to_string()));
-        assert!(live.contains(&"/r/main".to_string()));
-        assert!(!live.iter().any(|p| retired.contains(p) || gone.contains(p)));
     }
 
     /// #456: the dead-tree sweep's lines go per lead; the coordinator keeps only what has no
@@ -13200,12 +10615,12 @@ profile = "work"
         id
     }
 
-    /// A spawn request of `agent:h/s/b` naming tree `/w/b`, made at `ts`, unanswered; returns
+    /// A spawn request of `agent:h/s/b` naming a tree, made at `ts`, unanswered; returns
     /// its id.
-    fn spawn_b(host: &Host, ts: DateTime<Utc>) -> String {
+    fn spawn_b(host: &Host, tree: &str, ts: DateTime<Utc>) -> String {
         let req: SpawnRequested = serde_json::from_value(json!({
             "name": "b", "agent": "agent:h/s/b", "host": "h", "session": "s", "repo": "r",
-            "branch": "b", "profile": "p", "brief": "x", "why": "t", "worktree": "/w/b"
+            "branch": "b", "profile": "p", "brief": "x", "why": "t", "worktree": tree
         }))
         .unwrap();
         let actor = Actor {
@@ -13236,6 +10651,61 @@ profile = "work"
 
     const HOUR: Duration = Duration::from_secs(3600);
 
+    /// Simulate the marker written by spawn at creation, not a sweep observation.
+    fn fixture_spawn_marker(tree: &Path, owner: &str) {
+        let gitdir = crate::scan::worktree_gitdir(tree.to_str().unwrap()).unwrap();
+        std::fs::write(gitdir.join(crate::scan::SPAWN_MARK), owner).unwrap();
+        assert_eq!(
+            crate::scan::marked_agent(tree.to_str().unwrap()).as_deref(),
+            Some(owner)
+        );
+    }
+
+    /// A real linked worktree with the marker and successful fresh-spawn record required
+    /// for creation_proven. Seed before starting the hub so both stores have the same log.
+    fn made_claim_tree(host: &Host, root: &Path, name: &str, owner: &str) -> PathBuf {
+        let (_, tree) = repo_tree(root, name);
+        let path = tree.to_string_lossy().into_owned();
+        fixture_spawn_marker(&tree, owner);
+        let agent_name = owner.rsplit('/').next().unwrap();
+        let req: SpawnRequested = serde_json::from_value(json!({
+            "name": agent_name, "agent": owner, "host": "h", "session": "s", "repo": "r",
+            "branch": name, "profile": "p", "brief": "x", "why": "test"
+        }))
+        .unwrap();
+        let at = Utc::now() - chrono::Duration::hours(6);
+        let id = put_at(
+            host,
+            Actor {
+                kind: ActorKind::Agent,
+                id: "agent:h/s/lead".into(),
+            },
+            Known::SpawnRequested(Box::new(req)),
+            at,
+        );
+        let mut result = Envelope::new(
+            host.actor(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                agent: owner.into(),
+                ok: true,
+                pane: Some(format!("ses_{agent_name}")),
+                worktree: Some(path.clone()),
+                error: None,
+                detail: None,
+            }),
+        )
+        .re(&id)
+        .into_event();
+        result.ts = at;
+        host.replica.lock().unwrap().append(&result).unwrap();
+        assert!(
+            crate::retire::creation_proven(&host.view().unwrap().state, "h", &path).is_ok(),
+            "fixture must prove creation before the hub is seeded"
+        );
+        tree.canonicalize().unwrap()
+    }
+
     /// #505 review T1, D: a retire takes a dead tree. Its claim is written, the stale spawn claim
     /// on the tree is resolved failed, no end is written while it runs, and the tree is live
     /// here until the guard is dropped. The resolution restarts the owner's dead clock; the
@@ -13243,12 +10713,15 @@ profile = "work"
     #[tokio::test]
     async fn a_retire_claims_a_dead_tree_and_resolves_its_stale_spawn() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let (mut host, _fake, _) = host_on_oc(dir.path()).await;
+        let tree = made_claim_tree(&host, dir.path(), "dead", "agent:h/s/maker");
+        let path = tree.to_str().unwrap();
         let attempt = Utc::now();
-        let id = spawn_b(&host, attempt - chrono::Duration::hours(3));
+        let id = spawn_b(&host, path, attempt - chrono::Duration::hours(3));
+        connect_seeded_hub(&mut host, dir.path()).await;
         let os = ["agent:h/s/b".to_string()];
         let live = host
-            .claim_tree("/w/b", attempt, None, &os, HOUR)
+            .claim_tree(path, attempt, None, &os, HOUR)
             .await
             .expect("the tree is taken");
         let claims = logged(&host, |e| match &e.body {
@@ -13257,12 +10730,24 @@ profile = "work"
         });
         assert_eq!(claims, [attempt], "one claim, of this attempt");
         let resolved = logged(&host, |e| match &e.body {
-            Body::Known(Known::SpawnResult(r)) => Some((e.re.clone(), r.ok)),
+            Body::Known(Known::SpawnResult(r)) if e.re.as_deref() == Some(id.as_str()) => {
+                Some((e.re.clone(), r.ok))
+            }
             _ => None,
         });
         assert_eq!(resolved, [(Some(id), false)], "the stale claim is resolved");
         assert!(retire_ends(&host).is_empty(), "no end while it runs");
-        let key = (crate::state::worktree_key("h", "/w/b"), attempt);
+        let key = (crate::state::worktree_key("h", path), attempt);
+        assert_eq!(
+            host.client
+                .state()
+                .await
+                .unwrap()
+                .retiring
+                .get(&key.0)
+                .map(|r| r.at),
+            Some(attempt)
+        );
         assert!(host.retiring_live.lock().unwrap().contains(&key));
         drop(live);
         assert!(host.retiring_live.lock().unwrap().is_empty());
@@ -13273,11 +10758,14 @@ profile = "work"
     #[tokio::test]
     async fn a_retire_ends_its_claim_when_a_spawn_claims_the_tree() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let (mut host, _fake, _) = host_on_oc(dir.path()).await;
+        let tree = made_claim_tree(&host, dir.path(), "claimed", "agent:h/s/maker");
+        let path = tree.to_str().unwrap();
         let attempt = Utc::now();
-        spawn_b(&host, attempt - chrono::Duration::minutes(1));
+        spawn_b(&host, path, attempt - chrono::Duration::minutes(1));
+        connect_seeded_hub(&mut host, dir.path()).await;
         let os = ["agent:h/s/b".to_string()];
-        let got = host.claim_tree("/w/b", attempt, None, &os, HOUR).await;
+        let got = host.claim_tree(path, attempt, None, &os, HOUR).await;
         assert!(got.is_err_and(|why| why.contains("a spawn claims it")));
         let ends = retire_ends(&host);
         assert_eq!(ends.len(), 1);
@@ -13286,7 +10774,7 @@ profile = "work"
         assert!(
             !v.state
                 .retiring
-                .contains_key(&crate::state::worktree_key("h", "/w/b"))
+                .contains_key(&crate::state::worktree_key("h", path))
         );
         assert!(host.retiring_live.lock().unwrap().is_empty());
     }
@@ -13296,9 +10784,15 @@ profile = "work"
     #[tokio::test]
     async fn a_retire_ends_its_claim_when_a_spawn_claims_a_tree_inside_it() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
-        spawn_of_agent(&host, "agent:h/s/rv", Some("/w/b/src/platform"));
-        let got = host.claim_tree("/w/b", Utc::now(), None, &[], HOUR).await;
+        let (mut host, _fake, _) = host_on_oc(dir.path()).await;
+        let tree = made_claim_tree(&host, dir.path(), "nested", "agent:h/s/maker");
+        let nested = tree.join("src/platform");
+        std::fs::create_dir_all(&nested).unwrap();
+        spawn_of_agent(&host, "agent:h/s/rv", nested.to_str());
+        connect_seeded_hub(&mut host, dir.path()).await;
+        let got = host
+            .claim_tree(tree.to_str().unwrap(), Utc::now(), None, &[], HOUR)
+            .await;
         assert!(got.is_err_and(|why| why.contains("a spawn claims it")));
         let ends = retire_ends(&host);
         assert_eq!(ends.len(), 1);
@@ -13309,7 +10803,9 @@ profile = "work"
     #[tokio::test]
     async fn a_retire_does_not_take_a_tree_another_attempt_holds() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let (mut host, _fake, _) = host_on_oc(dir.path()).await;
+        let tree = made_claim_tree(&host, dir.path(), "held", "agent:h/s/maker");
+        let path = tree.to_str().unwrap();
         let first = Utc::now();
         let host_actor = Actor {
             kind: ActorKind::Host,
@@ -13318,19 +10814,30 @@ profile = "work"
         let claim = |at| {
             Known::WorktreeRetiring(WorktreeRetiring {
                 host: "h".into(),
-                path: "/w/b".into(),
+                path: path.into(),
                 by: "h".into(),
                 at,
                 agent: None,
             })
         };
         put(&host, host_actor, claim(first));
+        connect_seeded_hub(&mut host, dir.path()).await;
         let attempt = first + chrono::Duration::minutes(1);
-        let got = host.claim_tree("/w/b", attempt, None, &[], HOUR).await;
-        assert!(got.is_err_and(|why| why.contains("not taken")));
+        let got = host.claim_tree(path, attempt, None, &[], HOUR).await;
+        assert!(got.is_err_and(|why| why == "its retire claim was not taken"));
         let v = host.view().unwrap();
-        let key = crate::state::worktree_key("h", "/w/b");
+        let key = crate::state::worktree_key("h", path);
         assert_eq!(v.state.retiring.get(&key).map(|r| r.at), Some(first));
+        assert_eq!(
+            host.client
+                .state()
+                .await
+                .unwrap()
+                .retiring
+                .get(&key)
+                .map(|r| r.at),
+            Some(first)
+        );
         assert!(host.retiring_live.lock().unwrap().is_empty());
     }
 
@@ -13353,12 +10860,21 @@ profile = "work"
     #[tokio::test]
     async fn a_retire_is_refused_by_a_spawn_of_the_agent_that_marked_the_tree() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let (mut host, _fake, _) = host_on_oc(dir.path()).await;
+        let tree = made_claim_tree(&host, dir.path(), "marked", "agent:h/s/m");
         spawn_of_agent(&host, "agent:h/s/m", None);
+        connect_seeded_hub(&mut host, dir.path()).await;
         let got = host
-            .claim_tree("/w/m", Utc::now(), Some("agent:h/s/m"), &[], HOUR)
+            .claim_tree(
+                tree.to_str().unwrap(),
+                Utc::now(),
+                Some("agent:h/s/m"),
+                &[],
+                HOUR,
+            )
             .await;
         assert!(got.is_err_and(|why| why.contains("a spawn claims it")));
+        assert!(tree.exists());
     }
 
     /// #505 review: a spawn answered into the tree whose agent is not up yet is booting there;
@@ -13366,13 +10882,16 @@ profile = "work"
     #[tokio::test]
     async fn a_retire_is_refused_by_a_spawn_booting_into_the_tree() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let (mut host, fake, _) = host_on_oc(dir.path()).await;
+        let tree = made_claim_tree(&host, dir.path(), "booting", "agent:h/s/maker");
+        fake.insert_session("ses_d", "d", "h", "s", "test");
         let id = spawn_of_agent(&host, "agent:h/s/d", None);
         let ok = Known::SpawnResult(SpawnResult {
+            detail: None,
             agent: "agent:h/s/d".into(),
             ok: true,
-            pane: Some("w:9".into()),
-            worktree: Some("/w/d".into()),
+            pane: Some("ses_d".into()),
+            worktree: Some(tree.to_string_lossy().into_owned()),
             error: None,
         });
         let ev = Envelope::new(
@@ -13386,10 +10905,14 @@ profile = "work"
         .re(&id)
         .into_event();
         host.replica.lock().unwrap().append(&ev).unwrap();
+        connect_seeded_hub(&mut host, dir.path()).await;
         let v = host.view().unwrap();
         assert!(v.state.spawns[&id].result().is_some_and(|r| r.ok));
-        let got = host.claim_tree("/w/d", Utc::now(), None, &[], HOUR).await;
+        let got = host
+            .claim_tree(tree.to_str().unwrap(), Utc::now(), None, &[], HOUR)
+            .await;
         assert!(got.is_err_and(|why| why.contains("not dead")));
+        assert!(tree.exists());
     }
 
     /// #505 review D: an extra `reap_extras` decreed dead, whose owner nothing records, is
@@ -13397,16 +10920,46 @@ profile = "work"
     #[tokio::test]
     async fn a_retire_claim_asks_only_whether_something_came_alive() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let (mut host, _fake, _) = host_on_oc(dir.path()).await;
+        let tree = made_claim_tree(&host, dir.path(), "extra-claim", "agent:h/s/maker");
+        let live_tree = made_claim_tree(&host, dir.path(), "live-claim", "agent:h/s/maker2");
+        connect_seeded_hub(&mut host, dir.path()).await;
         let now = Utc::now();
         let extra = ["agent:h/s/c".to_string()];
-        let live = host.claim_tree("/w/c", now, None, &extra, HOUR).await;
+        let live = host
+            .claim_tree(tree.to_str().unwrap(), now, None, &extra, HOUR)
+            .await;
         assert!(live.is_ok(), "an unrecorded owner is not alive");
         drop(live);
         let up = ["agent:h/s/a".to_string()];
         assert!(host.view().unwrap().state.agents.contains_key(&up[0]));
-        let got = host.claim_tree("/w/a", now, None, &up, HOUR).await;
+        let got = host
+            .claim_tree(live_tree.to_str().unwrap(), now, None, &up, HOUR)
+            .await;
         assert!(got.is_err_and(|why| why.contains("not dead")));
+        assert!(live_tree.exists());
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_hub_claim_never_grants_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_oc(dir.path()).await;
+        let tree = made_claim_tree(&host, dir.path(), "unconfirmed", "agent:h/s/maker");
+        let attempt = Utc::now();
+        let got = host
+            .claim_tree(tree.to_str().unwrap(), attempt, None, &[], HOUR)
+            .await;
+        assert!(got.is_err_and(|why| why.contains("hub did not accept")));
+        assert!(tree.exists());
+        assert!(host.retiring_live.lock().unwrap().is_empty());
+        assert!(
+            !host
+                .view()
+                .unwrap()
+                .state
+                .retiring
+                .contains_key(&crate::state::worktree_key("h", tree.to_str().unwrap()))
+        );
     }
 
     /// An unended retire is ended by the scan itself, not only by a due sweep: a sweep that
@@ -13414,11 +10967,84 @@ profile = "work"
     #[tokio::test]
     async fn the_scan_ends_an_unended_retire_without_a_sweep() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let (mut host, _fake, _) = host_on_oc(dir.path()).await;
+        let tree = made_claim_tree(&host, dir.path(), "recover", "agent:h/s/maker");
+        connect_seeded_hub(&mut host, dir.path()).await;
         let at = chrono::Utc::now() - chrono::Duration::hours(2);
         let start = host.presence(Known::WorktreeRetiring(WorktreeRetiring {
             host: "h".into(),
-            path: "/w/a".into(),
+            path: tree.to_string_lossy().into_owned(),
+            by: "h".into(),
+            at,
+            agent: None,
+        }));
+        assert!(host.publish(start).await);
+        host.recover_pass().await;
+        let v = host.view().unwrap();
+        assert!(
+            !v.state
+                .retiring
+                .contains_key(&crate::state::worktree_key("h", tree.to_str().unwrap())),
+            "the scan ended no retire"
+        );
+        assert!(
+            !host
+                .client
+                .state()
+                .await
+                .unwrap()
+                .retiring
+                .contains_key(&crate::state::worktree_key("h", tree.to_str().unwrap()))
+        );
+        assert!(
+            tree.exists(),
+            "recovery releases the claim, not the worktree"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_view_a_scan_reads_has_its_unended_retires_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, _fake, _) = host_on_oc(dir.path()).await;
+        let tree = made_claim_tree(&host, dir.path(), "recover-view", "agent:h/s/maker");
+        connect_seeded_hub(&mut host, dir.path()).await;
+        let at = chrono::Utc::now() - RETIRE_STUCK - chrono::Duration::minutes(1);
+        let start = host.presence(Known::WorktreeRetiring(WorktreeRetiring {
+            host: "h".into(),
+            path: tree.to_string_lossy().into_owned(),
+            by: "h".into(),
+            at,
+            agent: None,
+        }));
+        assert!(host.publish(start).await);
+        let key = crate::state::worktree_key("h", tree.to_str().unwrap());
+        assert!(host.view().unwrap().state.retiring.contains_key(&key));
+        let v = host.scan_view().await.unwrap();
+        assert!(
+            !v.state.retiring.contains_key(&key),
+            "the scan read an unended retire"
+        );
+        assert!(
+            !host
+                .client
+                .state()
+                .await
+                .unwrap()
+                .retiring
+                .contains_key(&key)
+        );
+        assert!(tree.exists());
+    }
+
+    #[tokio::test]
+    async fn recovery_keeps_the_claim_and_tree_when_the_hub_cannot_confirm_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_oc(dir.path()).await;
+        let tree = made_claim_tree(&host, dir.path(), "recover-offline", "agent:h/s/maker");
+        let at = Utc::now() - RETIRE_STUCK - chrono::Duration::minutes(1);
+        let start = host.presence(Known::WorktreeRetiring(WorktreeRetiring {
+            host: "h".into(),
+            path: tree.to_string_lossy().into_owned(),
             by: "h".into(),
             at,
             agent: None,
@@ -13429,48 +11055,23 @@ profile = "work"
             .append(&start.into_event())
             .unwrap();
         host.recover_pass().await;
-        let v = host.view().unwrap();
         assert!(
-            !v.state
+            host.view()
+                .unwrap()
+                .state
                 .retiring
-                .contains_key(&crate::state::worktree_key("h", "/w/a")),
-            "the scan ended no retire"
+                .contains_key(&crate::state::worktree_key("h", tree.to_str().unwrap()))
         );
+        assert!(tree.exists());
     }
 
-    #[tokio::test]
-    async fn the_view_a_scan_reads_has_its_unended_retires_ended() {
-        let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
-        let at = chrono::Utc::now() - RETIRE_STUCK - chrono::Duration::minutes(1);
-        let start = host.presence(Known::WorktreeRetiring(WorktreeRetiring {
-            host: "h".into(),
-            path: "/w/a".into(),
-            by: "h".into(),
-            at,
-            agent: None,
-        }));
-        host.replica
-            .lock()
-            .unwrap()
-            .append(&start.into_event())
-            .unwrap();
-        let key = crate::state::worktree_key("h", "/w/a");
-        assert!(host.view().unwrap().state.retiring.contains_key(&key));
-        let v = host.scan_view().await.unwrap();
-        assert!(
-            !v.state.retiring.contains_key(&key),
-            "the scan read an unended retire"
-        );
-    }
-
-    /// #438 end to end on a fake herdr: the proved dead tree's pane is closed and the tree
-    /// removed; a lead's, an in-place spawn's, a stranger's-shell and a live owner's stay.
+    /// #438: a proved dead tree is retired; a lead, in-place spawn, foreign V2 session
+    /// and live owner preserve their trees. No shared server or unrelated session is stopped.
     #[tokio::test]
     async fn the_sweep_retires_only_a_proved_dead_agents_tree() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let (host, fake, _) = host_on_fake(dir.path(), "working").await;
+        let (mut host, fake, _) = host_on_oc(dir.path()).await;
         let old = chrono::Utc::now() - chrono::Duration::hours(8);
         let host_actor = || Actor {
             kind: ActorKind::Host,
@@ -13504,9 +11105,10 @@ profile = "work"
                 host_actor(),
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    detail: None,
                     agent: agent.into(),
                     ok: true,
-                    pane: Some("w:9".into()),
+                    pane: Some(format!("ses_{name}")),
                     worktree: Some(wt.to_string_lossy().into_owned()),
                     error: None,
                 }),
@@ -13523,9 +11125,9 @@ profile = "work"
                 Known::AgentUp(AgentUp {
                     agent: agent.into(),
                     host: "h".into(),
-                    kind: Some("claude".into()),
+                    kind: Some("build".into()),
                     state: AgentState::Working,
-                    pane: Some("w:9".into()),
+                    pane: Some(format!("ses_{}", agent.rsplit('/').next().unwrap())),
                 }),
             );
             u.ts = old - chrono::Duration::hours(1);
@@ -13542,15 +11144,15 @@ profile = "work"
             d.ts = old;
             put(d);
         };
-        // w9: dv's tree, dead 8 h, its shell tied by the worktree's label. w10: a shell in
-        // fx's dead tree, but the pane is remembered as someone else's. A lead, an in-place
-        // spawn and a live owner each hold a tree too.
+        // dv's tree is dead; fx's tree contains an unrelated V2 session. A lead,
+        // an in-place spawn and a live owner each hold a tree too.
         let (co1, wt1) = repo_tree(&root, "ret");
         let (_co2, wt2) = repo_tree(&root, "lead");
         let (_co3, wt3) = repo_tree(&root, "inplace");
         let (co4, wt4) = repo_tree(&root, "foreign");
         let (_co5, wt5) = repo_tree(&root, "live");
         spawned("agent:h/s/dv", "dv", &wt1, false, false);
+        fixture_spawn_marker(&wt1, "agent:h/s/dv");
         down("agent:h/s/dv");
         spawned("agent:h/s/lead2", "lead2", &wt2, false, false);
         down("agent:h/s/lead2");
@@ -13563,40 +11165,47 @@ profile = "work"
         spawned("agent:h/s/ip", "ip", &wt3, true, true);
         down("agent:h/s/ip");
         spawned("agent:h/s/fx", "fx", &wt4, false, false);
+        fixture_spawn_marker(&wt4, "agent:h/s/fx");
         down("agent:h/s/fx");
         spawned("agent:h/s/lv", "lv", &wt5, false, false);
-        host.agent_up(
-            "w:11",
-            &json!({ "name": "lv", "agent": "claude", "agent_status": "working" }),
-        )
-        .await;
-        // A bare pane's shell: argv[0] `-<shell>`, no children, and reparented — its pane's
-        // launcher gone — so `finish` counts it the dead agent's own and stops it.
-        let shell = |wt: &Path| -> u32 {
-            let out = std::process::Command::new("bash")
-                .args([
-                    "-c",
-                    "bash -c 'exec -a -zsh sleep 600' </dev/null &>/dev/null & echo -n $!",
-                ])
-                .current_dir(wt)
-                .output()
-                .unwrap();
-            String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
-        };
-        let sh1 = shell(&wt1);
-        let sh4 = shell(&wt4);
-        *fake.list.lock().unwrap() = vec![
-            a_listed(),
-            json!({ "pane_id": "w9", "workspace_id": "w9ws", "agent": null,
-                "agent_status": "unknown" }),
-            json!({ "pane_id": "w10", "workspace_id": "w10ws", "agent": null,
-                "agent_status": "unknown" }),
-        ];
-        *fake.shell_pids.lock().unwrap() =
-            HashMap::from([("w9".into(), sh1 as u64), ("w10".into(), sh4 as u64)]);
-        *fake.worktrees.lock().unwrap() = vec![json!({
-            "path": wt1, "label": "dv #1", "open_workspace_id": "w9ws" })];
-        host.panes.lock().unwrap().set_name("w10", "someone-else");
+        fake.insert_session("ses_lv", "lv", "h", "s", "test");
+        put(Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentUp(AgentUp {
+                agent: "agent:h/s/lv".into(),
+                host: "h".into(),
+                kind: Some("build".into()),
+                state: AgentState::Working,
+                pane: Some("ses_lv".into()),
+            }),
+        ));
+        fake.oc
+            .create(crate::opencode::CreateSession {
+                id: "ses_foreign".into(),
+                title: "foreign".into(),
+                directory: wt4.clone(),
+                agent: Some("build".into()),
+                model: None,
+                permissions: None,
+                fleet: crate::opencode::FleetMeta {
+                    instance: "other".into(),
+                    host: "h".into(),
+                    server: "s".into(),
+                    name: "foreign".into(),
+                    agent: "agent:h/s/foreign".into(),
+                    spawn: None,
+                    rotated_from: None,
+                    run: None,
+                    level: None,
+                    lead: None,
+                    role: None,
+                },
+            })
+            .await
+            .unwrap();
+        fake.set_active("ses_foreign", true);
+        connect_seeded_hub(&mut host, dir.path()).await;
         let made: Vec<(PathBuf, String)> = [&wt1, &wt2, &wt3, &wt4, &wt5]
             .into_iter()
             .zip([&co1, &_co2, &_co3, &co4, &_co5])
@@ -13611,8 +11220,22 @@ profile = "work"
             wt1.to_string_lossy().into_owned(),
             Some(1),
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while Arc::strong_count(&host) != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("draining retire task did not finish");
         assert!(wt1.exists(), "refused while draining");
+        let stopped =
+            Arc::try_unwrap(host).unwrap_or_else(|_| panic!("draining host still has work"));
+        let host = Arc::new(Host::new(
+            stopped.cfg,
+            stopped.client,
+            stopped.replica.into_inner().unwrap(),
+        ));
+        assert!(!host.is_draining(), "the replacement host is serving");
         let mut by_lead = BTreeMap::new();
         host.retire_dead(&mut by_lead, &made, Duration::from_secs(3600), false)
             .await;
@@ -13635,9 +11258,6 @@ profile = "work"
             rep.removed.extend(r.removed);
             rep.kept.extend(r.kept);
         }
-        unsafe {
-            libc::kill(sh4 as i32, libc::SIGKILL);
-        }
         // A same-uid process /proc hides keeps the tree only when it started after the
         // spawn landed: session daemons older than it cannot have entered it. The retire
         // case runs wherever nothing unreadable postdates it; the keep asserts either way.
@@ -13647,9 +11267,6 @@ profile = "work"
             .map(|p| p.unseen)
             .unwrap_or_default();
         if crate::sweep::unseen_after(&procs, &ambient, old) > 0 {
-            unsafe {
-                libc::kill(sh1 as i32, libc::SIGKILL);
-            }
             assert!(wt1.exists(), "{:?}", rep.removed);
             assert!(
                 rep.kept
@@ -13665,7 +11282,16 @@ profile = "work"
                 "{:?}",
                 rep
             );
-            assert_eq!(*fake.closed.lock().unwrap(), vec!["w9".to_string()]);
+            assert!(
+                !host
+                    .client
+                    .state()
+                    .await
+                    .unwrap()
+                    .retiring
+                    .contains_key(&crate::state::worktree_key("h", &wt1.to_string_lossy())),
+                "successful claim was ended on the hub"
+            );
         }
         for keep in [&wt2, &wt3, &wt4, &wt5] {
             assert!(keep.exists(), "{keep:?}");
@@ -13673,8 +11299,10 @@ profile = "work"
         let kept: Vec<&str> = rep.kept.iter().map(|(p, _, _)| p.as_str()).collect();
         assert!(
             kept.iter().any(|p| p.contains("foreign-wt")),
-            "the stranger's shell keeps it: {rep:?}"
+            "the stranger's session keeps it: {rep:?}"
         );
+        assert!(fake.oc.get("ses_foreign").await.unwrap().is_some());
+        assert!(fake.oc.get("ses_lv").await.unwrap().is_some());
         assert!(
             !kept
                 .iter()
@@ -13688,7 +11316,7 @@ profile = "work"
     #[tokio::test]
     async fn a_draining_host_claims_no_sweep() {
         let dir = tempfile::tempdir().unwrap();
-        let (host, _fake, _) = fake_host_cfg(dir.path(), "idle", "claude", ("", false), None).await;
+        let (host, _fake, _) = host_on_oc(dir.path()).await;
         host.drain("test".into(), tokio::time::Instant::now());
         let mut sw = Sweeps::load(dir.path());
         let none = BTreeMap::new();
@@ -13706,8 +11334,7 @@ profile = "work"
         let cfg = dir.path().join("cfg");
         std::fs::create_dir(&cfg).unwrap();
         std::fs::write(cfg.join("fleet.toml"), "[sweep]\nevery = \"soon\"\n").unwrap();
-        let (host, _fake, _) =
-            fake_host_cfg(dir.path(), "idle", "claude", ("", false), Some(cfg)).await;
+        let (host, _fake, _) = host_on_oc_cfg(dir.path(), Some(cfg)).await;
         std::fs::write(
             dir.path().join("sweep-last.json"),
             json!({ "daily": Utc::now().timestamp() }).to_string(),
@@ -13772,8 +11399,7 @@ profile = "work"
             "[sweep]\ntarget_cache_free_gb = 0\n",
         )
         .unwrap();
-        let (host, _fake, _) =
-            fake_host_cfg(dir.path(), "idle", "claude", ("", false), Some(cfg)).await;
+        let (host, _fake, _) = host_on_oc_cfg(dir.path(), Some(cfg)).await;
         let cache = crate::cache::root().unwrap();
         let stale = cache.join("x-9-target");
         std::fs::create_dir_all(stale.join("debug")).unwrap();
@@ -13793,12 +11419,13 @@ profile = "work"
             async move {
                 host.sweep_once(&mut sw2, &none, &[], &BTreeMap::new(), &state)
                     .await;
-                for _ in 0..500 {
-                    if sw2.job.as_ref().is_none_or(|j| j.is_finished()) {
-                        break;
+                tokio::time::timeout(Duration::from_secs(60), async {
+                    while sw2.job.as_ref().is_some_and(|j| !j.is_finished()) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
+                })
+                .await
+                .expect("sweep job did not finish");
                 host.sweep_once(&mut sw2, &none, &[], &BTreeMap::new(), &state)
                     .await;
                 sw2
@@ -13826,16 +11453,12 @@ profile = "work"
         let _ = std::fs::remove_dir_all(&cache);
     }
 
-    /// #442, the attribution half: a linked worktree of a connected repo whose directory
-    /// names the one up agent here — its gitdir made while the agent was up — joins
-    /// `agent-trees.json` with the fleet marker on it, and so does a cwd-sighted tree under
-    /// the same proof. One made before the agent came up keeps its record but no marker,
-    /// and survives its retire; a lead is never a claimant at all.
+    /// Neither a matching name, cwd, creation time nor lead role proves ownership.
     #[tokio::test]
     async fn a_scan_attributes_and_marks_an_agents_own_worktree() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let (host, _fake, _) = host_on_oc(dir.path()).await;
         let (repo, _unused) = repo_tree(&root, "base");
         let git = |args: &[&str]| {
             let ok = std::process::Command::new("git")
@@ -13918,6 +11541,7 @@ profile = "work"
         state.roles.insert(
             "agent:h/s/lead-1".into(),
             crate::state::Role {
+                model_role: None,
                 level: crate::event::Level::DomainLead,
                 lead: None,
                 domain: None,
@@ -13953,89 +11577,89 @@ profile = "work"
         .collect();
         host.sweep_once(&mut sw, &tops, &repos, &named, &state)
             .await;
-        for (a, t) in [
-            ("agent:h/s/x-1", &wt),
-            ("agent:h/s/x-1", &wt2),
-            ("agent:h/s/old", &wt3),
-        ] {
+        for t in [&wt, &wt2, &wt3, &wt4] {
             assert!(
-                sw.attr[a].contains(&t.to_string_lossy().into_owned()),
-                "{t:?} is recorded for {a}: {:?}",
+                !sw.attr
+                    .values()
+                    .any(|paths| paths.contains(&t.to_string_lossy().into_owned())),
+                "unproven {t:?} must not be attributed: {:?}",
                 sw.attr
             );
-        }
-        for t in [&wt, &wt2] {
-            assert_eq!(
-                scan::marked_agent(&t.to_string_lossy()).as_deref(),
-                Some("agent:h/s/x-1"),
-                "{t:?} carries the fleet marker"
+            assert!(
+                scan::marked_agent(&t.to_string_lossy()).is_none(),
+                "unproven {t:?} must not acquire a Fleet marker"
             );
         }
-        assert!(
-            scan::marked_agent(&wt3.to_string_lossy()).is_none(),
-            "made before the agent was up: no marker"
-        );
-        assert!(
-            scan::marked_agent(&wt4.to_string_lossy()).is_none()
-                && !sw
-                    .attr
-                    .values()
-                    .any(|s| s.contains(&wt4.to_string_lossy().into_owned())),
-            "a lead claims and marks nothing: {:?}",
-            sw.attr
-        );
         let saved = crate::sweep::load(dir.path());
-        assert!(saved["agent:h/s/x-1"].contains(&wt.to_string_lossy().into_owned()));
-        assert!(
-            !sw.dirty && sw.job.is_none(),
-            "attribution saved, nothing due"
-        );
-        // The unproven record also survives the agent's retire.
+        for t in [&wt, &wt2, &wt3, &wt4] {
+            assert!(
+                !saved
+                    .values()
+                    .any(|paths| paths.contains(&t.to_string_lossy().into_owned())),
+                "no persisted false attribution for {t:?}"
+            );
+        }
+        // A legacy attribution is not ownership either: try to reap every tree
+        // under the claimed agent and verify that all four survive.
+        let attr: crate::sweep::Attribution = [(
+            "agent:h/s/x-1".to_string(),
+            [&wt, &wt2, &wt3, &wt4]
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+        )]
+        .into_iter()
+        .collect();
         let mut rep = crate::sweep::Report::default();
-        host.reap_extras(&mut rep, &sw.attr, &BTreeSet::new(), "agent:h/s/old")
+        host.reap_extras(&mut rep, &attr, &BTreeSet::new(), "agent:h/s/x-1")
             .await;
-        assert!(wt3.exists(), "unproven, so kept: {rep:?}");
-        assert!(
-            rep.kept
-                .iter()
-                .any(|(p, _, w)| p.contains("pre-up") && w.contains("not made while it was up")),
-            "{rep:?}"
-        );
+        for t in [&wt, &wt2, &wt3, &wt4] {
+            assert!(t.exists(), "unproven {t:?} must survive reap: {rep:?}");
+            assert!(
+                scan::marked_agent(&t.to_string_lossy()).is_none(),
+                "reap must not mark {t:?}"
+            );
+            assert!(
+                rep.kept
+                    .iter()
+                    .any(|(p, _, why)| p.as_str() == t.to_string_lossy().as_ref()
+                        && why.contains("unproven")),
+                "each unproven tree must be explicitly kept: {t:?}: {rep:?}"
+            );
+        }
     }
 
-    /// #442, the retire half: a retired agent's attributed extra trees go under the same
-    /// guards as its own tree — the marker naming it, or a record under the scratch roots
-    /// provably made while it was up. Another agent's marker, a live co-claimant, a
-    /// spawn's own tree, and a record outside the up stretch are never its retire's to
-    /// take.
+    /// #442 under V2: attribution, legacy timestamps and a marker alone do not prove
+    /// creation. The other agent's tree, live co-claimant and spawn's own tree stay too.
     #[tokio::test]
-    async fn a_retired_agents_extra_trees_go_with_it() {
+    async fn a_retired_agents_unproven_extra_trees_are_kept() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let (host, fake, _) = host_on_oc_hub(dir.path()).await;
+        fake.insert_session("ses_dv", "dv", "h", "s", "test");
+        fake.insert_session("ses_fx2", "fx2", "h", "s", "test");
+        fake.insert_session("ses_lv2", "lv2", "h", "s", "test");
         let dv = "agent:h/s/dv";
-        // Marked for dv — wherever it sits, the marker makes it fleet-made.
+        // The legacy marker alone does not prove that Fleet created the tree.
         let (_co, wt) = repo_tree(&root, "extra");
-        crate::sweep::mark(&wt.to_string_lossy(), dv);
-        // An unmarked record from before the marker existed: under the scratch roots and
-        // provably made while the agent was up, it still goes.
+        fixture_spawn_marker(&wt, dv);
+        // An unmarked legacy record under the scratch roots also needs creation proof.
         let (_co2, wt2) = repo_tree(&root, "legacy");
         // Marked for another agent: its own retire's, not dv's.
         let (_co3, wt3) = repo_tree(&root, "other");
-        crate::sweep::mark(&wt3.to_string_lossy(), "agent:h/s/fx");
+        fixture_spawn_marker(&wt3, "agent:h/s/fx");
         // A live agent is attributed to it too: kept, and said.
         let (_co4, wt4) = repo_tree(&root, "shared");
-        crate::sweep::mark(&wt4.to_string_lossy(), dv);
+        fixture_spawn_marker(&wt4, dv);
         // A spawn's own tree: its own spawn's retire's, never an extra's.
         let (co5, wt5) = repo_tree(&root, "spawned");
-        crate::sweep::mark(&wt5.to_string_lossy(), dv);
+        fixture_spawn_marker(&wt5, dv);
         // fx2's unmarked extra, under the roots but made after its stretch ended: kept.
         let (_co6, wt6) = repo_tree(&root, "stale");
-        // Outside the scratch roots only the marker's proof takes a tree: `out` retires,
-        // `bare` is kept.
+        // Neither a marker outside the scratch roots nor an unmarked record suffices.
         let out_root = tempfile::tempdir_in("/var/tmp").unwrap();
         let (_co7, wt7) = repo_tree(&out_root.path().canonicalize().unwrap(), "out");
-        crate::sweep::mark(&wt7.to_string_lossy(), dv);
+        fixture_spawn_marker(&wt7, dv);
         let (_co8, wt8) = repo_tree(&out_root.path().canonicalize().unwrap(), "bare");
         let old = chrono::Utc::now() - chrono::Duration::hours(8);
         let host_actor = || Actor {
@@ -14056,9 +11680,9 @@ profile = "work"
                 Known::AgentUp(AgentUp {
                     agent: dv.into(),
                     host: "h".into(),
-                    kind: Some("claude".into()),
+                    kind: Some("build".into()),
                     state: AgentState::Working,
-                    pane: Some("w:9".into()),
+                    pane: Some("ses_dv".into()),
                 }),
                 old - chrono::Duration::hours(1),
             ),
@@ -14074,9 +11698,9 @@ profile = "work"
                 Known::AgentUp(AgentUp {
                     agent: "agent:h/s/fx2".into(),
                     host: "h".into(),
-                    kind: Some("claude".into()),
+                    kind: Some("build".into()),
                     state: AgentState::Working,
-                    pane: Some("w:8".into()),
+                    pane: Some("ses_fx2".into()),
                 }),
                 old - chrono::Duration::hours(1),
             ),
@@ -14128,9 +11752,10 @@ profile = "work"
                 host_actor(),
                 "p",
                 Known::SpawnResult(SpawnResult {
+                    detail: None,
                     agent: agent.into(),
                     ok: true,
-                    pane: Some("w:10".into()),
+                    pane: Some(format!("ses_{name}")),
                     worktree: Some(wt.to_string_lossy().into_owned()),
                     error: None,
                 }),
@@ -14155,17 +11780,17 @@ profile = "work"
         let live = BTreeSet::from(["agent:h/s/lv".to_string()]);
         let mut rep = crate::sweep::Report::default();
         host.reap_extras(&mut rep, &attr, &live, dv).await;
-        assert!(!wt.exists(), "marked for it: {rep:?}");
         assert!(
-            !wt2.exists(),
-            "under the roots, made while it was up: {rep:?}"
+            wt.exists(),
+            "marker without creation record is insufficient: {rep:?}"
         );
+        assert!(wt2.exists(), "legacy attribution is insufficient: {rep:?}");
         assert!(wt3.exists(), "another agent's marker");
         assert!(wt4.exists(), "a live co-claimant: {rep:?}");
         assert!(wt5.exists(), "a spawn's own tree");
         assert!(
-            !wt7.exists(),
-            "marked, so outside the roots is fine: {rep:?}"
+            wt7.exists(),
+            "a marker outside the roots still needs creation proof: {rep:?}"
         );
         assert!(wt8.exists(), "unmarked and outside the roots: {rep:?}");
         assert!(
@@ -14174,14 +11799,16 @@ profile = "work"
                 .any(|(p, _, w)| p.contains("bare-wt") && w.contains("outside the scratch roots")),
             "{rep:?}"
         );
-        assert!(
-            rep.removed.iter().any(|r| r.contains("extra-wt")),
-            "{rep:?}"
-        );
-        assert!(
-            rep.removed.iter().any(|r| r.contains("legacy-wt")),
-            "{rep:?}"
-        );
+        for tree in [&wt, &wt2, &wt7] {
+            assert!(
+                rep.kept
+                    .iter()
+                    .any(|(p, _, why)| p.as_str() == tree.to_str().unwrap()
+                        && (why.contains("creation") || why.contains("marked Fleet-owned"))),
+                "unproven tree must be reported: {tree:?}: {rep:?}"
+            );
+        }
+        assert!(rep.removed.is_empty(), "no unproven tree removed: {rep:?}");
         assert!(
             rep.kept
                 .iter()
@@ -14210,12 +11837,14 @@ profile = "work"
     /// unpushed commits and its uncommitted work leave as patches under the stash root
     /// first, so the kept tree is not their only copy.
     #[tokio::test]
-    async fn an_extra_tree_with_unpushed_work_is_stashed_reported_and_kept() {
+    async fn a_proven_tree_with_unpushed_work_is_stashed_reported_and_kept() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
-        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        let (mut host, _fake, _) = host_on_oc(dir.path()).await;
         let dv = "agent:h/s/dv";
-        let (_co, wt) = repo_tree(&root, "unpushed");
+        let wt = made_claim_tree(&host, &root, "unpushed", dv);
+        let co = crate::retire::main_of(&wt).unwrap();
+        connect_seeded_hub(&mut host, dir.path()).await;
         let git = |args: &[&str]| {
             let ok = std::process::Command::new("git")
                 .args(["-c", "user.email=t@t", "-c", "user.name=t"])
@@ -14228,14 +11857,31 @@ profile = "work"
         };
         git(&["commit", "-q", "--allow-empty", "-m", "wip"]);
         std::fs::write(wt.join("notes.txt"), "wip\n").unwrap();
-        crate::sweep::mark(&wt.to_string_lossy(), dv);
-        let mut attr: crate::sweep::Attribution = BTreeMap::new();
-        attr.entry(dv.into())
-            .or_default()
-            .insert(wt.to_string_lossy().into_owned());
         let mut rep = crate::sweep::Report::default();
-        host.reap_extras(&mut rep, &attr, &BTreeSet::new(), dv)
-            .await;
+        let view = host.view().unwrap();
+        assert!(crate::retire::creation_proven(&view.state, "h", wt.to_str().unwrap()).is_ok());
+        let mut scan = host.dead_scan(&view.state).await;
+        let claim = Candidacy {
+            os: vec![dv.into()],
+            marked: Some(dv.into()),
+            tree: crate::tree::Tree::Dead {
+                since: Utc::now() - chrono::Duration::hours(8),
+            },
+            after: Duration::ZERO,
+            born: None,
+            siblings: false,
+            stash_kept: true,
+            floor: false,
+        };
+        host.retire_tree(
+            &mut rep,
+            &mut scan,
+            &wt,
+            wt.to_str().unwrap(),
+            co.to_str().unwrap(),
+            &claim,
+        )
+        .await;
         assert!(wt.exists(), "nothing provably safe: {rep:?}");
         let kept = rep
             .kept

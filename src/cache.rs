@@ -251,7 +251,7 @@ pub(crate) async fn remove_unused_with(
 /// the compact `spawned` proof that outlives it), spawns still in flight and live agents; only
 /// a name exactly one claimant holds, and a successful spawn proves, is attributed. An
 /// unattributed name still claims: a dir it matches is never pinned on an overlapping name.
-/// Short herdr ids never collide inside one session, so a same-name clash is cross-session.
+/// A short agent name can be reused on a different server.
 /// A name without a `-` claims nothing: `go`, `uv` or `node` would otherwise own the shared
 /// `go-build`, `uv` or `node-gyp` tool caches.
 pub fn spawn_names(s: &State, host: &str) -> BTreeMap<String, Option<String>> {
@@ -397,6 +397,7 @@ pub(crate) mod tests {
         let session = agent.rsplit('/').nth(1).unwrap().to_string();
         crate::state::Spawn::requested(
             SpawnRequested {
+                model_role: None,
                 name,
                 agent: agent.into(),
                 host: host.into(),
@@ -421,6 +422,7 @@ pub(crate) mod tests {
         )
         .with_answer_for_test(
             Some(SpawnResult {
+                detail: None,
                 agent: agent.into(),
                 ok,
                 pane: Some("1:1".into()),

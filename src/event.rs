@@ -58,7 +58,7 @@ pub enum StuckCause {
     ContextFull,
     /// An error on screen waits on a nudge or a human.
     Error,
-    /// A permission or trust prompt (herdr reports `blocked`, or the program signaled one).
+    /// A pending permission or trust prompt.
     Permission,
     /// The program is asking the operator something.
     Question,
@@ -240,6 +240,10 @@ pub enum Known {
     WorktreeRetiring(WorktreeRetiring),
     #[serde(rename = "worktree.retire_ended")]
     WorktreeRetireEnded(WorktreeRetireEnded),
+    #[serde(rename = "worktree.path_retire_requested")]
+    WorktreePathRetireRequested(WorktreePathRetireRequested),
+    #[serde(rename = "worktree.path_retire_result")]
+    WorktreePathRetireResult(WorktreePathRetireResult),
     #[serde(rename = "worktree.procs")]
     WorktreeProcs(WorktreeProcs),
     #[serde(rename = "resource.taken")]
@@ -290,6 +294,8 @@ pub enum Known {
     SpawnStarted(SpawnStarted),
     #[serde(rename = "spawn.result")]
     SpawnResult(SpawnResult),
+    #[serde(rename = "spawn.followup")]
+    SpawnFollowup(SpawnFollowup),
     #[serde(rename = "spawn.queued")]
     SpawnQueued(SpawnQueued),
     #[serde(rename = "spawn.unqueued")]
@@ -415,7 +421,7 @@ pub struct AgentStateChanged {
     pub session: Option<String>,
 }
 
-/// An agent already up seen again in the same pane (a re-listing after a herdr reconnect): the
+/// An agent already up seen again in the same session after reconnecting: the
 /// heartbeat of the session its `agent.up` opened. Only `agent.up` opens a session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -426,9 +432,7 @@ pub struct AgentSeen {
     pub state: AgentState,
 }
 
-/// An agent's name was set by the fleet, not by herdr: the host restored the name herdr dropped
-/// when the agent restarted in its pane. Written just before the
-/// `agent.up` that carries the name; `rule` says which.
+/// Historical name restoration or adoption record, preceding the matching `agent.up`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentRenamed {
@@ -557,8 +561,10 @@ pub struct HostStats {
     pub rings: u64,
     /// Rings that failed or were not followed by `working`.
     pub ring_failures: u64,
-    /// Failed herdr calls and dropped herdr subscriptions.
-    pub herdr_errors: u64,
+    /// Failed OpenCode calls and dropped subscriptions. Keep the journal wire key
+    /// readable by earlier hubs, whose decoder rejects unknown fields.
+    #[serde(rename = "herdr_errors", alias = "opencode_errors")]
+    pub opencode_errors: u64,
     /// Events this host could neither send nor spool.
     pub write_failures: u64,
     /// Events this host sent to the spool instead of the hub.
@@ -592,6 +598,9 @@ pub struct AgentUsage {
 #[serde(deny_unknown_fields)]
 pub struct AgentRole {
     pub agent: String,
+    /// Roles plugin model role, independent of Fleet responsibility level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub level: Option<Level>,
     /// Whom the agent reports to.
@@ -661,10 +670,10 @@ pub struct WorktreeState {
     /// never started): it holds no work of its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_main: bool,
-    /// A linked worktree under herdr's worktree directory, where herdr and `agent-fleet spawn`
-    /// create them: only these can be `forgotten`.
+    /// Legacy tree classification. Never sufficient proof of ownership for removal.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub herdr: bool,
+    #[serde(rename = "herdr")]
+    pub fleet_managed: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -748,7 +757,7 @@ pub struct KillRefused {
     pub reason: String,
 }
 
-/// `agent-fleet hook bash` refused `command` (the herdr argv it found, joined): it types into
+/// `agent-fleet hook bash` refused `command`: it types into
 /// `pane` on `host`, which `agent` holds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -792,6 +801,29 @@ pub struct WorktreeRetireEnded {
     /// The `at` of the `worktree.retiring` this ends: the attempt. An end of any other attempt
     /// is refused (#505).
     pub at: DateTime<Utc>,
+}
+
+/// An operator asks one host to retire exactly one absolute worktree path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreePathRetireRequested {
+    pub host: String,
+    pub server: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decide: Option<String>,
+}
+
+/// A host's terminal answer; this never retires an agent or releases its tasks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorktreePathRetireResult {
+    pub host: String,
+    pub path: String,
+    pub ok: bool,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -958,7 +990,7 @@ pub struct MsgDelivered {
 #[serde(deny_unknown_fields)]
 pub struct MsgRead {}
 
-/// An agent program running outside every herdr pane tree on `host`, reported by the host's
+/// An unmanaged agent program on `host`, reported by the host's
 /// process scan. `procs: 0`-style clearing: the next scan without it sends the same event minus
 /// `program`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1213,7 +1245,7 @@ pub struct SpawnRequested {
     /// The full id it will have: `agent:<host>/<session>/<name>`.
     pub agent: String,
     pub host: String,
-    /// The herdr session it runs in.
+    /// Logical server label used in the Fleet agent address.
     pub session: String,
     /// `owner/repo`; the host maps it to a checkout (`agent-fleet repo add`, `host --repo`).
     pub repo: String,
@@ -1224,6 +1256,9 @@ pub struct SpawnRequested {
     /// `env` and the `ready` script from its checkout's `.agent-fleet/fleet.toml`, else the machine's
     /// — a request never carries executable configuration.
     pub profile: String,
+    /// Explicit Roles plugin selection, overriding profile and level defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_role: Option<String>,
     /// The rendered brief.
     pub brief: String,
     /// The `agent.role` level declared once the agent is up.
@@ -1291,6 +1326,26 @@ pub struct SpawnResult {
     pub worktree: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Non-fatal launch warning, such as use of a fallback model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// A conditional request materialized as an ordinary event by the hub sequencer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnFollowup {
+    pub generation: String,
+    pub effect: SpawnFollowupEffect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_role: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnFollowupEffect {
+    Role,
+    Task,
 }
 
 /// The host began the `spawn.requested` named by `re` and will run it. Written before the host
@@ -1708,6 +1763,8 @@ impl Known {
             Self::WorktreeGone(_) => "worktree.gone",
             Self::WorktreeRetiring(_) => "worktree.retiring",
             Self::WorktreeRetireEnded(_) => "worktree.retire_ended",
+            Self::WorktreePathRetireRequested(_) => "worktree.path_retire_requested",
+            Self::WorktreePathRetireResult(_) => "worktree.path_retire_result",
             Self::WorktreeProcs(_) => "worktree.procs",
             Self::ResourceTaken(_) => "resource.taken",
             Self::ResourceWaiting(_) => "resource.waiting",
@@ -1733,6 +1790,7 @@ impl Known {
             Self::SpawnRequested(_) => "spawn.requested",
             Self::SpawnStarted(_) => "spawn.started",
             Self::SpawnResult(_) => "spawn.result",
+            Self::SpawnFollowup(_) => "spawn.followup",
             Self::SpawnQueued(_) => "spawn.queued",
             Self::SpawnUnqueued(_) => "spawn.unqueued",
             Self::SpawnRetry(_) => "spawn.retry",
@@ -1765,9 +1823,8 @@ impl Known {
         }
     }
 
-    /// Actor kinds allowed to write this type. `human` appears only where the board's answer
-    /// channel writes it (`ask.answered`, and the `msg.sent` that carries it); `POST /events`
-    /// refuses every human actor.
+    /// Actor kinds allowed to write this type. Apart from the board's answer channel,
+    /// `human:operator` may issue only the path-scoped request with the shared token.
     pub fn writers(&self) -> &'static [ActorKind] {
         use ActorKind::*;
         match self {
@@ -1797,6 +1854,7 @@ impl Known {
             Self::MsgDelivered(_)
             | Self::SpawnStarted(_)
             | Self::SpawnResult(_)
+            | Self::SpawnFollowup(_)
             | Self::SpawnRetry(_)
             | Self::RetireResult(_)
             | Self::TreesResult(_)
@@ -1804,6 +1862,8 @@ impl Known {
             | Self::UpdateRequested(_)
             | Self::UpdateResult(_)
             | Self::SweepResult(_) => &[Host],
+            Self::WorktreePathRetireResult(_) => &[Host],
+            Self::WorktreePathRetireRequested(_) => &[Human],
             Self::SweepRequested(_) => &[Agent, Host, Human],
             Self::Handoff(_)
             | Self::MsgRead(_)
@@ -1848,6 +1908,7 @@ impl Known {
                 | Self::MsgRead(_)
                 | Self::SpawnStarted(_)
                 | Self::SpawnResult(_)
+                | Self::SpawnFollowup(_)
                 | Self::SpawnUnqueued(_)
                 | Self::SpawnRetry(_)
                 | Self::RetireResult(_)
@@ -1855,6 +1916,7 @@ impl Known {
                 | Self::MergeResult(_)
                 | Self::UpdateResult(_)
                 | Self::SweepResult(_)
+                | Self::WorktreePathRetireResult(_)
         )
     }
 }
@@ -1928,8 +1990,11 @@ pub fn parse_human(raw: &Value) -> Result<Envelope<Known>, Reject> {
 }
 
 fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
-    // Checked before the shape, so a human event is refused as such whatever else is wrong with it.
-    if !human_channel && raw.pointer("/actor/kind").and_then(Value::as_str) == Some("human") {
+    // Human writes remain board-only except this operator-only, hub-authorized request.
+    if !human_channel
+        && raw.pointer("/actor/kind").and_then(Value::as_str) == Some("human")
+        && raw.get("type").and_then(Value::as_str) != Some("worktree.path_retire_requested")
+    {
         return Err(Reject::Forbidden(
             "actor.kind=human: v1 has no human channel".into(),
         ));
@@ -2057,7 +2122,7 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
     Ok(e)
 }
 
-/// The `agent-fleet api schema` document, laid out like herdr's `api schema`.
+/// The `agent-fleet api schema` document.
 pub fn api_schema() -> Value {
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",

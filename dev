@@ -2,7 +2,7 @@
 # Developer helpers for this repository: `agent-fleet dev`, built from this checkout.
 #
 #   ./dev up hub           a throwaway hub for this worktree (.agent-fleet/dev.toml); add `host`
-#                          from a herdr pane; `set -a; eval "$(./dev env)"; set +a` points your
+#                          with an isolated OPENCODE_SERVER_URL; `set -a; eval "$(./dev env)"; set +a` points your
 #                          shell's agent-fleet at it
 #   ./dev status | logs | down [--release]
 #   ./dev agents | prs     the fleet's agents in this repo, your open PRs and their health

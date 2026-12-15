@@ -1,91 +1,102 @@
 # agent-fleet
 
-agent-fleet helps you run several AI coding agents at the same time. The agents (Claude Code,
-Codex, OMP, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
-few. agent-fleet starts each agent on a GitHub issue in its own worktree, shows what every agent
-is doing, gives each task one owner, delivers messages, and finds stuck agents, stray processes
-and forgotten worktrees. One Rust binary, no runtime. Linux and macOS.
+Agent Fleet coordinates coding agents running in OpenCode V2 sessions. A hub keeps the event
+journal, hosts watch sessions and worktrees, and the CLI sends tasks and messages. Linux and
+macOS are supported.
 
-![The hub keeps the event log; a host on each machine sends events up and keeps a replica of the log, and watches the agents' herdr panes](docs/images/hub-and-hosts.gif)
+**Historical illustration:** this animation shows the former terminal backend, not OpenCode V2.
+
+![Historical diagram of the hub and hosts watching agents in terminal panes](docs/images/hub-and-hosts.gif)
 
 ## Install
 
-You need Rust, [herdr](https://herdr.dev), git, [gh](https://cli.github.com) (signed in) and
-lsof. Keep the clone on `main`: `self-update` pulls it later.
-
-```sh
-git clone https://github.com/kirmalyshev/agent-fleet
-cd agent-fleet
-cargo install --locked --path .        # puts agent-fleet in ~/.cargo/bin
-agent-fleet init                       # this machine's fleet.toml, brief.md and coordinator.md
-```
-
-Using Herdr App without the herdr TUI? The optional [local adapter](contrib/herdr-app/README.md)
-runs a separate hub and host and can start a managed [OMP](https://github.com/can1357/oh-my-pi)
-research team in an existing checkout. The normal CLI does not need the adapter or Python.
+Build from the source checkout with Rust and Cargo. See [Prerequisites and installation](docs/GUIDE.md#install) for the steps and required tools.
 
 ## Quick start
 
-On one machine, with herdr running:
+Build the binary in the usual Rust environment, start an OpenCode V2 server and configure
+`OPENCODE_SERVER_URL`. Then:
 
 ```sh
-agent-fleet hub &                      # the event log; first start writes a token file
-agent-fleet host &                     # in a herdr pane; elsewhere add --herdr-socket and --session
-export AGENT_FLEET_AGENT=agent:laptop/main/me   # outside an agent pane: who you are
-cd <checkout of owner/repo>
-agent-fleet repo add owner/repo        # connect the repository
-agent-fleet spawn owner/repo#123       # an agent on issue 123, in its own worktree and pane
-agent-fleet ps                         # what every agent is doing
-agent-fleet tui                        # watch and steer the fleet
-agent-fleet retire <agent>             # close the agent and remove its worktree
+agent-fleet init
+agent-fleet hub &
+agent-fleet host --server local --opencode-url "$OPENCODE_SERVER_URL" &
+agent-fleet repo add owner/repo /path/to/checkout
+agent-fleet --as agent:host/local/operator coordinator opencode --repo owner/repo --profile impl --role slow --task "Coordinate this fleet"
+agent-fleet ps
 ```
+
+The `--as` identity is an example: use an agent identity authorized by your hub token and the
+actual Fleet host and server labels. The coordinator runs as a managed root-coordinator session,
+not an interactive terminal. With one connected repository `--repo` may be omitted; with more
+than one it is required. Bare `agent-fleet coordinator` prints the layered prompt without
+starting a session. After the coordinator is up, it can route work with `agent-fleet spawn
+owner/repo#123 --role smol`.
+
+Configure `[profiles]`, `[roles]` and routing rules in `fleet.toml`; see
+[the example](docs/fleet.example.toml) and [the OpenCode guide](docs/OPENCODE.md). Model role precedence is explicit `--role`, profile
+role, level role, then the Roles plugin's agent default. When an explicit role cannot be
+confirmed, the profile's configured model is used as fallback and the spawn result records a
+warning. `agent-fleet role <agent> --model-role <name>` selects a model role independently of
+the agent's Fleet responsibility.
+
+A successful spawn requires evidence that the particular brief began a corresponding turn;
+creating a session or receiving an HTTP success is not enough. A session is archived rather
+than deleted. Worktree ownership and incomplete task handoffs must be checked before cleanup.
 
 ## How it works
 
-Every fact is an event in one log on the hub. The state, and every view of it, is computed
-from the events in order.
+The hub serializes events and folds them into the current fleet state. These animations are
+**historical illustrations**: their terminal panes, profile names and cleanup actions describe
+the old backend, not OpenCode V2. The text below describes the current design.
 
-![Two agents claim the same task at once: the hub gives it to the first and answers the second with 409](docs/images/claim.gif)
+![Historical animation of two task claims resolved by the hub](docs/images/claim.gif)
 
-Claiming a task is the one thing that needs the hub's answer. If someone already holds the task,
-the hub answers 409, so two agents never do the same work.
+Task ownership is decided by the hub; competing claims cannot both succeed.
 
-![An issue goes through the rules in fleet.toml, first match wins: label:agy to Gemini on linux-box, label:review to Opus, the default rule last to Devin; a profile at its cap hands the spawn to its fallback](docs/images/routing.gif)
+![Historical animation of task routing through fleet profile rules](docs/images/routing.gif)
 
-`spawn` picks the agent and the machine from the rules in `fleet.toml`, by the issue's labels and
-title; the first match wins. A
-profile at its cap or out of quota hands the work to its fallback.
+Routing rules choose a configured profile and host. Use `spawn --dry-run` to inspect a decision.
 
-![The six steps of a task: issue, spawn, work, PR with verdict, gate and merge, retire; a red gate sends the agent back to work](docs/images/task-life.gif)
+![Historical animation of an issue moving through review and retirement](docs/images/task-life.gif)
 
-One issue, one branch, one pull request. `merge` needs a READY verdict on the hub
-(`agent-fleet verdict <owner/repo>#<pr> READY <full head sha>`, from the reviewer or a lead —
-never the implementer) and a green gate; `retire` then closes the pane and removes the worktree.
+Work moves from assignment through review and a merge gate; retirement is a separate checked
+operation. Untransferred or uncommitted work must not be discarded.
 
-![A tell as a doorbell: msg.sent reaches the hub, the recipient's host types it into the pane, sees the agent start working and writes msg.delivered; the agent marks it read](docs/images/doorbell.gif)
+![Historical animation of a message delivered to an agent terminal](docs/images/doorbell.gif)
 
-`agent-fleet tell` is a doorbell. The host types the message into the agent's prompt and records
-`msg.delivered` when the agent starts working; a message without it is visibly lost and retried.
+A tell is delivered to the target OpenCode session; the host needs evidence tying that message
+to its turn before recording delivery. Reading it is a separate acknowledgement.
 
-![Agent states: working, idle or blocked, agent.stuck with its cause, back to working when the lead answers; done once the PR is merged, then retired](docs/images/agent-states.gif)
+![Historical animation of agent states and escalation to a lead](docs/images/agent-states.gif)
 
-When an agent stops, the host reads the cause from the screen and tells the agent's lead. A
-process that is alive but not progressing is `HUNG`; one whose agent is gone is `ORPHAN`.
+Session activity, retries and permission requests help distinguish active, waiting and blocked
+work. The host reports findings to a lead.
 
-![What piles up (worktrees, dev slots, simulators, orphan processes, merged branches) and who cleans it: retire removes an agent's worktree, the host's watch stops orphans and reports simulators, dev clean retires finished worktrees with their dev slots and branches; below the disk floor a host takes no spawns](docs/images/cleanup.gif)
+![Historical animation of worktree and process cleanup on a host](docs/images/cleanup.gif)
 
-Three cleaners keep the disk free: `retire`, the host's watch and `agent-fleet dev clean`. Below
-the disk floor a host takes no new agents.
+V2 reports process findings without automatically stopping hogs or neighbouring sessions.
+Worktree cleanup requires ownership and host confirmation; the old animation's process-stopping
+actions do not apply.
+
+## Migration and safety
+
+Read [the migration and rollback procedure](docs/MIGRATION-OPENCODE.md) before switching an
+existing fleet. Stop the old host first, preserve the journal and configuration, and reconcile
+live work. `--takeover` is an explicit acknowledgement, not permission to delete work.
+
+OpenCode session environment is a complete replacement; `unset_env` is unsupported. Do not
+put secrets into prompts, metadata, event logs or profile configuration accessible to agents.
+Sessions on a shared server are not a security boundary between same-user processes. Process
+and CPU findings are diagnostic: Fleet does not automatically stop hogs or kill by pane. Never
+stop the shared OpenCode server or a neighbouring session to resolve such a finding.
+
+See [the protocol](docs/PROTOCOL.md), [security policy](SECURITY.md) and [contributing guide](CONTRIBUTING.md).
 
 ## More
 
-- [docs/GUIDE.md](docs/GUIDE.md): the whole manual. Setup and services, wiring the agents, the
-  TUI, configuration, routing, roles, the glossary, security and
-  [every command](docs/GUIDE.md#commands).
-- [docs/PROTOCOL.md](docs/PROTOCOL.md): the spec. Events, the rules the hub enforces, the HTTP
-  API, doorbells, presence, spawning, self-update, killing processes.
-- [docs/](docs/README.md): the other documents.
-- [CONTRIBUTING.md](CONTRIBUTING.md): build, test, the code map and the conventions.
-- [SECURITY.md](SECURITY.md): the trust model and how to report a vulnerability.
+- [Guide](docs/GUIDE.md): setup, operations, roles and commands.
+- [OpenCode V2](docs/OPENCODE.md): session and model-role integration.
+- [Migration and rollback](docs/MIGRATION-OPENCODE.md): checks before switching backends.
 
 MIT licensed. See [LICENSE](LICENSE).

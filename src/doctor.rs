@@ -76,8 +76,8 @@ const SHARED_BY_ALL: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Finding {
     /// `stale`, `hung`, `heavy`, `duplicate`, `forgotten`, `unpushed`, `orphan`, `hog`, `breach`,
-    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-pane`, `host`, `path`, `target`, `rotate`, `bug`.
-    /// `orphan-pr`, `tmp`, `unknown-pane` and `path` are added by `main`; `bug` by `self_check`.
+    /// `queued`, `undelivered`, `refused`, `role`, `quota`, `spawn`, `unanswered`, `unmanaged`, `stalled`, `build`, `update`, `orphan-pr`, `tmp`, `unknown-session`, `host`, `path`, `target`, `rotate`, `bug`.
+    /// `orphan-pr`, `tmp`, `unknown-session` and `path` are added by `main`; `bug` by `self_check`.
     pub kind: &'static str,
     /// The agent id or `<host>:<path>` it is about.
     pub subject: String,
@@ -92,41 +92,34 @@ fn finding(kind: &'static str, subject: impl Into<String>, detail: String) -> Fi
     }
 }
 
-/// Agents herdr lists in the fleet's session that the hub has no record of (`panes`: pane id and
-/// the name herdr gives it): live agents nobody can reach through the fleet (#206).
-pub fn unknown_panes(
-    s: &State,
+/// A missing session and a stale generation require different remedies.
+pub fn unknown_sessions(
+    state: &State,
     host: &str,
-    session: &str,
-    panes: &[(String, Option<String>)],
+    server: &str,
+    sessions: &[crate::opencode::SessionInfo],
 ) -> Vec<Finding> {
-    let prefix = crate::spawn::agent_prefix(host, session);
-    panes
-        .iter()
-        // herdr's empty name is no name (the host takes it so)
-        .map(|(pane, name)| (pane, name.as_ref().filter(|n| !n.is_empty())))
-        .filter(|(pane, name)| {
-            let named = format!("{prefix}{}", name.map_or(pane.as_str(), |n| n.as_str()));
-            // known by name, or by the pane (the hub's name may differ from herdr's)
-            !s.agents.contains_key(&named)
-                && !s
-                    .agents
-                    .iter()
-                    .any(|(id, a)| id.starts_with(&prefix) && a.pane.as_deref() == Some(pane))
-        })
-        .map(|(pane, name)| {
-            let fix = name.map_or("<name>", |n| n.as_str());
-            finding(
-                "unknown-pane",
-                format!("{host}:{pane}"),
-                format!(
-                    "herdr has an agent in {pane}{} that the hub does not know; \
-                     agent-fleet adopt {pane} {fix}",
-                    name.map_or(String::new(), |n| format!(" ({n})"))
-                ),
-            )
-        })
-        .collect()
+    let prefix = crate::spawn::agent_prefix(host, server);
+    sessions.iter().filter_map(|session| {
+        let meta = session.fleet.as_ref()?;
+        if session.archived || meta.host != host || meta.server != server
+            || meta.agent != format!("{prefix}{}", meta.name) {
+            return None;
+        }
+        let id = &session.id;
+        let detail = match state.agents.get(&meta.agent) {
+            Some(birth) if birth.pane.as_deref() == Some(id) => return None,
+            Some(_) => format!("another session holds {}; check rotation before adoption", meta.agent),
+            None => {
+                if meta.spawn.as_ref().and_then(|id| state.spawns.get(id))
+                    .is_some_and(|s| s.request.agent == meta.agent && s.result().is_none()) {
+                    return None;
+                }
+                format!("OpenCode session for {} missing from hub; verify ownership before agent-fleet adopt {id}", meta.agent)
+            }
+        };
+        Some(finding("unknown-session", format!("{host}:{id}"), detail))
+    }).collect()
 }
 
 /// A devin's compactions count only from its `PostCompaction` hook (#651): without it its
@@ -238,7 +231,7 @@ fn containing<'a>(s: &'a State, host: &str, dir: &str) -> Option<(&'a String, &'
         .max_by_key(|(_, w)| w.state.path.len())
 }
 
-/// #455: the worktrees on `host` the fleet made (herdr or a spawn) that no agent holds, with
+/// #455: the worktrees on `host` the fleet made (verified Fleet marker) that no agent holds, with
 /// commits on no remote that main does not already hold (a squash-merged branch whose remote
 /// was pruned), agentless for `ORPHAN_ASK` (`Worktree::agentless_since`). Each is the coordinator's to ask about;
 /// nothing pushes them.
@@ -252,7 +245,7 @@ pub fn orphan_asks<'a>(
         .iter()
         .filter(|(key, w)| {
             w.state.host == host
-                && w.state.herdr
+                && w.state.fleet_managed
                 && w.state.unpushed > 0
                 && !w.state.in_main
                 && now - w.agentless_since() >= ORPHAN_ASK
@@ -753,6 +746,7 @@ fn told(s: &State, id: &str) -> String {
 /// signal. `dir` is absent when the proof recorded no cwd: only the legacy proof fails its
 /// cwd re-check closed there rather than treating `/` as proof.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg(test)]
 pub struct Killable {
     pub dir: Option<String>,
     pub scan_proof: Option<crate::state::ProcProof>,
@@ -765,6 +759,7 @@ pub struct Killable {
 /// permission only through `may_kill`. A worktree group's pid list carries no start time, so
 /// its legacy proof is bounded by the scan's process-table read time instead: a pid reused
 /// after that scan started later than the evidence and is not its process.
+#[cfg(test)]
 pub fn proof_attempt(proof: &Killable, live_started: Option<DateTime<Utc>>) -> bool {
     match (&proof.scan_proof, proof.evidence_at) {
         (Some(p), _) => crate::proof::may_kill(Some(p), live_started).is_ok(),
@@ -777,6 +772,7 @@ pub fn proof_attempt(proof: &Killable, live_started: Option<DateTime<Utc>>) -> b
 /// worktree-group proof is cwd-backed and its directory is mandatory; an explicit scan
 /// proof recorded without one is not cwd-backed, so its process-attempt identity alone is
 /// the permission `may_kill` re-checks.
+#[cfg(test)]
 pub fn proof_cwd_matches(proof: &Killable, cwd: Option<&str>) -> bool {
     if let Some(o) = proof
         .scan_proof
@@ -816,6 +812,7 @@ pub fn legacy_proof_permits(
 /// Pids on `host` that doctor proves orphaned. A repo's main checkout is never included:
 /// its processes may be the human's. The host's own `proc.orphaned` proofs — a reparented
 /// tool whose device is gone, a lock whose recorded owner died — count the same.
+#[cfg(test)]
 pub fn killable(
     s: &State,
     now: DateTime<Utc>,
@@ -892,6 +889,7 @@ fn kept_pid(s: &State, host: &str, pid: u32, now: DateTime<Utc>) -> bool {
 /// Pids on `host` a `proc.hung` report names, with when it was first found hung: a live
 /// process with that pid that started later is not the one that hung. Only a report the host
 /// confirmed within `HUNG_FRESH` counts: one nobody re-checks proves nothing for `kill`.
+#[cfg(test)]
 pub fn hung_pids(
     s: &State,
     host: &str,
@@ -1133,16 +1131,16 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
                 })
                 .map(u32::to_string)
                 .collect();
-            let kill = if pids.is_empty() {
+            let evidence = if pids.is_empty() {
                 String::new()
             } else {
-                format!(": kill {}", pids.join(" "))
+                format!(": observed PIDs {}", pids.join(" "))
             };
             out.push(finding(
                 "orphan",
                 key,
                 format!(
-                    "{} ({names}) still running in this deleted worktree, {}{kill}",
+                    "{} ({names}) still running in this deleted worktree, {}{evidence}",
                     procs(p.procs),
                     mb(p.rss_kb),
                 ),
@@ -1167,10 +1165,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         let how = if p.report_only() {
             format!("reparented {}, {}", o.pid, o.why)
         } else {
-            format!(
-                "reparented {}, {} — kill: agent-fleet kill {}",
-                o.pid, o.why, o.pid
-            )
+            format!("reparented {}, {} — observed PIDs: {}", o.pid, o.why, o.pid)
         };
         out.push(finding("orphan", key, how));
     }
@@ -1229,7 +1224,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             && !d.pids.is_empty()
         {
             let pids: Vec<String> = d.pids.iter().map(u32::to_string).collect();
-            detail += &format!(" — kill: agent-fleet kill {}", pids.join(" "));
+            detail += &format!(" — observed PIDs: {}", pids.join(" "));
         } else {
             detail += "; no orphan proof: report only";
         }
@@ -1300,7 +1295,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             "hung",
             key.clone(),
             format!(
-                "{} (pid {}{up}{}) hung {}: {} — kill: agent-fleet kill {}",
+                "{} (pid {}{up}{}) hung {}: {} — observed PIDs: {}",
                 h.command
                     .as_deref()
                     .map_or("?".into(), crate::watch::short_cmd),
@@ -1333,10 +1328,10 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             n if n == st.dirty => " (only submodule pointers moved)".into(),
             n => format!(" ({n} of them submodule pointers)"),
         };
-        // Only a worktree herdr or spawn made is the fleet's to call forgotten: a main checkout
+        // Only a worktree Fleet made is the fleet's to call forgotten: a main checkout
         // or a scratch worktree an agent once stood in is somebody's own.
         if !workers.contains_key(key) {
-            if st.herdr && unsaved && unchanged >= UNPUSHED {
+            if st.fleet_managed && unsaved && unchanged >= UNPUSHED {
                 out.push(finding(
                     "forgotten",
                     key,
@@ -1348,7 +1343,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
                     ),
                 ));
             } else if !unsaved
-                && st.herdr
+                && st.fleet_managed
                 && (now - st.last_commit >= ABANDONED
                     || (!running.is_empty() && unchanged >= LEFTOVER))
             {
@@ -1460,7 +1455,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             out.push(finding(
                 "unmanaged",
                 id,
-                format!("pane agent with no spawn record, in {wt}"),
+                format!("session with no spawn record, in {wt}"),
             ));
         }
     }
@@ -1469,7 +1464,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
             "unmanaged",
             format!("{}:pid {}", u.host, u.pid),
             format!(
-                "{} running outside herdr in {} for {}",
+                "{} running outside Fleet in {} for {}",
                 u.program,
                 u.cwd.as_deref().unwrap_or("?"),
                 ago(now, u.since)
@@ -1686,44 +1681,40 @@ mod tests {
         assert!(f[0].detail.contains("agent_pane_busy"), "{}", f[0].detail);
     }
 
-    #[test]
-    fn a_herdr_agent_the_hub_lacks_is_a_finding_with_the_adopt_command() {
-        use crate::event::AgentState;
-        let mut s = State::default();
-        s.agents.insert(
+    #[tokio::test]
+    async fn only_managed_sessions_missing_from_hub_suggest_adopt() {
+        let fake = crate::opencode_fake::FakeOc::start("test", "s").await;
+        fake.insert_session("ses_lost", "lost", "h", "s", "test");
+        fake.insert_session("ses_other", "b", "other", "s", "test");
+        fake.insert_session("ses_known", "known", "h", "s", "test");
+        fake.insert_session("ses_stale", "known", "h", "s", "test");
+        fake.insert_unmanaged("ses_outside");
+        let mut state = State::default();
+        state.agents.insert(
             "agent:h/s/known".into(),
-            crate::state::Agent {
+            Agent {
                 life: String::new(),
                 host: "h".into(),
                 kind: None,
-                pane: None,
+                pane: Some("ses_known".into()),
                 state: AgentState::Idle,
                 since: Utc::now(),
                 worked: None,
                 finished: None,
-                session: String::new(),
+                session: "g".into(),
                 usage: None,
             },
         );
-        let panes = [
-            ("w1:p1".to_string(), Some("known".to_string())),
-            ("w2:p1".to_string(), Some("lost".to_string())),
-            ("w3:p1".to_string(), None),
-        ];
-        let got = unknown_panes(&s, "h", "s", &panes);
-        assert_eq!(got.len(), 2, "{got:?}");
-        // an empty herdr name is no name; a pane the hub holds under another name is known
-        s.agents.get_mut("agent:h/s/known").unwrap().pane = Some("w4:p1".into());
-        let odd = [
-            ("w4:p1".to_string(), Some("renamed-in-herdr".to_string())),
-            ("w5:p1".to_string(), Some(String::new())),
-        ];
-        let got2 = unknown_panes(&s, "h", "s", &odd);
-        assert_eq!(got2.len(), 1, "{got2:?}");
-        assert!(got2[0].detail.contains("adopt w5:p1 <name>"));
-        assert_eq!(got[0].subject, "h:w2:p1");
-        assert!(got[0].detail.ends_with("agent-fleet adopt w2:p1 lost"));
-        assert!(got[1].detail.contains("adopt w3:p1 <name>"));
+        let got = unknown_sessions(&state, "h", "s", &fake.oc.list().await.unwrap());
+        assert_eq!(got.len(), 2);
+        assert!(
+            got.iter()
+                .any(|f| f.detail.ends_with("agent-fleet adopt ses_lost"))
+        );
+        assert!(
+            got.iter()
+                .any(|f| f.subject == "h:ses_stale" && !f.detail.contains("agent-fleet adopt"))
+        );
     }
 
     use super::*;
@@ -1736,6 +1727,7 @@ mod tests {
         // notices; only once that is answered does its own lead take them.
         let now = Utc::now();
         let role = |lead: Option<&str>| crate::state::Role {
+            model_role: None,
             level: Level::Implementer,
             lead: lead.map(str::to_string),
             domain: None,
@@ -1774,6 +1766,7 @@ mod tests {
         let root = "agent:h/s/root";
         let mut s = State::default();
         let role = |lead: Option<&str>| crate::state::Role {
+            model_role: None,
             level: Level::Implementer,
             lead: lead.map(str::to_string),
             domain: None,
@@ -1840,7 +1833,7 @@ mod tests {
                 files: files.iter().map(|f| f.to_string()).collect(),
                 last_commit: since,
                 in_main: false,
-                herdr: true,
+                fleet_managed: true,
             },
             since,
             orphaned: None,
@@ -1920,6 +1913,7 @@ mod tests {
         )
         .with_answer_for_test(
             Some(crate::event::SpawnResult {
+                detail: None,
                 agent: id.into(),
                 ok: true,
                 pane: None,
@@ -2007,7 +2001,7 @@ mod tests {
         };
         let own = WorktreeState {
             path: "/w/own".into(),
-            herdr: false,
+            fleet_managed: false,
             ..w.clone()
         };
         let mut s = State::fold(&[
@@ -2738,7 +2732,11 @@ mod tests {
             kinds(&f),
             vec![("orphan", "h:/w/gone"), ("forgotten", "h:/w/old")]
         );
-        assert!(f[0].detail.ends_with("kill 41 42"), "{}", f[0].detail);
+        assert!(
+            f[0].detail.ends_with("observed PIDs 41 42"),
+            "{}",
+            f[0].detail
+        );
         // Explicit proof state vetoes the legacy group proof in the kill line too:
         // a service-owned pid and a report-only stray are not advertised to `kill`.
         s.worktree_procs
@@ -2775,7 +2773,11 @@ mod tests {
             .iter()
             .find(|f| f.kind == "orphan" && f.subject == "h:/w/gone")
             .unwrap();
-        assert!(orphan.detail.ends_with(": kill 43"), "{}", orphan.detail);
+        assert!(
+            orphan.detail.ends_with(": observed PIDs 43"),
+            "{}",
+            orphan.detail
+        );
         let forgotten = f
             .iter()
             .find(|f| f.kind == "forgotten" && f.subject == "h:/w/old")
@@ -3125,6 +3127,7 @@ mod tests {
     fn a_watch_notice_initially_goes_to_a_live_agent_alone() {
         let now = Utc::now();
         let role = |level: Level, lead: Option<&str>| crate::state::Role {
+            model_role: None,
             level,
             lead: lead.map(str::to_string),
             domain: None,
@@ -3198,7 +3201,7 @@ mod tests {
             f[0].detail.contains("bash scripts/e2e.sh (pid 30")
                 && f[0].detail.contains("o-1")
                 && f[0].detail.contains("0% CPU")
-                && f[0].detail.ends_with("agent-fleet kill 30 31"),
+                && f[0].detail.ends_with("observed PIDs: 30 31"),
             "{}",
             f[0].detail
         );
@@ -3258,7 +3261,8 @@ mod tests {
         assert!(
             hog.detail.contains("83% CPU over 2 processes")
                 && hog.detail.contains("launchd(1) → bash(100) → python(101)")
-                && hog.detail.contains("agent-fleet kill 100 101"),
+                && hog.detail.contains("observed PIDs: 100 101")
+                && !hog.detail.contains("agent-fleet kill"),
             "{}",
             hog.detail
         );
@@ -3600,9 +3604,9 @@ mod tests {
     }
 
     #[test]
-    fn only_a_worktree_herdr_made_is_forgotten() {
-        // A main checkout, or a linked worktree outside herdr's directory (a scratchpad): the
-        // host reports neither as herdr's, dirty or clean, with processes or without.
+    fn only_a_fleet_made_worktree_is_forgotten() {
+        // A main checkout, or a linked worktree outside Fleet's directory (a scratchpad): the
+        // host reports neither as Fleet's, dirty or clean, with processes or without.
         for main in [true, false] {
             for dirty in [2, 0] {
                 let (mut s, now) = leftover_state(false);
@@ -3610,7 +3614,7 @@ mod tests {
                 if main {
                     w.state.repo = w.state.path.clone();
                 }
-                w.state.herdr = false;
+                w.state.fleet_managed = false;
                 w.state.dirty = dirty;
                 w.state.last_commit = now - Duration::days(5);
                 w.since = now - Duration::hours(2);
@@ -3801,6 +3805,7 @@ mod tests {
         let now = Utc::now();
         let mut s = State::default();
         let role = |level: Level, lead: Option<&str>| Role {
+            model_role: None,
             level,
             lead: lead.map(str::to_string),
             domain: None,
@@ -3924,6 +3929,7 @@ mod tests {
         s.roles.insert(
             "agent:h/s/worker".into(),
             Role {
+                model_role: None,
                 level: Level::Implementer,
                 lead: Some("agent:h/s/lead".into()),
                 domain: None,
@@ -3935,6 +3941,7 @@ mod tests {
         s.roles.insert(
             "agent:h/s/ghost".into(),
             Role {
+                model_role: None,
                 level: Level::Implementer,
                 lead: Some("agent:h/s/lead".into()),
                 domain: None,
@@ -3957,6 +3964,7 @@ mod tests {
                 .insert(id.into(), agent(AgentState::Working, now, "/w/a", 50, 1));
         }
         let role = |lead: Option<&str>| Role {
+            model_role: None,
             level: Level::DomainLead,
             lead: lead.map(str::to_string),
             domain: None,
@@ -3985,6 +3993,7 @@ mod tests {
             s.roles.insert(
                 id.into(),
                 Role {
+                    model_role: None,
                     level: Level::RootCoordinator,
                     lead: None,
                     domain: None,
@@ -4237,7 +4246,7 @@ mod tests {
                 host: "h".into(),
                 pane: pane.into(),
                 agent: "dv".into(),
-                command: format!("herdr pane send-text {pane} hi"),
+                command: format!("opencode prompt {pane} hi"),
                 ts,
             });
         }
@@ -4266,6 +4275,7 @@ mod tests {
             )
             .with_answer_for_test(
                 Some(crate::event::SpawnResult {
+                    detail: None,
                     agent: id.into(),
                     ok,
                     pane: None,
@@ -4411,6 +4421,7 @@ mod tests {
         s.roles.insert(
             id.into(),
             crate::state::Role {
+                model_role: None,
                 level: Level::RootCoordinator,
                 lead: None,
                 domain: None,

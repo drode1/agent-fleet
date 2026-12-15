@@ -1,5 +1,5 @@
 //! Per-agent scratch dir, outside any checkout: `<cache dir>/agent-fleet/tmp/<session>/<name>`,
-//! exported as TMPDIR/TMP/TEMP into the agent's pane at spawn. The host removes it when the pane
+//! supplied as TMPDIR/TMP/TEMP in the OpenCode session environment. The host removes it when the session
 //! closes or the spawn fails; doctor sizes it.
 //! Outside the worktree so a tool that walks the repository never meets the agent's mktemps.
 
@@ -38,12 +38,6 @@ pub fn dir(agent: &str) -> Option<PathBuf> {
     dir_in(&base()?, agent)
 }
 
-/// Shell line for the agent's pane: make `dir` and point TMPDIR/TMP/TEMP at it.
-pub fn export_line(dir: &Path) -> String {
-    let q = format!("'{}'", dir.display().to_string().replace('\'', r"'\''"));
-    format!("mkdir -p {q} && export TMPDIR={q} TMP={q} TEMP={q}")
-}
-
 /// Removes `dir` and everything in it; a missing one is already removed.
 pub fn remove(dir: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir_all(dir) {
@@ -76,21 +70,6 @@ pub fn size(d: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-
-    fn git(d: &Path, a: &[&str]) -> bool {
-        Command::new("git")
-            .arg("-C")
-            .arg(d)
-            .args(a)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .output()
-            .unwrap()
-            .status
-            .success()
-    }
-
     #[test]
     fn the_dir_is_session_then_name_under_the_base_and_never_leaves_it() {
         let b = Path::new("/c/agent-fleet/tmp");
@@ -121,14 +100,6 @@ mod tests {
     }
 
     #[test]
-    fn export_line_points_all_three_vars_at_the_dir_and_quotes() {
-        let l = export_line(Path::new("/c/it's/o-1"));
-        for v in ["TMPDIR", "TMP", "TEMP"] {
-            assert!(l.contains(&format!("{v}='/c/it'\\''s/o-1'")), "{l}");
-        }
-    }
-
-    #[test]
     fn size_sums_nested_files_and_is_zero_when_missing() {
         let d = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(d.path().join("a/b")).unwrap();
@@ -147,40 +118,5 @@ mod tests {
         remove(&s).unwrap();
         assert!(!s.exists());
         remove(&s).unwrap();
-    }
-
-    /// The agent's case end to end: a shell mktemp after the export line lands in the scratch
-    /// dir, and the worktree it ran in shows nothing for git or a tree walk to see.
-    #[test]
-    fn the_export_line_makes_a_shell_mktemp_land_outside_the_worktree() {
-        let d = tempfile::tempdir().unwrap();
-        let wt = d.path().join("wt");
-        std::fs::create_dir(&wt).unwrap();
-        assert!(git(&wt, &["init", "-q"]));
-        let scratch = dir_in(&d.path().join("cache"), "agent:h/s/o-1").unwrap();
-        let out = Command::new("sh")
-            .arg("-c")
-            .arg(format!(
-                "{} && mktemp \"$TMPDIR/x.XXXXXX\"",
-                export_line(&scratch)
-            ))
-            .current_dir(&wt)
-            .env_remove("TMPDIR")
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{out:?}");
-        let made = String::from_utf8(out.stdout).unwrap();
-        for p in made.lines() {
-            assert!(Path::new(p).starts_with(&scratch), "{made}");
-        }
-        assert_eq!(
-            std::fs::read_dir(&wt)
-                .unwrap()
-                .flatten()
-                .map(|e| e.file_name())
-                .collect::<Vec<_>>(),
-            [".git"],
-            "the worktree holds only its .git"
-        );
     }
 }

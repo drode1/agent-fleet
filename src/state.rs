@@ -85,6 +85,9 @@ pub struct State {
     /// `<host>:<path>` (#505).
     #[serde(default)]
     pub retiring: BTreeMap<String, RetiringTree>,
+    /// Single-path requests, including the exact durable attempt that took them.
+    #[serde(default)]
+    pub path_retires: BTreeMap<String, PathRetire>,
     /// When each tree was last reported gone (`worktree.gone`), by `<host>:<path>`: a
     /// `worktree.state` observed before it does not bring the tree back (the table's `Gone`
     /// refuses a revival).
@@ -99,7 +102,7 @@ pub struct State {
     /// The latest kills `agent-fleet kill` refused, oldest first; at most `MAX_REFUSED`.
     #[serde(default)]
     pub refused_kills: Vec<RefusedKill>,
-    /// The latest herdr writes into another agent's pane `hook bash` refused, oldest first; at
+    /// Historical writes into another agent's pane refused by `hook bash`, oldest first; at
     /// most `MAX_REFUSED`.
     #[serde(default)]
     pub refused_panes: Vec<RefusedPane>,
@@ -146,7 +149,7 @@ pub struct State {
     /// Disk sweeps `agent-fleet sweep` asked for, by their `sweep.requested` id, kept for 24 h.
     #[serde(default)]
     pub disk_sweeps: BTreeMap<String, DiskSweep>,
-    /// Agent programs outside herdr on each host, keyed `<host>:<pid>`.
+    /// Unmanaged agent programs on each host, keyed `<host>:<pid>`.
     #[serde(default)]
     pub unmanaged: BTreeMap<String, Unmanaged>,
     /// Orphan proof and kill permission for process attempts, keyed `<host>:<pid>`. The
@@ -535,6 +538,8 @@ impl Agent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Role {
     pub level: Level,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_role: Option<String>,
     pub lead: Option<String>,
     pub domain: Option<String>,
     /// The actor that declared it.
@@ -1702,7 +1707,7 @@ pub const HOG_KEPT: chrono::Duration = chrono::Duration::hours(24);
 /// down cannot be cleared, so it ages out instead of pinning a pgid forever.
 pub const DETACHED_KEPT: chrono::Duration = chrono::Duration::days(7);
 
-/// An agent program the host's scan saw outside every herdr pane tree.
+/// An unmanaged agent program seen by the host scan.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Unmanaged {
     pub host: String,
@@ -2013,6 +2018,26 @@ pub struct Sweep {
     pub result: Option<TreesResult>,
     /// The request's `ts`.
     pub since: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum PathRetirePhase {
+    Requested,
+    Running {
+        at: DateTime<Utc>,
+    },
+    Finished {
+        result: crate::event::WorktreePathRetireResult,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PathRetire {
+    pub request: crate::event::WorktreePathRetireRequested,
+    pub by: String,
+    pub since: DateTime<Utc>,
+    pub phase: PathRetirePhase,
 }
 
 /// A `merge.requested` and the `merge.result` that answered it.
@@ -4143,6 +4168,7 @@ impl State {
 
     /// Every process-attempt proof record. The map itself stays inside the reducer so the
     /// transition table is the only production writer.
+    #[cfg(test)]
     pub fn proof_records(&self) -> impl Iterator<Item = &ProcProof> {
         self.proofs.values()
     }
@@ -4163,6 +4189,7 @@ impl State {
     }
 
     /// The service record of `<host>:<pid>`, when that is the proof state.
+    #[cfg(test)]
     pub fn service(&self, host: &str, pid: u32) -> Option<&Service> {
         self.proof(host, pid).and_then(ProcProof::service)
     }
@@ -4343,9 +4370,9 @@ impl State {
         started: Option<DateTime<Utc>>,
         now: DateTime<Utc>,
     ) -> Option<&Kept> {
-        self.proof(host, pid)
-            .and_then(ProcProof::kept)
-            .filter(|k| Some(k.started) == started && self.keep_live(k, now))
+        self.covering_keeps_for_automation(host, pid, started, None, |_| false, now)
+            .into_iter()
+            .find(|k| self.keep_live(k, now))
     }
 
     /// Whether a keep still holds at `now`: a keep with an `until` holds to its deadline —
@@ -5382,15 +5409,33 @@ impl State {
             // A retire owns the tree until it ends; the first one to start keeps it (#505).
             // Only the host it names writes either: a scoped host cannot alter another's (#505).
             Known::WorktreeRetiring(d)
-                if e.actor.id == format!("host:{}", d.host) && d.by == d.host =>
+                if e.actor.kind == crate::event::ActorKind::Host
+                    && e.actor.id == format!("host:{}", d.host)
+                    && d.by == d.host =>
             {
-                self.retiring
-                    .entry(worktree_key(&d.host, &d.path))
-                    .or_insert_with(|| RetiringTree {
-                        by: d.by.clone(),
-                        at: d.at,
-                        agent: d.agent.clone(),
-                    });
+                let key = worktree_key(&d.host, &d.path);
+                let available = !self.retiring.contains_key(&key);
+                let path_request_valid =
+                    e.re.as_ref()
+                        .and_then(|id| self.path_retires.get(id))
+                        .is_none_or(|r| {
+                            r.request.host == d.host
+                                && r.request.path == d.path
+                                && matches!(r.phase, PathRetirePhase::Requested)
+                        });
+                if available && path_request_valid {
+                    self.retiring.insert(
+                        key,
+                        RetiringTree {
+                            by: d.by.clone(),
+                            at: d.at,
+                            agent: d.agent.clone(),
+                        },
+                    );
+                    if let Some(r) = e.re.as_ref().and_then(|id| self.path_retires.get_mut(id)) {
+                        r.phase = PathRetirePhase::Running { at: d.at };
+                    }
+                }
             }
             // Only the attempt that is current ends: an older end is late.
             Known::WorktreeRetireEnded(d) if e.actor.id == format!("host:{}", d.host) => {
@@ -5400,6 +5445,34 @@ impl State {
                 }
             }
             Known::WorktreeRetiring(_) | Known::WorktreeRetireEnded(_) => {}
+            Known::WorktreePathRetireRequested(d)
+                if e.actor.kind == crate::event::ActorKind::Human
+                    && e.actor.id == "human:operator" =>
+            {
+                self.path_retires
+                    .entry(e.id.clone())
+                    .or_insert_with(|| PathRetire {
+                        request: d.clone(),
+                        by: e.actor.id.clone(),
+                        since: ts,
+                        phase: PathRetirePhase::Requested,
+                    });
+            }
+            Known::WorktreePathRetireResult(d) => {
+                if let Some(r) = e.re.as_ref().and_then(|id| self.path_retires.get_mut(id))
+                    && e.actor.kind == crate::event::ActorKind::Host
+                    && e.actor.id == format!("host:{}", r.request.host)
+                    && d.host == r.request.host
+                    && d.path == r.request.path
+                    && (matches!(r.phase, PathRetirePhase::Running { at } if d.attempt == Some(at))
+                        || matches!(r.phase, PathRetirePhase::Requested)
+                            && d.attempt.is_none()
+                            && (!d.ok || r.request.decide.as_deref() == Some("keep")))
+                {
+                    r.phase = PathRetirePhase::Finished { result: d.clone() };
+                }
+            }
+            Known::WorktreePathRetireRequested(_) => {}
             // Only the session it names, when it names one (#455).
             Known::AgentState(d) => {
                 self.agent_state(&d.agent, d.session.as_deref(), d.state, ts);
@@ -5474,13 +5547,21 @@ impl State {
             }
             // Hooks of an agent that is not up (a pane-id name after a rename) are dropped (#455).
             Known::AgentSignal(d) if !self.agents.contains_key(&d.agent) => {}
+            // The session plugin binds its signal to the observed agent.up. A delayed write
+            // must not affect the next generation, even if it has the same agent name.
+            Known::AgentSignal(d)
+                if d.program == "opencode"
+                    && !self.agents.get(&d.agent).is_some_and(|a| {
+                        !a.session.is_empty() && e.re.as_deref() == Some(a.session.as_str())
+                    }) => {}
+            // A scheduled retry does not clear an outstanding permission or other stop.
+            Known::AgentSignal(d) if d.program == "opencode" && d.signal == "retry" => {}
             // Devin CLI fires `PreCompact` for every background compaction attempt, each
             // retry of a rate-limited one included: it says nothing about the context (#651).
             Known::AgentSignal(d) if d.program == "devin" && d.signal == "compacting" => {}
             Known::AgentSignal(d) => {
-                // What proves a compaction: devin's `PostCompaction` hook, which fires only
-                // on success; the others' automatic `PreCompact`.
-                let proof = if d.program == "devin" {
+                // OpenCode can fail after compaction.started. Only the end proves success.
+                let proof = if matches!(d.program.as_str(), "devin" | "opencode") {
                     "compacted"
                 } else {
                     "compacting"
@@ -5520,7 +5601,12 @@ impl State {
                     self.episode_move(
                         &d.agent,
                         EpisodeInput::Signal {
-                            kind: SignalKind::parse(&d.signal),
+                            kind: if d.program == "opencode" && d.signal == "compaction_failed" {
+                                // End only a compaction stop; the success counter above stays unchanged.
+                                SignalKind::Compacted
+                            } else {
+                                SignalKind::parse(&d.signal)
+                            },
                             detail: d.detail.clone(),
                             program: d.program.clone(),
                             run,
@@ -5587,12 +5673,25 @@ impl State {
                     self.quotas.insert(key, q);
                 }
             }
+            Known::AgentRole(d)
+                if d.model_role.is_some()
+                    && e.re.as_deref().is_some_and(|generation| {
+                        !self
+                            .agents
+                            .get(&d.agent)
+                            .is_some_and(|a| a.session == generation)
+                    }) => {}
             Known::AgentRole(d) => {
                 if let Some(level) = d.level {
+                    let model_role = d
+                        .model_role
+                        .clone()
+                        .or_else(|| self.roles.get(&d.agent).and_then(|r| r.model_role.clone()));
                     self.roles.insert(
                         d.agent.clone(),
                         Role {
                             level,
+                            model_role,
                             lead: d.lead.clone(),
                             domain: d.domain.clone(),
                             by: e.actor.id.clone(),
@@ -6412,6 +6511,10 @@ impl State {
                     }
                 }
             }
+            // The hub materializes this command before appending; it is never journal data.
+            Known::SpawnFollowup(_) => {
+                self.unknown += 1;
+            }
             Known::RetireRequested(d) => 'ask: {
                 // The idle rule asks from a snapshot: not of an agent that works or has worked
                 // since, and not while an earlier ask of its still runs.
@@ -6682,6 +6785,8 @@ impl State {
         // SPAWN_KEPT past its answer (or its request, when it was never answered) — but never
         // while its agent is still up, so cap counting cannot lose sight of it.
         self.retires.retain(|_, r| e.ts - r.since <= SPAWN_KEPT);
+        self.path_retires
+            .retain(|_, r| e.ts - r.since <= SPAWN_KEPT);
         // An answered-ok merge can be only issued to a queue. Its request is the terminal
         // watcher's evidence for as long as the PR lifecycle is open, however long the queue
         // or a host outage lasts; once `merge.done` ends the lifecycle the record prunes.
@@ -7271,6 +7376,115 @@ impl State {
 }
 
 #[cfg(test)]
+mod path_retire_tests {
+    use super::*;
+    use crate::event::{
+        Actor, ActorKind, Envelope, Known, WorktreePathRetireRequested, WorktreePathRetireResult,
+        WorktreeRetiring,
+    };
+
+    #[test]
+    fn exact_host_attempt_and_terminal_result_are_required() {
+        let agent = Actor {
+            kind: ActorKind::Human,
+            id: "human:operator".into(),
+        };
+        let host = Actor {
+            kind: ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let req = Envelope::new(
+            agent,
+            "p",
+            Known::WorktreePathRetireRequested(WorktreePathRetireRequested {
+                host: "h".into(),
+                server: "s".into(),
+                path: "/w/a".into(),
+                decide: None,
+            }),
+        );
+        let id = req.id.clone();
+        let mut state = State::default();
+        state.tasks.insert(
+            "task:p/1".into(),
+            Task {
+                project: "p".into(),
+                title: "retained".into(),
+                url: None,
+                phase: task_phase_for_test(
+                    crate::event::TaskState::Working,
+                    Some("agent:h/s/a".into()),
+                    Utc::now(),
+                ),
+                since: Utc::now(),
+                lead: None,
+                expect: None,
+                blocked_by: BTreeSet::new(),
+                handoffs: Vec::new(),
+            },
+        );
+        state.apply(&req.into_event());
+        let at = Utc::now();
+        let start = Envelope::new(
+            host.clone(),
+            "p",
+            Known::WorktreeRetiring(WorktreeRetiring {
+                host: "h".into(),
+                path: "/w/a".into(),
+                by: "h".into(),
+                at,
+                agent: None,
+            }),
+        )
+        .re(&id);
+        state.apply(&start.into_event());
+        assert!(
+            matches!(state.path_retires[&id].phase, PathRetirePhase::Running { at: x } if x == at)
+        );
+        let result = |actor: Actor, path: &str, attempt| {
+            Envelope::new(
+                actor,
+                "p",
+                Known::WorktreePathRetireResult(WorktreePathRetireResult {
+                    host: "h".into(),
+                    path: path.into(),
+                    ok: true,
+                    text: "done".into(),
+                    attempt,
+                }),
+            )
+            .re(&id)
+            .into_event()
+        };
+        state.apply(&result(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:other".into(),
+            },
+            "/w/a",
+            Some(at),
+        ));
+        state.apply(&result(host.clone(), "/w/other", Some(at)));
+        state.apply(&result(
+            host.clone(),
+            "/w/a",
+            Some(at + chrono::Duration::seconds(1)),
+        ));
+        assert!(matches!(
+            state.path_retires[&id].phase,
+            PathRetirePhase::Running { .. }
+        ));
+        state.apply(&result(host.clone(), "/w/a", Some(at)));
+        state.apply(&result(host, "/w/a", Some(at)));
+        assert!(matches!(
+            state.path_retires[&id].phase,
+            PathRetirePhase::Finished { .. }
+        ));
+        assert_eq!(state.tasks["task:p/1"].owner(), Some("agent:h/s/a"));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::event::*;
@@ -7288,6 +7502,53 @@ mod tests {
             "p",
             body,
         )
+    }
+
+    #[test]
+    fn model_role_selection_rejects_a_previous_generation() {
+        let mut state = State::default();
+        let up = || {
+            ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: "agent:h/s/a".into(),
+                    host: "h".into(),
+                    kind: Some("opencode".into()),
+                    state: AgentState::Idle,
+                    pane: Some("ses_one".into()),
+                }),
+            )
+        };
+        let first = up();
+        state.apply(&first.clone().into_event());
+        let mut second = up();
+        second.id = ulid::Ulid::from_string(&first.id)
+            .unwrap()
+            .increment()
+            .unwrap()
+            .to_string();
+        state.apply(&second.clone().into_event());
+        let role = |generation: &str| {
+            ev(
+                ActorKind::Agent,
+                Known::AgentRole(AgentRole {
+                    agent: "agent:h/s/a".into(),
+                    level: Some(Level::Implementer),
+                    lead: None,
+                    domain: None,
+                    model_role: Some("fast".into()),
+                }),
+            )
+            .re(generation)
+            .into_event()
+        };
+        state.apply(&role(&first.id));
+        assert!(!state.roles.contains_key("agent:h/s/a"));
+        state.apply(&role(&second.id));
+        assert_eq!(
+            state.roles["agent:h/s/a"].model_role.as_deref(),
+            Some("fast")
+        );
     }
 
     #[test]
@@ -7608,6 +7869,7 @@ mod tests {
             &ev(
                 ActorKind::Host,
                 Known::AgentRole(AgentRole {
+                    model_role: None,
                     agent: c.into(),
                     level: Some(Level::RootCoordinator),
                     lead: None,
@@ -7681,6 +7943,7 @@ mod tests {
             &ev(
                 ActorKind::Host,
                 Known::AgentRole(AgentRole {
+                    model_role: None,
                     agent: c.into(),
                     level: Some(Level::RootCoordinator),
                     lead: None,
@@ -7770,6 +8033,7 @@ mod tests {
             &ev(
                 ActorKind::Host,
                 Known::AgentRole(AgentRole {
+                    model_role: None,
                     agent: c.into(),
                     level: Some(Level::RootCoordinator),
                     lead: None,
@@ -7879,6 +8143,7 @@ mod tests {
             &ev(
                 ActorKind::Host,
                 Known::AgentRole(AgentRole {
+                    model_role: None,
                     agent: c.into(),
                     level: Some(Level::RootCoordinator),
                     lead: None,
@@ -7981,6 +8246,7 @@ mod tests {
 
     fn spawn_ok(pane: &str) -> SpawnResult {
         SpawnResult {
+            detail: None,
             agent: "agent:h/s/dv-1".into(),
             ok: true,
             pane: Some(pane.into()),
@@ -8095,6 +8361,7 @@ mod tests {
     fn an_ok_after_the_spawn_expired_corrects_it_to_up() {
         let (req, re) = spawn_asked();
         let expired = SpawnResult {
+            detail: None,
             agent: "agent:h/s/dv-1".into(),
             ok: false,
             pane: None,
@@ -8117,6 +8384,7 @@ mod tests {
     fn held_early_answers_apply_in_time_order_so_a_later_ok_corrects_an_earlier_failure() {
         let (req, re) = spawn_asked();
         let failed = SpawnResult {
+            detail: None,
             agent: "agent:h/s/dv-1".into(),
             ok: false,
             pane: None,
@@ -8167,6 +8435,7 @@ mod tests {
         let mut res = ev(
             ActorKind::Host,
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: "agent:h/s/dv-1".into(),
                 ok: true,
                 pane: None,
@@ -8205,6 +8474,7 @@ mod tests {
         }))
         .unwrap();
         let res = |ok, wt: Option<&str>| SpawnResult {
+            detail: None,
             agent: "agent:h/s/a".into(),
             ok,
             pane: None,
@@ -8322,6 +8592,7 @@ mod tests {
             crate::state::Spawn::requested(request, "agent:h/s/coord".into(), "p".into(), since)
                 .with_answer_for_test(
                     Some(SpawnResult {
+                        detail: None,
                         agent: "agent:h/s/a".into(),
                         ok: true,
                         pane: None,
@@ -8365,6 +8636,7 @@ mod tests {
             crate::state::Spawn::requested(request, "agent:h/s/coord".into(), "p".into(), since)
                 .with_answer_for_test(
                     Some(SpawnResult {
+                        detail: None,
                         agent,
                         ok: true,
                         pane: None,
@@ -8498,6 +8770,7 @@ mod tests {
             )
             .with_answer_for_test(
                 Some(SpawnResult {
+                    detail: None,
                     agent: a.clone(),
                     ok,
                     pane: None,
@@ -8610,6 +8883,7 @@ mod tests {
         s.roles.insert(
             "agent:h/s/a".into(),
             Role {
+                model_role: None,
                 level: crate::event::Level::Implementer,
                 lead: Some("agent:h/s/lead".into()),
                 domain: None,
@@ -8620,6 +8894,7 @@ mod tests {
         s.roles.insert(
             "agent:h/s/dl".into(),
             Role {
+                model_role: None,
                 level: crate::event::Level::DomainLead,
                 lead: None,
                 domain: None,
@@ -8668,6 +8943,7 @@ mod tests {
         s.roles.insert(
             "agent:x/s/root".into(),
             Role {
+                model_role: None,
                 level: crate::event::Level::RootCoordinator,
                 lead: None,
                 domain: None,
@@ -9435,6 +9711,7 @@ mod tests {
         s.apply(&req);
         let result = |agent: &str| {
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: agent.into(),
                 ok: true,
                 pane: None,
@@ -11046,6 +11323,7 @@ mod tests {
         let role = ev(
             ActorKind::Host,
             Known::AgentRole(crate::event::AgentRole {
+                model_role: None,
                 agent: a2.into(),
                 level: Some(crate::event::Level::Implementer),
                 lead: Some("agent:h/s/lead".into()),
@@ -11120,6 +11398,7 @@ mod tests {
         let spawned = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: a2.into(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -11189,6 +11468,7 @@ mod tests {
         let spawned = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: a2.into(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -11253,6 +11533,7 @@ mod tests {
             from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    detail: None,
                     agent: a2.into(),
                     ok,
                     pane: ok.then(|| "w:dv-7-2".into()),
@@ -11302,6 +11583,7 @@ mod tests {
         let result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: a2.into(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -11353,6 +11635,7 @@ mod tests {
         let spawned = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: a2.into(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -11399,6 +11682,7 @@ mod tests {
         let result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: a2.into(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -11474,6 +11758,7 @@ mod tests {
         let mut result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: new.into(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -11538,6 +11823,7 @@ mod tests {
         let mut result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: reviewer.into(),
                 ok: true,
                 pane: Some("w:s-rv7".into()),
@@ -11592,6 +11878,7 @@ mod tests {
         let result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: reviewer.clone(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -11667,6 +11954,7 @@ mod tests {
         let result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: replacement.into(),
                 ok: true,
                 pane: Some("w:dv-7-2".into()),
@@ -11715,6 +12003,7 @@ mod tests {
         let mut result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: reviewer.into(),
                 ok: true,
                 pane: Some("w:s-rv7".into()),
@@ -11770,6 +12059,7 @@ mod tests {
         let mut result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: reviewer.into(),
                 ok: true,
                 pane: Some("w:s-rv7".into()),
@@ -11840,6 +12130,7 @@ mod tests {
             from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    detail: None,
                     agent: reviewer.into(),
                     ok: true,
                     pane: Some("w:s-rv7".into()),
@@ -11934,6 +12225,7 @@ mod tests {
         let result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: "agent:h/s/dv-1".into(),
                 ok: true,
                 pane: Some("w:dv-1".into()),
@@ -11946,6 +12238,7 @@ mod tests {
         let wrong_host = from(
             "host:h2",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: "agent:h/s/dv-1".into(),
                 ok: false,
                 pane: None,
@@ -11984,6 +12277,7 @@ mod tests {
         let mut result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: reviewer.into(),
                 ok: true,
                 pane: Some("w:s-rv7".into()),
@@ -12038,6 +12332,7 @@ mod tests {
         let mut failed = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: reviewer.into(),
                 ok: false,
                 pane: None,
@@ -12274,6 +12569,7 @@ mod tests {
             ev(
                 by,
                 Known::AgentRole(AgentRole {
+                    model_role: None,
                     agent: a.clone(),
                     level,
                     lead: Some("agent:h/s/lead".into()),
@@ -12695,6 +12991,7 @@ mod tests {
         s.roles.insert(
             a.into(),
             Role {
+                model_role: None,
                 level: Level::Implementer,
                 lead: Some(lead.into()),
                 domain: None,
@@ -13150,6 +13447,7 @@ mod tests {
             &ev(
                 ActorKind::Agent,
                 Known::AgentRole(AgentRole {
+                    model_role: None,
                     agent: "agent:k/s/far".into(),
                     level: Some(Level::RootCoordinator),
                     lead: None,
@@ -13733,6 +14031,7 @@ mod tests {
         s.roles.insert(
             root.into(),
             Role {
+                model_role: None,
                 level: Level::RootCoordinator,
                 lead: None,
                 domain: None,
@@ -13853,6 +14152,7 @@ mod tests {
         s.roles.insert(
             lead.into(),
             Role {
+                model_role: None,
                 level: Level::DomainLead,
                 lead: Some("agent:h/s/root".into()),
                 domain: None,
@@ -14198,6 +14498,7 @@ mod tests {
         };
         let role = |name: &str| {
             Known::AgentRole(AgentRole {
+                model_role: None,
                 agent: format!("agent:h/s/{name}"),
                 level: Some(Level::RootCoordinator),
                 lead: None,
@@ -14402,6 +14703,7 @@ mod tests {
         };
         let root = |name: &str| {
             Known::AgentRole(AgentRole {
+                model_role: None,
                 agent: format!("agent:h/s/{name}"),
                 level: Some(Level::RootCoordinator),
                 lead: None,
@@ -14461,6 +14763,7 @@ mod tests {
     fn the_chain_walks_leads_and_stops_at_a_cycle() {
         let a = |name| format!("agent:h/s/{name}");
         let role = |level, lead: Option<&str>| AgentRole {
+            model_role: None,
             agent: a("x"),
             level,
             lead: lead.map(str::to_string),
@@ -15541,6 +15844,7 @@ mod tests {
         s.roles.insert(
             owner.into(),
             Role {
+                model_role: None,
                 level: crate::event::Level::DomainLead,
                 lead: None,
                 domain: None,
@@ -15970,6 +16274,7 @@ mod tests {
         ev(
             ActorKind::Agent,
             Known::AgentRole(AgentRole {
+                model_role: None,
                 agent: agent.into(),
                 level: Some(level),
                 lead: lead.map(Into::into),
@@ -17646,6 +17951,7 @@ mod tests {
             ev(
                 ActorKind::Agent,
                 Known::AgentRole(AgentRole {
+                    model_role: None,
                     agent: agent.into(),
                     level: Some(level),
                     lead: lead.map(str::to_string),
@@ -17883,6 +18189,7 @@ mod tests {
             &from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    detail: None,
                     agent: "agent:h/s/v-7".into(),
                     ok: true,
                     pane: None,
@@ -18010,6 +18317,7 @@ mod tests {
         let mut sp = ev(
             ActorKind::Host,
             Known::SpawnRequested(Box::new(SpawnRequested {
+                model_role: None,
                 name: name.clone(),
                 agent: "agent:h/s/dv-7".into(),
                 host: "h".into(),
@@ -18052,6 +18360,7 @@ mod tests {
         let mut sp = ev(
             ActorKind::Host,
             Known::SpawnRequested(Box::new(SpawnRequested {
+                model_role: None,
                 name: name.clone(),
                 agent: format!("agent:h/s/{name}"),
                 host: "h".into(),
@@ -18083,6 +18392,7 @@ mod tests {
             &from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    detail: None,
                     agent: reviewer.clone(),
                     ok: true,
                     pane: None,
@@ -18113,6 +18423,7 @@ mod tests {
         let mut sp = ev(
             ActorKind::Host,
             Known::SpawnRequested(Box::new(SpawnRequested {
+                model_role: None,
                 name: name.clone(),
                 agent: reviewer.clone(),
                 host: "h".into(),
@@ -18146,6 +18457,7 @@ mod tests {
         let mut result = from(
             "host:h",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: reviewer.clone(),
                 ok: true,
                 pane: None,
@@ -18169,6 +18481,7 @@ mod tests {
             &from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    detail: None,
                     agent: reviewer.clone(),
                     ok: false,
                     pane: None,
@@ -18383,6 +18696,7 @@ mod tests {
             &from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    detail: None,
                     agent: first.clone(),
                     ok: true,
                     pane: None,
@@ -18476,6 +18790,7 @@ mod tests {
             &from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    detail: None,
                     agent: reviewer.clone(),
                     ok: true,
                     pane: None,
@@ -18497,6 +18812,7 @@ mod tests {
             from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    detail: None,
                     agent: reviewer.clone(),
                     ok,
                     pane: None,
@@ -18878,6 +19194,7 @@ mod tests {
             &from(
                 "host:h",
                 Known::SpawnResult(SpawnResult {
+                    detail: None,
                     agent: reviewer.clone(),
                     ok: true,
                     pane: None,
@@ -19078,6 +19395,7 @@ mod tests {
             ev(
                 ActorKind::Host,
                 Known::SpawnResult(SpawnResult {
+                    detail: None,
                     agent: "agent:h/s/a".into(),
                     ok: true,
                     pane: Some("p".into()),
@@ -19091,6 +19409,7 @@ mod tests {
             ev(
                 ActorKind::Host,
                 Known::SpawnResult(SpawnResult {
+                    detail: None,
                     agent: "agent:h/s/a".into(),
                     ok: false,
                     pane: None,
@@ -19214,6 +19533,7 @@ mod tests {
             "h",
             &id,
             SpawnResult {
+                detail: None,
                 agent: "agent:h/s/dv-1".into(),
                 ok: true,
                 pane: Some("p".into()),
@@ -19295,6 +19615,7 @@ mod tests {
         ev(
             ActorKind::Host,
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: "agent:h/s/a".into(),
                 ok: true,
                 pane: Some("p".into()),
@@ -19431,7 +19752,7 @@ mod tests {
                     files: vec![],
                     last_commit: ts,
                     in_main: false,
-                    herdr: false,
+                    fleet_managed: false,
                 }),
             );
             e.ts = ts;

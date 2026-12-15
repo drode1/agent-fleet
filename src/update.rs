@@ -1734,6 +1734,7 @@ chmod +x "$root/bin/agent-fleet"
         s.roles.insert(
             "agent:h/s/root".into(),
             crate::state::Role {
+                model_role: None,
                 level: crate::event::Level::RootCoordinator,
                 lead: None,
                 domain: None,

@@ -93,8 +93,8 @@ pub enum Cmd {
     /// your merged or closed PRs, is in the default branch, or is in `origin/<branch>`; one with
     /// an open PR or local-only commits never is. Only a finished PR retires a worktree, and
     /// never the main checkout, a locked one, the one you are in, one an agent works in, or one
-    /// with uncommitted files. The processes left in a worktree it retires are stopped first;
-    /// a herdr pane, an agent's processes and your own keep the worktree.
+    /// with uncommitted files. A managed OpenCode session or any process using a worktree
+    /// keeps it; automatic cleanup never stops processes.
     Clean {
         /// Only this `owner/repo`.
         #[arg(long)]
@@ -502,6 +502,10 @@ impl Registry<'_> {
     /// Frees `root`'s slot and forgets its database.
     fn release(&self, root: &str) -> Result<()> {
         let _l = lock(&self.dir.join("slots.lock"))?;
+        self.release_locked(root)
+    }
+
+    fn release_locked(&self, root: &str) -> Result<()> {
         let mut reg: BTreeMap<String, u32> = read_json(&self.dir.join("slots.json"))?;
         let mut dbs: BTreeMap<String, String> = read_json(&self.dir.join("dbs.json"))?;
         let slot = reg.remove(root).is_some();
@@ -1080,17 +1084,59 @@ fn line_in(dir: &Path, root: &Path, main: bool, procs: &Procs) -> Option<String>
     Some(out)
 }
 
-/// `dev down --release` for the worktree at `root`, from anywhere: stops its services, drops its
-/// state and logs, frees its slot. `None` when it holds no slot.
-pub fn release(root: &Path) -> Result<Option<String>> {
-    let (dir, shared) = dirs()?;
-    release_in(
+/// Release a retired worktree's slot only when no recorded service group remains alive.
+/// Unlike explicit `dev down --release`, this never signals a process.
+pub fn release(root: &Path, data_dir: &Path) -> Result<Option<String>> {
+    let dir = data_dir.join("dev");
+    if !dir.is_dir() {
+        return Ok(None);
+    }
+    let shared = std::env::var_os("AGENT_FLEET_DEV_SHARED").map_or(SHARED.into(), PathBuf::from);
+    release_idle_in(
         &Registry {
             dir: &dir,
             shared: &shared,
         },
         root,
     )
+}
+
+fn release_idle_in(reg: &Registry, root: &Path) -> Result<Option<String>> {
+    let slots: BTreeMap<String, u32> = read_json(&reg.dir.join("slots.json"))?;
+    let Some((key, slot)) = keys(root)
+        .into_iter()
+        .find_map(|k| slots.get(&k).map(|s| (k, *s)))
+    else {
+        return Ok(None);
+    };
+    let state = reg.dir.join(format!("{slot}-{}", id_of(Path::new(&key))));
+    if !state.is_dir() {
+        bail!("cannot verify services for slot {slot}: state is missing");
+    }
+    let _l = lock(&state.join("lock"))?;
+    if !state.join("state.json").is_file() {
+        bail!("cannot verify services for slot {slot}: service state is missing");
+    }
+    let raw: serde_json::Value = read_json(&state.join("state.json"))?;
+    if !raw.get("running").is_some_and(serde_json::Value::is_object) {
+        bail!("cannot verify services for slot {slot}: service state is incomplete");
+    }
+    let rec: Recorded = serde_json::from_value(raw).context("invalid service state")?;
+    if rec.running.values().any(|r| {
+        r.pid <= 1
+            || unsafe { libc::kill(-r.pid, 0) } == 0
+            || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }) {
+        bail!("slot {slot} has a live service group; no processes stopped");
+    }
+    let _slots = lock(&reg.dir.join("slots.lock"))?;
+    let current: BTreeMap<String, u32> = read_json(&reg.dir.join("slots.json"))?;
+    if current.get(&key) != Some(&slot) {
+        bail!("slot ownership changed during retire; nothing released");
+    }
+    fs::remove_dir_all(&state).with_context(|| format!("remove {}", state.display()))?;
+    reg.release_locked(&key)?;
+    Ok(Some(format!("released slot {slot}")))
 }
 
 fn release_in(reg: &Registry, root: &Path) -> Result<Option<String>> {
@@ -1569,6 +1615,83 @@ env = { PORT = "{port.web}", API = "{port.api}" }
             "released slot 3, stopped app"
         );
         assert!(prune(&reg).unwrap().is_empty());
+    }
+
+    #[test]
+    fn retired_tree_keeps_slot_when_service_state_is_missing_or_incomplete() {
+        let (data, shared, root) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        fs::set_permissions(shared.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let reg = Registry {
+            dir: data.path(),
+            shared: shared.path(),
+        };
+        let key = root.path().display().to_string();
+        let slot = reg.claim(&key, 5).unwrap();
+        assert!(
+            release_idle_in(&reg, root.path())
+                .unwrap_err()
+                .to_string()
+                .contains("state is missing")
+        );
+        let state = data.path().join(format!("{slot}-{}", id_of(root.path())));
+        fs::create_dir_all(&state).unwrap();
+        fs::write(state.join("state.json"), "{}").unwrap();
+        assert!(
+            release_idle_in(&reg, root.path())
+                .unwrap_err()
+                .to_string()
+                .contains("incomplete")
+        );
+        assert_eq!(
+            read_json::<BTreeMap<String, u32>>(&data.path().join("slots.json"))
+                .unwrap()
+                .get(&key),
+            Some(&slot)
+        );
+    }
+
+    #[test]
+    fn retired_tree_releases_only_idle_slots_without_signalling_services() {
+        let (data, shared, root) = (
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+        );
+        fs::set_permissions(shared.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let reg = Registry {
+            dir: data.path(),
+            shared: shared.path(),
+        };
+        let key = root.path().display().to_string();
+        let slot = reg.claim(&key, 5).unwrap();
+        let mut child = Command::new("sleep")
+            .arg("1")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        served(&reg, &key, slot, Some(child.id()));
+        let error = release_idle_in(&reg, root.path()).unwrap_err();
+        assert!(error.to_string().contains("live service group"));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "service was not signalled"
+        );
+        assert_eq!(
+            read_json::<BTreeMap<String, u32>>(&data.path().join("slots.json"))
+                .unwrap()
+                .get(&key),
+            Some(&slot)
+        );
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            release_idle_in(&reg, root.path()).unwrap().as_deref(),
+            Some("released slot 1")
+        );
+        assert_eq!(release_idle_in(&reg, root.path()).unwrap(), None);
     }
 
     #[test]

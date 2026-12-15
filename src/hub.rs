@@ -128,12 +128,102 @@ impl Hub {
                 duplicate: true,
             });
         }
-        let e = event::parse_strict(raw)?;
+        let mut e = event::parse_strict(raw)?;
         if !scope.may_post(&e.actor) {
             return Err(Reject::Forbidden(format!(
                 "this token may not post as {}",
                 e.actor.id
             )));
+        }
+        if matches!(e.body, Known::SpawnFollowup(_)) {
+            let spawn =
+                e.re.as_deref()
+                    .ok_or_else(|| Reject::BadRequest("spawn followup needs re".into()))?;
+            let history = self
+                .store
+                .after(Some(spawn), usize::MAX >> 1)
+                .map_err(internal)?;
+            e = crate::spawn::spawn_recovery::materialize(&self.state, &history, e)?;
+        }
+        // This destructive operator operation is not available to host/agent-scoped
+        // credentials: those scopes identify a machine, not an individual operator.
+        match &e.body {
+            Known::WorktreePathRetireRequested(d) => {
+                if !matches!(scope, Scope::Shared(_)) {
+                    return Err(Reject::Forbidden(
+                        "path retirement requires the operator token".into(),
+                    ));
+                }
+                if e.actor.id != "human:operator" {
+                    return Err(Reject::Forbidden(
+                        "path retirement is authored only by the authenticated operator".into(),
+                    ));
+                }
+                let p = Path::new(&d.path);
+                if d.host.is_empty()
+                    || d.server.is_empty()
+                    || d.host.contains('/')
+                    || d.server.contains('/')
+                    || !p.is_absolute()
+                    || p.components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    || !matches!(
+                        d.decide.as_deref(),
+                        None | Some("delete") | Some("stash") | Some("keep")
+                    )
+                {
+                    return Err(Reject::BadRequest("invalid path retirement request".into()));
+                }
+                let skew = chrono::Utc::now() - e.ts;
+                if skew < chrono::Duration::minutes(-1) || skew > chrono::Duration::minutes(15) {
+                    return Err(Reject::Conflict("path retirement request is stale".into()));
+                }
+            }
+            Known::WorktreeRetiring(d)
+                if e.re
+                    .as_ref()
+                    .is_some_and(|id| self.state.path_retires.contains_key(id)) =>
+            {
+                let request = &self.state.path_retires[e.re.as_ref().expect("checked")];
+                if e.actor.id != format!("host:{}", request.request.host)
+                    || d.host != request.request.host
+                    || d.by != d.host
+                    || d.path != request.request.path
+                    || !matches!(request.phase, crate::state::PathRetirePhase::Requested)
+                    || self
+                        .state
+                        .retiring
+                        .contains_key(&crate::state::worktree_key(&d.host, &d.path))
+                    || chrono::Utc::now() - request.since > chrono::Duration::minutes(15)
+                    || chrono::Utc::now() < request.since - chrono::Duration::minutes(1)
+                    || d.at < request.since - chrono::Duration::minutes(1)
+                    || (chrono::Utc::now() - d.at).num_seconds().abs() > 60
+                {
+                    return Err(Reject::Conflict(
+                        "path retirement attempt is not available".into(),
+                    ));
+                }
+            }
+            Known::WorktreePathRetireResult(d) => {
+                let request = e
+                    .re
+                    .as_ref()
+                    .and_then(|id| self.state.path_retires.get(id))
+                    .ok_or_else(|| Reject::Conflict("unknown path retirement request".into()))?;
+                if e.actor.id != format!("host:{}", request.request.host)
+                    || d.host != request.request.host
+                    || d.path != request.request.path
+                    || !(matches!(request.phase, crate::state::PathRetirePhase::Running { at } if d.attempt == Some(at))
+                        || matches!(request.phase, crate::state::PathRetirePhase::Requested)
+                            && d.attempt.is_none()
+                            && (!d.ok || request.request.decide.as_deref() == Some("keep")))
+                {
+                    return Err(Reject::Conflict(
+                        "path retirement result does not match its attempt".into(),
+                    ));
+                }
+            }
+            _ => {}
         }
         // Assignment, release and every task-state write move through the same ownership table
         // the fold uses: the sequencer refuses what the table does not list.
@@ -1257,6 +1347,215 @@ mod tests {
         }
     }
 
+    #[test]
+    fn path_retire_requests_cannot_share_a_claim_or_impersonate_a_host() {
+        use std::sync::{Barrier, Mutex};
+        let shared = Scope::Shared(Arc::default());
+        let agent_scope = Scope::Agents("h".into());
+        let actor = Actor {
+            kind: ActorKind::Human,
+            id: "human:operator".into(),
+        };
+        let mk_request = || {
+            Envelope::new(
+                actor.clone(),
+                "p",
+                Known::WorktreePathRetireRequested(WorktreePathRetireRequested {
+                    host: "h".into(),
+                    server: "s".into(),
+                    path: "/work/tree".into(),
+                    decide: None,
+                }),
+            )
+        };
+        let first = mk_request();
+        let second = mk_request();
+        let mut hub = hub();
+        let raw = serde_json::to_value(&first).unwrap();
+        assert!(matches!(
+            hub.submit_as(&raw, &agent_scope),
+            Err(Reject::Forbidden(_))
+        ));
+        hub.submit_as(&raw, &shared).unwrap();
+        hub.submit_as(&serde_json::to_value(&second).unwrap(), &shared)
+            .unwrap();
+        let hub = Arc::new(Mutex::new(hub));
+        let barrier = Arc::new(Barrier::new(2));
+        let ids = [first.id.clone(), second.id.clone()];
+        let results = std::thread::scope(|scope| {
+            ids.iter()
+                .map(|id| {
+                    let hub = hub.clone();
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        let event = Envelope::new(
+                            Actor {
+                                kind: ActorKind::Host,
+                                id: "host:h".into(),
+                            },
+                            "p",
+                            Known::WorktreeRetiring(WorktreeRetiring {
+                                host: "h".into(),
+                                path: "/work/tree".into(),
+                                by: "h".into(),
+                                at: chrono::Utc::now(),
+                                agent: None,
+                            }),
+                        )
+                        .re(id);
+                        barrier.wait();
+                        hub.lock()
+                            .unwrap()
+                            .submit_as(
+                                &serde_json::to_value(event).unwrap(),
+                                &Scope::Host("h".into()),
+                            )
+                            .is_ok()
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|j| j.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(results.iter().filter(|x| **x).count(), 1);
+        let mut hub = hub.lock().unwrap();
+        let winner = ids
+            .iter()
+            .find(|id| {
+                matches!(
+                    hub.state.path_retires[*id].phase,
+                    crate::state::PathRetirePhase::Running { .. }
+                )
+            })
+            .unwrap();
+        let forged = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:other".into(),
+            },
+            "p",
+            Known::WorktreePathRetireResult(WorktreePathRetireResult {
+                host: "h".into(),
+                path: "/work/tree".into(),
+                ok: false,
+                text: "x".into(),
+                attempt: None,
+            }),
+        )
+        .re(winner);
+        assert!(
+            hub.submit_as(
+                &serde_json::to_value(forged).unwrap(),
+                &Scope::Host("other".into())
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn path_retire_refuses_stale_forged_and_premature_results() {
+        let mut hub = hub();
+        let shared = Scope::Shared(Arc::default());
+        let make = |host: &str| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Human,
+                    id: "human:operator".into(),
+                },
+                "p",
+                Known::WorktreePathRetireRequested(WorktreePathRetireRequested {
+                    host: host.into(),
+                    server: "s".into(),
+                    path: "/w/t".into(),
+                    decide: None,
+                }),
+            )
+        };
+        let mut forged = make("h");
+        forged.actor.id = "human:other".into();
+        assert!(matches!(
+            hub.submit_as(&serde_json::to_value(forged).unwrap(), &shared),
+            Err(Reject::Forbidden(_))
+        ));
+        let mut stale = make("h");
+        stale.ts -= chrono::Duration::minutes(16);
+        assert!(matches!(
+            hub.submit_as(&serde_json::to_value(stale).unwrap(), &shared),
+            Err(Reject::Conflict(_))
+        ));
+        let request = make("h");
+        hub.submit_as(&serde_json::to_value(&request).unwrap(), &shared)
+            .unwrap();
+        let result = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::WorktreePathRetireResult(WorktreePathRetireResult {
+                host: "h".into(),
+                path: "/w/t".into(),
+                ok: true,
+                text: "done".into(),
+                attempt: None,
+            }),
+        )
+        .re(&request.id);
+        assert!(matches!(
+            hub.submit_as(
+                &serde_json::to_value(result).unwrap(),
+                &Scope::Host("h".into())
+            ),
+            Err(Reject::Conflict(_))
+        ));
+        let old_attempt = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::WorktreeRetiring(WorktreeRetiring {
+                host: "h".into(),
+                path: "/w/t".into(),
+                by: "h".into(),
+                at: chrono::Utc::now() - chrono::Duration::minutes(2),
+                agent: None,
+            }),
+        )
+        .re(&request.id);
+        assert!(matches!(
+            hub.submit_as(
+                &serde_json::to_value(old_attempt).unwrap(),
+                &Scope::Host("h".into())
+            ),
+            Err(Reject::Conflict(_))
+        ));
+        hub.state.path_retires.get_mut(&request.id).unwrap().since -= chrono::Duration::minutes(16);
+        let late = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:h".into(),
+            },
+            "p",
+            Known::WorktreeRetiring(WorktreeRetiring {
+                host: "h".into(),
+                path: "/w/t".into(),
+                by: "h".into(),
+                at: chrono::Utc::now(),
+                agent: None,
+            }),
+        )
+        .re(&request.id);
+        assert!(matches!(
+            hub.submit_as(
+                &serde_json::to_value(late).unwrap(),
+                &Scope::Host("h".into())
+            ),
+            Err(Reject::Conflict(_))
+        ));
+    }
+
     #[tokio::test]
     async fn a_clients_at_head_claim_is_replaced_by_the_hubs_observation() {
         let dir = tempfile::tempdir().unwrap();
@@ -1480,6 +1779,7 @@ mod tests {
                 ActorKind::Agent,
                 a,
                 Known::AgentRole(AgentRole {
+                    model_role: None,
                     agent: a.into(),
                     level: Some(level),
                     lead: lead.map(str::to_string),
@@ -2017,6 +2317,7 @@ mod tests {
             agent(who),
             "p",
             Known::AgentRole(AgentRole {
+                model_role: None,
                 agent: who.into(),
                 level: Some(level),
                 lead: None,
@@ -2145,6 +2446,7 @@ mod tests {
                 agent(who),
                 "p",
                 Known::AgentRole(AgentRole {
+                    model_role: None,
                     agent: who.into(),
                     level: Some(level),
                     lead: lead.map(str::to_string),

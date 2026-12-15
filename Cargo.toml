@@ -6,7 +6,7 @@ license = "MIT"
 description = "Run several AI coding agents at once: start them on GitHub issues, see what each one does, give each task one owner, message them, and find stuck or forgotten work."
 repository = "https://github.com/kirmalyshev/agent-fleet"
 readme = "README.md"
-keywords = ["agents", "ai", "coding-agents", "herdr", "event-sourcing"]
+keywords = ["agents", "ai", "coding-agents", "opencode", "event-sourcing"]
 categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]

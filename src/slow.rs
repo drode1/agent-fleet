@@ -946,6 +946,7 @@ mod tests {
             mins,
             "p",
             Known::AgentRole(AgentRole {
+                model_role: None,
                 agent: agent.into(),
                 level: Some(level),
                 lead: lead.map(str::to_string),
@@ -1045,6 +1046,7 @@ mod tests {
             0,
             "r",
             Known::SpawnRequested(Box::new(SpawnRequested {
+                model_role: None,
                 name: "worker".into(),
                 agent: WORKER.into(),
                 host: "h".into(),
@@ -1801,6 +1803,7 @@ mod tests {
             mins,
             "r",
             Known::SpawnResult(SpawnResult {
+                detail: None,
                 agent: agent.into(),
                 ok: false,
                 pane: None,

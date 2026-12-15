@@ -173,7 +173,8 @@ impl Procs {
         false
     }
 
-    /// `pid` or an ancestor of it has `name` — e.g. a process inside a herdr pane.
+    /// `pid` or an ancestor of it has `name` — e.g. a process under a multiplexer.
+    #[cfg(test)]
     pub fn under(&self, pid: u32, name: &str) -> bool {
         let mut at = Some(pid);
         for _ in 0..64 {
@@ -223,11 +224,7 @@ pub struct Group {
 /// The terminal multiplexer and the shells of its panes are never a worktree's processes:
 /// they are the operator's own, whatever directory they sit in.
 pub(crate) fn is_terminal(procs: &Procs, p: &Proc) -> bool {
-    p.name == "herdr"
-        || procs
-            .0
-            .get(&p.ppid)
-            .is_some_and(|parent| parent.name == "herdr")
+    mux_named(p) || procs.0.get(&p.ppid).is_some_and(mux_named)
 }
 
 /// Groups processes not in `exclude` by the worktree their cwd is in (the deepest one).
@@ -366,6 +363,7 @@ fn parse_ps_time(s: &str) -> Option<u64> {
 
 /// `/proc/<pid>/stat` → (ppid, utime + stime + cutime + cstime ticks, rss pages,
 /// starttime ticks since boot, pgrp).
+#[cfg(any(target_os = "linux", test))]
 pub fn parse_stat(s: &str) -> Option<(u32, u64, u64, u64, u32, u32)> {
     // The command name may hold spaces and parens; the fields after the last `)` do not.
     let f: Vec<&str> = s[s.rfind(')')? + 1..].split_whitespace().collect();
@@ -460,17 +458,7 @@ pub fn parse_status(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// herdr's worktree directory: `[worktrees] directory` in its config, else `~/.herdr/worktrees`.
-pub fn herdr_worktrees() -> Option<PathBuf> {
-    let home = directories::BaseDirs::new()?.home_dir().to_path_buf();
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map_or_else(|| home.join(".config"), PathBuf::from)
-        .join("herdr/config.toml");
-    let config = std::fs::read_to_string(config).unwrap_or_default();
-    Some(herdr_dir(&config, &home))
-}
-
-/// The linked worktrees under herdr's worktree directory: a tree straight in it (`<root>/<tree>`)
+/// The linked worktrees under a directory: a tree straight in it (`<root>/<tree>`)
 /// or one inside a repo directory (`<root>/<repo>/<tree>`), recognised by the `.git` pointer file
 /// a linked worktree carries. A main checkout's `.git` directory does not count. The scan is two
 /// levels deep at most, never a recursive walk.
@@ -553,22 +541,11 @@ pub fn marked_agent(path: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-fn herdr_dir(config: &str, home: &Path) -> PathBuf {
-    let dir = config
-        .parse::<toml::Table>()
-        .ok()
-        .and_then(|t| Some(t.get("worktrees")?.get("directory")?.as_str()?.to_string()))
-        .unwrap_or_else(|| "~/.herdr/worktrees".into());
-    match dir.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None => PathBuf::from(dir),
-    }
-}
-
 /// Of `known`, the trees of one repo that are gone. When the repo answered (`found`): the ones
 /// it no longer lists. When it did not: only the ones with surely no `.git` left (removed or
 /// emptied), so a repo that never answers cannot keep a dead tree. A stat error is no proof: a
 /// transient git or mount failure is not `rm -rf`.
+#[cfg(test)]
 pub fn gone_trees<'a>(
     known: impl IntoIterator<Item = &'a str>,
     found: Option<&[&str]>,
@@ -583,10 +560,26 @@ pub fn gone_trees<'a>(
         .collect()
 }
 
-/// Every worktree of `repo`, as `host` sees it now; `herdr` is herdr's worktree directory.
+/// Every worktree of `repo`, as `host` sees it now. The third argument is retained
+/// for callers of the previous API; it never proves ownership.
 /// `None` when the repo did not answer — the caller must not count its trees as gone on a
 /// transient git failure.
-pub async fn worktrees(host: &str, repo: &str, herdr: Option<&Path>) -> Option<Vec<WorktreeState>> {
+pub async fn worktrees(
+    host: &str,
+    repo: &str,
+    _legacy_root: Option<&Path>,
+) -> Option<Vec<WorktreeState>> {
+    let common = git(repo, &["rev-parse", "--git-common-dir"])
+        .await
+        .and_then(|v| {
+            let p = PathBuf::from(v.trim());
+            let p = if p.is_absolute() {
+                p
+            } else {
+                Path::new(repo).join(p)
+            };
+            std::fs::canonicalize(p.join("worktrees")).ok()
+        });
     let list = git(repo, &["worktree", "list", "--porcelain"]).await?;
     let mut out = Vec::new();
     for (path, head, branch) in parse_worktrees(&list) {
@@ -642,7 +635,17 @@ pub async fn worktrees(host: &str, repo: &str, herdr: Option<&Path>) -> Option<V
             .collect();
         out.push(WorktreeState {
             host: host.to_string(),
-            herdr: path != repo && herdr.is_some_and(|d| Path::new(&path).starts_with(d)),
+            fleet_managed: Path::new(&path).join(".git").is_file()
+                && common.as_ref().is_some_and(|root| {
+                    worktree_gitdir(&path)
+                        .and_then(|gd| std::fs::canonicalize(gd).ok())
+                        .is_some_and(|gd| {
+                            gd.parent() == Some(root.as_path())
+                                && std::fs::symlink_metadata(gd.join(SPAWN_MARK))
+                                    .is_ok_and(|m| m.file_type().is_file())
+                        })
+                })
+                && fleet_marked(&path, Some(repo)),
             path,
             repo: repo.to_string(),
             branch,
@@ -676,6 +679,7 @@ pub struct Hold {
 
 /// Whether `pid` in `table` is still the process attempt `pinned` names: the exact start,
 /// readable, and not a zombie. `kill` checks it before TERM and again before KILL.
+#[cfg(test)]
 pub fn same_attempt(table: &Procs, pid: u32, pinned: Option<DateTime<Utc>>) -> bool {
     pinned.is_some_and(|s| {
         table
@@ -753,11 +757,13 @@ pub fn read_lock(dir: &Path) -> Lock {
 
 /// A reparented device/test tool whose device is gone must outlive its session by this
 /// much before that is proof it can never work again.
+#[cfg(test)]
 pub const STRAY_MIN: chrono::Duration = chrono::Duration::hours(2);
 
 /// A reparented device/test tool whose process-group leader is dead needs only a short
 /// floor: long enough that a script mid-`exec` — its leader gone for a breath — is not
 /// caught in the gap.
+#[cfg(test)]
 pub const STRAY_LEADER_MIN: chrono::Duration = chrono::Duration::minutes(2);
 
 /// The `ios` check preset's device tools (`[checks] ios = true`; callers apply this only with
@@ -778,25 +784,11 @@ pub(crate) fn device_tool(p: &Proc) -> bool {
                 .is_some_and(|a| a.contains("maestro.cli.AppKt") || a.contains("/.maestro/lib/")))
 }
 
-/// A cheap prefilter: reparented to init and tool-shaped — worth collecting device lists for.
-/// The real proof is `stray`.
-pub fn may_be_stray(p: &Proc) -> bool {
-    p.ppid == 1 && device_tool(p)
-}
-
 /// `abcdef01-2345-6789-abcd-ef0123456789` — the shape a UDID argument takes.
 pub(crate) fn udid_shaped(w: &str) -> bool {
     w.len() == 36
         && w.chars().filter(|&c| c == '-').count() == 4
         && w.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
-}
-
-/// Every UDID-shaped word in `devicectl`/`simctl` output.
-pub fn udids(s: &str) -> HashSet<String> {
-    s.split_whitespace()
-        .filter(|w| udid_shaped(w))
-        .map(str::to_string)
-        .collect()
 }
 
 /// Every UDID-shaped run in `s`, including one inside a path or a `key=value` argument.
@@ -809,6 +801,7 @@ pub fn embedded_udids(s: &str) -> HashSet<String> {
 
 /// The UDID the tool's argv targets: `id=` inside `-destination`, `--udid`/`-d`'s word, then
 /// the first UDID-shaped bare argument (a `simctl` verb takes its device positionally).
+#[cfg(test)]
 fn device_of(args: &str) -> Option<String> {
     let w: Vec<&str> = args.split_whitespace().collect();
     for (i, t) in w.iter().enumerate() {
@@ -840,6 +833,7 @@ fn device_of(args: &str) -> Option<String> {
 /// devices still connected or booted — nowhere. A tool that names no device, one we
 /// cannot date, and (for the second proof) a `live` the toolchain could not produce are
 /// never proved.
+#[cfg(test)]
 pub fn stray(
     procs: &Procs,
     pid: u32,
@@ -952,6 +946,7 @@ fn crashpad_held(p: &Proc, procs: &Procs) -> bool {
 /// Drop every process detached by design (`detached_by_design`), and what runs under one (an
 /// ssh master's ProxyCommand), from `proved`: killing one cuts what it serves. Proofs that skip
 /// `fleet_pids` already skip them; this covers the ones that do not (device and lock proofs).
+#[cfg(test)]
 pub fn spare_detached(procs: &Procs, proved: &mut HashMap<u32, String>) {
     let held = detached_by_design(procs);
     proved.retain(|&p, _| !held.contains(&p) && !procs.under_any(p, &held));
@@ -961,6 +956,7 @@ pub fn spare_detached(procs: &Procs, proved: &mut HashMap<u32, String>) {
 /// everything under one (a pipeline's `tail` beside the merge): a shell backgrounded around
 /// `agent-fleet merge` waits on it, it is no orphan (#377). Once that child exits, the other
 /// proofs apply again.
+#[cfg(test)]
 pub fn spare_fleet_waits(procs: &Procs, proved: &mut HashMap<u32, String>) {
     let waiting: HashSet<u32> = proved
         .keys()
@@ -977,7 +973,7 @@ pub fn spare_fleet_waits(procs: &Procs, proved: &mut HashMap<u32, String>) {
 
 /// The systemd unit a `/proc/<pid>/cgroup` file proves owns the process: the leaf of its
 /// systemd hierarchy path when it is a `*.service` unit (a `*.scope` leaf — a login
-/// session, a tmux or herdr pane — a slice, or the root, is no service). cgroup v2's
+/// session, a terminal multiplexer pane — a slice, or the root, is no service). cgroup v2's
 /// `0::` line and v1's `name=systemd` line carry the unit; other v1 controllers don't.
 #[cfg(any(target_os = "linux", test))]
 pub fn service_unit(cgroup: &str) -> Option<String> {
@@ -1023,6 +1019,7 @@ pub fn unless_own(unit: Option<String>, own: Option<&str>) -> Option<String> {
 /// Of the pids `proved`, drop every one a service manager owns: service-managed is
 /// intentional, never an orphan. Returns pid → unit for exactly the spared pids — the
 /// set `proc.service` reports.
+#[cfg(test)]
 pub fn spare_services(procs: &Procs, proved: &mut HashMap<u32, String>) -> HashMap<u32, String> {
     let mut serviced = HashMap::new();
     proved.retain(
@@ -1054,6 +1051,7 @@ pub fn args_of(pid: u32) -> Result<Option<String>, String> {
 
 /// Every process still parented into a proved orphan joins the proof, inheriting its
 /// ancestor's `why` — except the fleet's own pids and everything under one.
+#[cfg(test)]
 pub fn descendants(procs: &Procs, proved: &mut HashMap<u32, String>) {
     let guarded = fleet_pids(procs);
     loop {
@@ -1083,6 +1081,7 @@ pub fn descendants(procs: &Procs, proved: &mut HashMap<u32, String>) {
 /// a member of its group under a still-held lock is an orphan by definition. No `pgid`
 /// file, or a member still parented by a live process outside the group, proves nothing
 /// beyond the holder.
+#[cfg(test)]
 pub fn lock_orphan(dir: &Path, procs: &Procs) -> Vec<u32> {
     let pid_in = |name: &str| line(&dir.join(name), 0).and_then(|l| l.parse::<u32>().ok());
     let mut out = Vec::new();
@@ -1167,41 +1166,11 @@ pub fn lock_changes<'a>(before: Option<&Lock>, now: &'a Lock) -> Vec<LockChange<
     out
 }
 
-/// `codex app-server daemon`, `claude daemon` and friends: an agent program's own
-/// infrastructure, not an agent session — `true` when `pid`'s argv carries an
-/// `app-server` or `daemon` in the subcommand slot. Only the first argument counts: a
-/// `daemon` inside a `-p` prompt (which `ps -o args=` shows unquoted) is no daemon.
-pub fn daemonish(pid: u32) -> bool {
-    is_infra(&argv_of(pid))
-}
-
+/// Whether an agent command starts infrastructure rather than a session.
+#[cfg(test)]
 fn is_infra(argv: &[String]) -> bool {
     argv.get(1)
         .is_some_and(|t| t == "app-server" || t == "daemon")
-}
-
-fn argv_of(pid: u32) -> Vec<String> {
-    if cfg!(target_os = "linux") {
-        return std::fs::read(format!("/proc/{pid}/cmdline"))
-            .map(|b| {
-                b.split(|&c| c == 0)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| String::from_utf8_lossy(s).into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-    }
-    std::process::Command::new("ps")
-        .args(["-ww", "-p", &pid.to_string(), "-o", "args="])
-        .output()
-        .ok()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .split_whitespace()
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// `lsof` by absolute path: a supervisor's PATH (launchd's default) lacks `/usr/sbin`, where
@@ -1485,6 +1454,7 @@ pub fn inside(cwd: &str, dir: &str) -> bool {
 /// of the still-running process the keep named, inside that keep's cwd tree and started at
 /// or after it. Callers about to signal use the live table so a keep written after the last
 /// scan still vetoes the signal.
+#[cfg(test)]
 pub fn keep_covers(
     state: &crate::state::State,
     procs: &Procs,
@@ -1514,6 +1484,7 @@ pub fn keep_covers(
 /// own cwd is unreadable. Only a live keep whose process still runs the named attempt and
 /// whose descendant `pid` is — inside the time bound the cover declares — makes this true;
 /// callers about to prove or signal it fail closed.
+#[cfg(test)]
 pub fn keep_cover_unknown(
     state: &crate::state::State,
     procs: &Procs,
@@ -1524,6 +1495,7 @@ pub fn keep_cover_unknown(
     !keeps_cover_unknown_if(state, procs, host, pid, |k| state.keep_live(k, now)).is_empty()
 }
 
+#[cfg(test)]
 fn keeps_cover_unknown_if<'a>(
     state: &'a crate::state::State,
     procs: &Procs,
@@ -1556,6 +1528,7 @@ fn keeps_cover_unknown_if<'a>(
 
 /// The keep covering `pid` under the automation rule: an `until`-less keep lapsed only
 /// because its owner is down still blocks automatic proof or stop.
+#[cfg(test)]
 fn covering_keeps_for_automation<'a>(
     state: &'a crate::state::State,
     procs: &Procs,
@@ -1579,20 +1552,9 @@ fn covering_keeps_for_automation<'a>(
     )
 }
 
-/// `keep_covers` with the automation rule: an `until`-less keep lapsed only because its
-/// owner is down still blocks automatic proof or stop.
-pub fn keep_covers_for_automation(
-    state: &crate::state::State,
-    procs: &Procs,
-    host: &str,
-    pid: u32,
-    now: DateTime<Utc>,
-) -> bool {
-    !covering_keeps_for_automation(state, procs, host, pid, now).is_empty()
-}
-
 /// The keep that may cover `pid`, with the automation liveness rule, when its unreadable
 /// cwd cannot disprove the cover.
+#[cfg(test)]
 fn covering_keeps_unknown_for_automation<'a>(
     state: &'a crate::state::State,
     procs: &Procs,
@@ -1605,19 +1567,9 @@ fn covering_keeps_unknown_for_automation<'a>(
     })
 }
 
-/// `keep_cover_unknown` with the automation liveness rule.
-pub fn keep_cover_unknown_for_automation(
-    state: &crate::state::State,
-    procs: &Procs,
-    host: &str,
-    pid: u32,
-    now: DateTime<Utc>,
-) -> bool {
-    !covering_keeps_unknown_for_automation(state, procs, host, pid, now).is_empty()
-}
-
 /// Whether a stop that ends `retiring`'s own keeps must still spare `pid` for another
 /// agent's cover — proved, or undecidable from an unreadable cwd.
+#[cfg(test)]
 pub fn keep_protected_except(
     state: &crate::state::State,
     procs: &Procs,
@@ -1717,9 +1669,6 @@ pub fn clear_safe(procs: &Procs) -> bool {
 /// Longest a blocking machine read (`lsof`, `du`) may take before the caller moves on without it.
 const BLOCK_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// What a stopper asks before signalling: whether outside proof protects this pid in this table.
-pub type Protect<'a> = dyn Fn(&Procs, u32) -> bool + Send + Sync + 'a;
-
 /// A process still rooted in a worktree that a retire or a clean stops.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Leftover {
@@ -1730,12 +1679,14 @@ pub struct Leftover {
 }
 
 /// Seconds between TERM and KILL for leftovers, as `agent-fleet kill`'s default.
+#[cfg(test)]
 pub const GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Descendants of still-proved leftovers that stayed inside one of their process groups. A
 /// descendant that left the group — a mux pane in the server's own session, a setsid'd daemon —
 /// is a tree of its own. The fleet's own pids and anything under them are never signalled,
 /// whatever the parentage says.
+#[cfg(test)]
 fn sweep_group(
     procs: &Procs,
     them: &[&Leftover],
@@ -1796,6 +1747,7 @@ pub async fn stop(
 /// `stop`, with `protected` naming a pid the proof outside this function may not signal (a
 /// live keep's cover, proved or undecidable). A protected named leftover refuses the whole
 /// stop before TERM; the group sweep honors it too.
+#[cfg(test)]
 pub async fn stop_guarded(
     them: &[Leftover],
     dir: &str,
@@ -1915,6 +1867,7 @@ pub async fn stop_identified(
 /// `stop_identified`, with `protected` naming a pid the proof outside this function may not
 /// signal (a live keep's cover, proved or undecidable). Both the targets and the group
 /// members swept up with them honor it.
+#[cfg(test)]
 pub async fn stop_identified_guarded(
     them: &[Leftover],
     grace: std::time::Duration,
@@ -2049,7 +2002,8 @@ fn login_shell(p: &Proc) -> bool {
 
 /// Pids that must never be a retiring agent's leftovers: the multiplexer, an `agent-fleet`
 /// process (the host, a running retire or kill — another agent's CLI included), every agent
-/// program (`kill::AGENTS`), a session multiplexer's server (`MUXES`), and what detaches to
+/// program (`kill::AGENTS`), a shared OpenCode or Rune process, a session multiplexer's
+/// server (`MUXES`), and what detaches to
 /// init by design (`detached_by_design`: an ssh ControlMaster, a live Chrome's crashpad
 /// handler). Anything under one of them is somebody else's too.
 pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
@@ -2057,8 +2011,8 @@ pub(crate) fn fleet_pids(procs: &Procs) -> HashSet<u32> {
         .0
         .iter()
         .filter(|(_, p)| {
-            p.name == "herdr"
-                || p.name == "agent-fleet"
+            p.name == "agent-fleet"
+                || matches!(p.name.as_str(), "opencode" | "rune")
                 || crate::kill::AGENTS.contains(&p.name.as_str())
                 || mux_named(p)
         })
@@ -2090,6 +2044,7 @@ pub(crate) fn nosignal_pids(procs: &Procs) -> HashSet<u32> {
 /// chain the fleet cannot name is `foreign` (an ssh shell, an editor, a tmux session running
 /// in the tree) and a retire refuses on it rather than stop it. A live pane's descendant and
 /// the caller's own tree are `foreign` whatever their cwd; a zombie counts as neither.
+#[cfg(test)]
 pub fn occupants(procs: &Procs, dir: &str, me: &HashSet<u32>) -> (Vec<Leftover>, Vec<String>) {
     let dir = &real(dir);
     let mut guarded = fleet_pids(procs);
@@ -2164,15 +2119,18 @@ pub fn reparented(procs: &Procs, pid: u32) -> bool {
 
 /// The floor for the worktree proofs, as `STRAY_LEADER_MIN`'s: long enough that a process
 /// mid-`exec`, its leader gone for a breath, is not caught in the gap.
+#[cfg(test)]
 pub const ORPHAN_MIN: chrono::Duration = STRAY_LEADER_MIN;
 
 /// The floor for `unheld_strays`: an unheld tree may be one a person or an agent made by hand
 /// (over ssh, say) and still runs a job in, so a stray there, idle or busy, waits as long as
 /// the repository's own worktree sweep does (`--proc-age-min 10`) before it is proved (#366).
+#[cfg(test)]
 pub const UNHELD_MIN: chrono::Duration = chrono::Duration::minutes(10);
 
 /// Whether the same process attempt used no CPU between the two samples. A pid alone never
 /// carries evidence across an exec or reuse: the start instant is the attempt's identity.
+#[cfg(test)]
 fn idle_same_attempt(before: &Procs, pid: u32, p: &Proc) -> bool {
     before
         .0
@@ -2186,6 +2144,7 @@ fn idle_same_attempt(before: &Procs, pid: u32, p: &Proc) -> bool {
 /// spawn produced): a process rooted inside any of them is never proved, even when that
 /// worktree nests under a grave's path. `in_deleted` carries the pids `by_worktree` already
 /// grouped under a gone root.
+#[cfg(test)]
 pub struct Graves<'a> {
     pub retired: &'a [String],
     pub gone: &'a [String],
@@ -2199,6 +2158,7 @@ pub struct Graves<'a> {
 /// old. `exclude` and anything under the fleet's own names are never proved; neither is a
 /// process in a main checkout or a live agent's worktree, and neither is a zombie. `why` is
 /// the proof, as `proc.orphaned` reports it.
+#[cfg(test)]
 pub fn worktree_orphans(
     procs: &Procs,
     before: &Procs,
@@ -2250,12 +2210,14 @@ pub const LIVE_WHY: &str = "stray in a live worktree";
 /// The `why` of a reparented process inside a linked worktree no live agent is assigned and
 /// no spawn in flight claims: proved, so `agent-fleet kill` may take it. The tree itself still
 /// exists; what is gone is the agent that could clean up after it.
+#[cfg(test)]
 pub const UNHELD_WHY: &str = "stray in an unheld worktree";
 
 /// Strays in `trees` with the proofs `worktree_orphans` applies (`reparented`, idle or `min`
 /// old, nobody else's) — except an `UNHELD_WHY` kill proof, which needs `min` age whatever idle
 /// says (an unknown start time proves nothing): a job waiting on a browser or the network looks
 /// idle between two samples.
+#[cfg(test)]
 fn strays_in(
     procs: &Procs,
     before: &Procs,
@@ -2293,6 +2255,7 @@ fn strays_in(
 /// Whether directory name `dir` is agent `name`'s: the name itself, or the name followed by
 /// `-` or `.` (`dv-1`, `dv-1-check`, `dv-1.old`; never `dv-10` or `dv-1x`). The same rule as
 /// agent-named cache directories.
+#[cfg(test)]
 pub fn named_for(dir: &str, name: &str) -> bool {
     dir == name
         || dir
@@ -2302,6 +2265,7 @@ pub fn named_for(dir: &str, name: &str) -> bool {
 
 /// The one name among `names` that directory `dir` is named for. Two claimants (`dv-1` and
 /// `dv-1-shots` both claim `dv-1-shots-x`) make it nobody's: never guess whose it is.
+#[cfg(test)]
 pub fn owner_name<'a>(dir: &str, names: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     let mut m = names.into_iter().filter(|n| named_for(dir, n));
     let one = m.next()?;
@@ -2311,6 +2275,7 @@ pub fn owner_name<'a>(dir: &str, names: impl IntoIterator<Item = &'a str>) -> Op
 /// The linked worktrees under `root` whose directory is named for exactly one of `names` (the
 /// live agents on this host): a scratch tree an agent made itself, as `<name>-check`, is held
 /// by that agent, never kill ground, until the agent is gone (#317).
+#[cfg(test)]
 pub fn named_worktrees(all: &[(String, bool)], root: &str, names: &[&str]) -> Vec<String> {
     all.iter()
         .filter(|(path, linked)| *linked && inside(path, root) && path != root)
@@ -2328,6 +2293,7 @@ pub fn named_worktrees(all: &[(String, bool)], root: &str, names: &[&str]) -> Ve
 /// Strays in `trees` — the linked worktrees no live agent holds and no spawn claims — proved
 /// killable as `UNHELD_WHY` once it is `UNHELD_MIN` old, idle or not: a job waiting on a
 /// browser or the network looks idle between two samples.
+#[cfg(test)]
 pub fn unheld_strays(
     procs: &Procs,
     before: &Procs,
@@ -2341,6 +2307,7 @@ pub fn unheld_strays(
 /// Strays in `trees` — the worktrees up agents are assigned — with the same proofs
 /// `worktree_orphans` applies (`reparented`, idle or `min` old, nobody else's): reported, not
 /// killed. A `proc.orphaned` with `LIVE_WHY` is what `doctor::killable` skips on purpose.
+#[cfg(test)]
 pub fn live_strays(
     procs: &Procs,
     before: &Procs,
@@ -2356,7 +2323,7 @@ pub fn live_strays(
 
 /// The fleet's mark in a process's environment, inherited by every child however it
 /// detaches: the job id `AGENT_FLEET_JOB` (`run --detach` sets it on the job it leads),
-/// and the herdr pane pair `HERDR_SESSION` + `HERDR_PANE_ID` every pane's child carries.
+/// and the OpenCode pair `AGENT_FLEET_SERVER` + `AGENT_FLEET_SESSION_ID`.
 /// `AGENT_FLEET_AGENT` is the human's CLI identity — anyone may export it, so it
 /// attributes nobody. A `None` field means the variable is absent; an environment that
 /// cannot be read at all (`env_mark` gives `None`) is unknown — never "not owned".
@@ -2364,7 +2331,7 @@ pub fn live_strays(
 pub struct Marks {
     /// `AGENT_FLEET_JOB`: a full `agent:<host>/<session>/<name>` id.
     pub agent: Option<String>,
-    /// `(HERDR_SESSION, HERDR_PANE_ID)` — both, or no pane marker.
+    /// `(AGENT_FLEET_SERVER, AGENT_FLEET_SESSION_ID)` — both, or no pane marker.
     pub pane: Option<(String, String)>,
 }
 
@@ -2381,8 +2348,8 @@ pub fn marks_of_env(blob: &[u8]) -> Marks {
         };
         match k {
             "AGENT_FLEET_JOB" => agent = Some(v.to_string()),
-            "HERDR_PANE_ID" => pane = Some(v.to_string()),
-            "HERDR_SESSION" => session = Some(v.to_string()),
+            "AGENT_FLEET_SESSION_ID" => pane = Some(v.to_string()),
+            "AGENT_FLEET_SERVER" => session = Some(v.to_string()),
             _ => {}
         }
     }
@@ -2524,6 +2491,7 @@ pub type PaneSpawns = Vec<(String, String, String, DateTime<Utc>, Option<DateTim
 /// `gone` graveyard, spawn requests and `proc.detached` owners, and role holders. A mark
 /// naming an id outside it is no attribution an orphan proof may use (#449: a value any
 /// human could have set is nobody's proof).
+#[cfg(test)]
 pub fn known_agents(s: &crate::state::State, host: &str) -> HashSet<String> {
     let mut out: HashSet<String> = s
         .agents
@@ -2618,6 +2586,7 @@ pub struct Attrib<'a> {
     /// checkout as `result.worktree` for those).
     pub ran: Vec<(String, String)>,
     /// Every agent id the state named on this host: a mark outside it proves nothing.
+    #[cfg(test)]
     pub known: HashSet<String>,
     /// A pid's `Marks`; injected.
     pub env: Box<dyn Fn(u32) -> Option<Marks> + Send + Sync + 'a>,
@@ -2676,6 +2645,7 @@ impl<'a> Attrib<'a> {
             detached,
             trees,
             ran,
+            #[cfg(test)]
             known: known_agents(s, host),
             env: Box::new(env),
             cache: std::cell::RefCell::new(HashMap::new()),
@@ -2806,6 +2776,7 @@ impl<'a> Attrib<'a> {
 /// read as "the pids the fleet may act on", and a live owner's process is nobody's to
 /// signal. A live agent's own tree (`held`) keeps its counts — the record is
 /// informational there. An orphaned group left empty is not orphaned.
+#[cfg(test)]
 pub fn drop_live_owned(
     groups: &mut BTreeMap<String, Group>,
     procs: &Procs,
@@ -2891,6 +2862,7 @@ pub fn reparented_root(procs: &Procs, pid: u32) -> Option<u32> {
 /// leader-dead), idle or `min` old, nobody else's — the bar `worktree_orphans` applies —
 /// and `attrib` names an agent no longer up (`up` is the live ids). `why` names it:
 /// `"its agent <name> gone"`.
+#[cfg(test)]
 pub fn attributed_strays(
     procs: &Procs,
     before: &Procs,
@@ -2934,6 +2906,7 @@ pub fn attributed_strays(
 /// The live half of attribution as a veto over the proofs the scans produced: a process a
 /// live agent owns — it or any ancestor marked, group-recorded or rooted in its tree —
 /// keeps no proof (#449). The one invariant, not per-case patches.
+#[cfg(test)]
 pub fn spare_live(
     proved: &mut HashMap<u32, String>,
     procs: &Procs,
@@ -2948,6 +2921,7 @@ pub fn spare_live(
 /// process group and was reparented to init has left the recorded group, yet it is the job
 /// the agent started. What attribution never signals (`nosignal_pids`, a service manager's
 /// own) stays out, and the retire and orphan sweeps keep their narrower rule.
+#[cfg(test)]
 pub fn own_job(procs: &Procs, pid: u32, agent: &str, env: impl Fn(u32) -> Option<Marks>) -> bool {
     let guarded = nosignal_pids(procs);
     procs.0.get(&pid).is_some_and(|p| {
@@ -2970,6 +2944,7 @@ pub fn after_read(started: DateTime<Utc>, read_at: DateTime<Utc>) -> bool {
 /// already was (#477): its pid leads a process newer than the job, so a missed empty window
 /// heals. One whose job started after the table was read (`read_at`) is not judged: its
 /// processes are not in `procs` yet.
+#[cfg(test)]
 pub fn ended_sessions(
     s: &crate::state::State,
     host: &str,
@@ -2997,6 +2972,7 @@ pub fn ended_sessions(
 /// than that job, the session is no person's (`logins`, the login shells), and no live process
 /// holds the session's pid as a newer leader (a reused session). Zombies, a service manager's
 /// own and what attribution never signals stay out.
+#[cfg(test)]
 pub fn own_session_job(
     procs: &Procs,
     pid: u32,
@@ -3104,6 +3080,7 @@ pub async fn stop_group(
 
 /// `stop_group`, with `protected` naming a member the proof outside this function may not
 /// signal. The group signal is indivisible, so one protected member refuses the whole group.
+#[cfg(test)]
 pub async fn stop_group_guarded(
     pgid: u32,
     started: DateTime<Utc>,
@@ -3352,20 +3329,20 @@ mod tests {
 
     #[test]
     fn under_walks_the_parent_chain() {
-        // herdr(1) → shell(10) → claude(11); stray claude(20); host(30) → devin(31)
+        // tmux(1) → shell(10) → claude(11); stray claude(20); host(30) → devin(31)
         let t = procs(&[
-            (1, 0, 1, "herdr"),
+            (1, 0, 1, "tmux"),
             (10, 1, 1, "zsh"),
             (11, 10, 10, "claude"),
             (20, 0, 20, "claude"),
             (30, 0, 30, "agent-fleet"),
             (31, 30, 30, "devin"),
         ]);
-        assert!(t.under(11, "herdr"));
-        assert!(!t.under(20, "herdr"));
+        assert!(t.under(11, "tmux"));
+        assert!(!t.under(20, "tmux"));
         assert!(!t.under(11, "agent-fleet"));
         assert!(t.under(31, "agent-fleet"));
-        assert!(!t.under(999, "herdr"));
+        assert!(!t.under(999, "tmux"));
     }
 
     #[test]
@@ -3860,6 +3837,25 @@ mod tests {
     }
 
     #[test]
+    fn shared_opencode_and_rune_process_trees_are_never_signal_targets() {
+        let t = procs(&[
+            (10, 1, 10, "opencode"),
+            (11, 10, 11, "sh"),
+            (12, 11, 12, "worker"),
+            (20, 1, 20, "rune"),
+            (21, 20, 21, "worker"),
+            (30, 1, 30, "opencode-helper"),
+        ]);
+        let guarded = fleet_pids(&t);
+        let no_signal = nosignal_pids(&t);
+        for pid in [10, 11, 12, 20, 21] {
+            assert!(t.under_any(pid, &guarded), "fleet protection: {pid}");
+            assert!(t.under_any(pid, &no_signal), "signal protection: {pid}");
+        }
+        assert!(!t.under_any(30, &guarded), "unrelated name is not a server");
+    }
+
+    #[test]
     fn an_ssh_control_master_is_never_proved_orphaned() {
         // ControlPersist forks the master under init and retitles it `ssh: <path> [mux]`.
         let s = "    1      0      1  12345   0:05.50 Sat Nov 15 20:00:01 2025 S /sbin/launchd\n\
@@ -3908,7 +3904,7 @@ mod tests {
     #[test]
     fn ps_output_parses_every_time_shape() {
         let s = "    1      0      1  12345   0:05.50 Sat Nov 15 20:00:01 2025 S /sbin/launchd\n\
-                 \x20  42      1      1  20480  12:34:56 Sat Nov 15 08:00:01 2025 S /opt/bin/herdr\n\
+                 \x20  42      1      1  20480  12:34:56 Sat Nov 15 08:00:01 2025 S /opt/bin/tmux\n\
                  \x20  99     42     42   4096 2-03:04:05 Sat Nov 15 18:00:01 2025 S /usr/bin/claude\n\
                  \x20 100     42     42    512   7:08.09 Sat Nov 15 19:00:01 2025 S -zsh\n\
                  \x20   7      1      7   1024   1:00.00 Sat Nov 15 19:30:01 2025 S /opt/tool/agent-fleet -p my proj\n\
@@ -3922,7 +3918,7 @@ mod tests {
         assert_eq!(p(100).cpu_ms, (7 * 60 + 8) * 1000 + 90);
         assert_eq!(
             (p(42).ppid, p(42).rss_kb, p(42).name.as_str()),
-            (1, 20480, "herdr")
+            (1, 20480, "tmux")
         );
         assert_eq!(p(99).name, "claude", "a path yields its basename");
         assert_eq!(p(7).name, "agent-fleet");
@@ -3934,7 +3930,7 @@ mod tests {
         assert_eq!(p(99).pgid, Some(42));
         assert_eq!(p(100).name, "zsh", "a login shell drops its dash");
         assert!(p(1).cwd.is_none() && !p(1).deleted);
-        assert!(t.under(99, "herdr"), "the ancestor walk works off it");
+        assert!(t.under(99, "tmux"), "the ancestor walk works off it");
     }
 
     #[test]
@@ -4132,10 +4128,10 @@ mod tests {
 
     #[test]
     fn a_deleted_subdirectory_of_a_live_checkout_is_not_an_orphan() {
-        let mut herdr = proc(0, 0, "/r", false);
-        herdr.name = "herdr".into();
+        let mut terminal = proc(0, 0, "/r", false);
+        terminal.name = "tmux".into();
         let procs = Procs(HashMap::from([
-            (1, herdr),
+            (1, terminal),
             (2, proc(1, 0, "/home/p/app", false)), // a pane shell in the main checkout
             (3, proc(0, 0, "/home/p/app", false)), // a server there
             (4, proc(0, 0, "/home/p/app/design/tmp", true)), // its subdirectory was deleted
@@ -4166,7 +4162,7 @@ mod tests {
         assert_eq!(
             g.len(),
             2,
-            "no pane shell, no herdr, nothing under an existing dir: {g:?}"
+            "no pane shell, no multiplexer, nothing under an existing dir: {g:?}"
         );
     }
 
@@ -4255,11 +4251,38 @@ mod tests {
             (2, 3, 1),
             "no remote has either commit; three files are dirty, one a submodule"
         );
-        assert!(w.herdr, "a linked worktree under the herdr directory");
+        assert!(
+            !w.fleet_managed,
+            "an unmarked linked worktree is not Fleet-owned"
+        );
         let main = wts.iter().find(|w| w.path == r).unwrap();
-        assert!(!main.herdr, "a main checkout is never herdr's");
-        let none = worktrees("h", r, None).await.unwrap();
-        assert!(none.iter().all(|w| !w.herdr), "no herdr directory known");
+        assert!(!main.fleet_managed, "a main checkout is never Fleet-owned");
+        let marker = worktree_gitdir(&w.path).unwrap().join(SPAWN_MARK);
+        std::fs::write(&marker, "agent:h/s/worker").unwrap();
+        let marked = worktrees("h", r, None).await.unwrap();
+        assert!(
+            marked
+                .iter()
+                .find(|t| t.path == w.path)
+                .unwrap()
+                .fleet_managed,
+            "a Fleet marker is enough independently of the legacy root argument"
+        );
+        assert!(!marked.iter().find(|t| t.path == r).unwrap().fleet_managed);
+        std::fs::remove_file(&marker).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(repo.join(".git/config"), &marker).unwrap();
+            let forged = worktrees("h", r, None).await.unwrap();
+            assert!(
+                !forged
+                    .iter()
+                    .find(|t| t.path == w.path)
+                    .unwrap()
+                    .fleet_managed,
+                "a symlink is not a Fleet creation marker"
+            );
+        }
         assert!(w.files.contains(&"b.txt".to_string()), "{:?}", w.files);
         assert!(
             !w.files.contains(&"lib".to_string()),
@@ -4267,24 +4290,6 @@ mod tests {
             w.files
         );
         assert!(w.files.contains(&".gitmodules".to_string()));
-    }
-
-    #[test]
-    fn herdrs_worktree_directory_comes_from_its_config() {
-        let home = Path::new("/u");
-        assert_eq!(herdr_dir("", home), Path::new("/u/.herdr/worktrees"));
-        assert_eq!(
-            herdr_dir("[ui]\nx = 1", home),
-            Path::new("/u/.herdr/worktrees")
-        );
-        assert_eq!(
-            herdr_dir("[worktrees]\ndirectory = \"~/wt\"", home),
-            Path::new("/u/wt")
-        );
-        assert_eq!(
-            herdr_dir("[worktrees]\ndirectory = \"/srv/wt\"", home),
-            Path::new("/srv/wt")
-        );
     }
 
     #[test]
@@ -4829,12 +4834,12 @@ mod tests {
 
     #[test]
     fn marks_of_env_reads_the_job_and_pane_markers() {
-        let blob = b"PATH=/bin\0AGENT_FLEET_JOB=agent:h/s/a-1\0HERDR_SESSION=s\0HERDR_PANE_ID=w:1\0OTHER=1\0";
+        let blob = b"PATH=/bin\0AGENT_FLEET_JOB=agent:h/s/a-1\0AGENT_FLEET_SERVER=s\0AGENT_FLEET_SESSION_ID=ses_1\0OTHER=1\0";
         let m = marks_of_env(blob);
         assert_eq!(m.agent.as_deref(), Some("agent:h/s/a-1"));
-        assert_eq!(m.pane, Some(("s".to_string(), "w:1".to_string())));
+        assert_eq!(m.pane, Some(("s".to_string(), "ses_1".to_string())));
         // The pane marker needs both halves.
-        assert_eq!(marks_of_env(b"HERDR_PANE_ID=w:1\0").pane, None);
+        assert_eq!(marks_of_env(b"AGENT_FLEET_SESSION_ID=ses_1\0").pane, None);
         // A non-agent value is no marker.
         assert_eq!(marks_of_env(b"AGENT_FLEET_JOB=x\0").agent, None);
         // `AGENT_FLEET_AGENT` is the human's CLI identity: it attributes nobody, whoever
@@ -6409,14 +6414,14 @@ mod tests {
             service_unit("0::/system.slice/sshd.service"),
             Some("sshd.service".to_string())
         );
-        // A login session, and a tmux/herdr pane: scopes, never a service.
+        // A login session, and a multiplexer pane: scopes, never a service.
         assert_eq!(
             service_unit("0::/user.slice/user-1000.slice/session-3.scope"),
             None
         );
         assert_eq!(
             service_unit(
-                "0::/user.slice/user-1000.slice/user@1000.service/session.slice/herdr-fleet.scope"
+                "0::/user.slice/user-1000.slice/user@1000.service/session.slice/terminal-fleet.scope"
             ),
             None
         );

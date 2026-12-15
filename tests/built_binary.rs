@@ -185,93 +185,112 @@ fn hub_check_reads_a_log_from_a_build_before_the_at_column_and_refuses_garbage()
 }
 
 #[test]
-fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs() {
-    let home = tempfile::tempdir().unwrap();
-    let bin = home.path().join("bin");
-    std::fs::create_dir(&bin).unwrap();
-    let fake = bin.join("claude");
-    let dump = home.path().join("argv");
-    write_script(
-        &fake,
-        &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n", dump.display()),
-    );
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let go = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
-            .args(args)
-            .env("HOME", home.path())
-            .env("XDG_DATA_HOME", home.path().join("data"))
-            .env("XDG_CONFIG_HOME", home.path().join("config"))
-            .env("PATH", &path)
-            .env_remove("AGENT_FLEET_INSTANCE")
-            .env_remove("AGENT_FLEET_CONFIG_DIR")
-            .output()
-            .unwrap()
-    };
-    assert!(go(&["init"]).status.success());
-    assert!(go(&["coordinator", "claude"]).status.success());
-    let argv = std::fs::read_to_string(&dump).unwrap();
-    let mut lines = argv.lines();
-    // The session is named `coordinator` (#466).
-    assert_eq!(lines.next(), Some("--name"), "{argv}");
-    assert_eq!(lines.next(), Some("coordinator"), "{argv}");
-    assert_eq!(lines.next(), Some("--append-system-prompt-file"), "{argv}");
-    let prompt = std::fs::read_to_string(lines.next().unwrap()).unwrap();
-    assert!(prompt.contains("name: coordinator") && prompt.contains("root-coordinator"));
-    assert_eq!(
-        lines.count(),
-        1,
-        "one line of opening after the file: {argv}"
-    );
-    let out = go(&["coordinator", "codex"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"));
-    assert!(!go(&["coordinator", "--pane", "p1"]).status.success());
-}
-
-#[test]
-fn coordinator_omp_execs_with_the_layered_prompt_as_one_argument_and_no_claude_flags() {
+fn coordinator_opencode_uses_managed_spawn_and_preserves_the_layered_prompt() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path();
-    write_script(&dir.join("omp"), "#!/bin/sh\nprintf '%s\\000' \"$@\"\n");
     let go = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
             .args(args)
             .env("HOME", dir)
+            .env("XDG_DATA_HOME", dir.join("data"))
+            .env("XDG_CONFIG_HOME", dir.join("config"))
             .env("AGENT_FLEET_CONFIG_DIR", dir)
-            .env("PATH", dir)
             .env_remove("AGENT_FLEET_INSTANCE")
+            .env_remove("AGENT_FLEET_AGENT")
             .output()
             .unwrap()
     };
-    let init = go(&["init"]);
-    assert!(init.status.success(), "{init:?}");
-    let config = dir.join("fleet.toml");
-    let src = std::fs::read_to_string(&config).unwrap();
-    let fleet: toml::Table = toml::from_str(&src).unwrap();
-    assert_eq!(fleet["profiles"]["omp"]["kind"].as_str(), Some("omp"));
-    assert_eq!(fleet["profiles"].as_table().unwrap().len(), 1);
-    std::fs::write(&config, format!("{src}\n[coordinator]\nmodel = \"opus\"\n")).unwrap();
-    std::fs::write(dir.join("coordinator.md"), "First line\n`quoted` '$HOME'").unwrap();
+    assert!(go(&["init"]).status.success());
+    std::fs::write(
+        dir.join("coordinator.md"),
+        "Custom coordinator instructions",
+    )
+    .unwrap();
+    let connect = |repo: &str| {
+        let checkout = dir.join(repo);
+        for args in [
+            vec!["init", "-q", checkout.to_str().unwrap()],
+            vec![
+                "-C",
+                checkout.to_str().unwrap(),
+                "remote",
+                "add",
+                "origin",
+                &format!("git@github.com:{repo}.git"),
+            ],
+        ] {
+            assert!(Command::new("git").args(args).status().unwrap().success());
+        }
+        let added = go(&["repo", "add", repo, checkout.to_str().unwrap()]);
+        assert!(added.status.success(), "{added:?}");
+    };
+    connect("o/r");
+
     let printed = go(&["coordinator"]);
     assert!(printed.status.success(), "{printed:?}");
     let prompt = String::from_utf8(printed.stdout).unwrap();
-    assert!(prompt.contains("Connected repositories"));
-    let out = go(&["coordinator", "omp"]);
-    assert!(out.status.success(), "{out:?}");
-    let argv = String::from_utf8(out.stdout).unwrap();
-    let mut args = argv.split_terminator('\0');
-    assert_eq!(args.next(), Some("--append-system-prompt"));
-    assert_eq!(args.next(), Some(prompt.as_str()));
-    let opening = args.next().unwrap();
-    assert!(opening.contains("agent-fleet role me root-coordinator"));
-    assert!(opening.contains("agent-fleet repo ls"));
-    assert_eq!(args.next(), None);
+    assert!(prompt.contains("Custom coordinator instructions"));
+    assert!(prompt.contains("Connected repositories") && prompt.contains("o/r"));
+
+    let out = go(&[
+        "coordinator",
+        "opencode",
+        "--profile",
+        "impl",
+        "--role",
+        "manual",
+        "--task",
+        "Triage the queue",
+        "--dry-run",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let result = String::from_utf8(out.stdout).unwrap();
+    for expected in [
+        "profile   impl (kind opencode)",
+        "level     root-coordinator",
+        "model role manual",
+        "name      coordinator",
+        &prompt,
+        "Triage the queue",
+    ] {
+        assert!(result.contains(expected), "missing {expected:?}: {result}");
+    }
     assert!(!dir.join("coordinator-prompt.md").exists());
 
-    let refused = go(&["coordinator", "omp", "--pane", "p1"]);
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("--pane is not supported"));
+    for args in [
+        vec!["coordinator", "claude"],
+        vec!["coordinator", "opencode", "--pane", "p1"],
+        vec!["coordinator", "rotate", "--finish", "p1"],
+        vec!["coordinator", "opencode", "--task", " "],
+    ] {
+        assert!(!go(&args).status.success(), "{args:?}");
+    }
+    connect("o/s");
+    let ambiguous = go(&["coordinator", "opencode", "--dry-run"]);
+    assert!(!ambiguous.status.success());
+    assert!(String::from_utf8_lossy(&ambiguous.stderr).contains("--repo"));
+    let explicit = go(&["coordinator", "opencode", "--repo", "o/s", "--dry-run"]);
+    assert!(
+        explicit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&explicit.stderr)
+    );
+    assert!(String::from_utf8_lossy(&explicit.stdout).contains("spawn o/s"));
+    assert!(
+        !go(&[
+            "coordinator",
+            "opencode",
+            "--repo",
+            "o/missing",
+            "--dry-run"
+        ])
+        .status
+        .success()
+    );
 }
 
 /// One HTTP exchange with the hub: (status line, body).
@@ -461,22 +480,4 @@ fn local_retire(host_heard: bool) {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("retired by h"));
-}
-
-/// Writes an executable script from a child process: a write descriptor held here would be
-/// inherited by a child another test thread forks, and running the script then fails with
-/// "Text file busy".
-fn write_script(path: &std::path::Path, body: &str) {
-    let ok = std::process::Command::new("sh")
-        .args([
-            "-c",
-            "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"",
-            "sh",
-            body,
-        ])
-        .arg(path)
-        .status()
-        .unwrap()
-        .success();
-    assert!(ok, "write {}", path.display());
 }

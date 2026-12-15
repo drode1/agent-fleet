@@ -692,6 +692,7 @@ mod tests {
         s.roles.insert(
             "agent:box/s/me".into(),
             crate::state::Role {
+                model_role: None,
                 level: crate::event::Level::Implementer,
                 lead: None,
                 domain: None,
@@ -703,6 +704,7 @@ mod tests {
         s.roles.insert(
             "agent:box/s/root".into(),
             crate::state::Role {
+                model_role: None,
                 level: crate::event::Level::RootCoordinator,
                 lead: None,
                 domain: None,

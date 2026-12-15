@@ -15,6 +15,9 @@ mod idle;
 mod idle_state;
 mod kill;
 mod merge;
+mod opencode;
+#[cfg(test)]
+mod opencode_fake;
 mod orphanpr;
 mod pane;
 mod pr_lifecycle;
@@ -70,8 +73,7 @@ use store::Store;
 #[command(version = env!("AGENT_FLEET_VERSION"), about)]
 struct Cli {
     /// Which fleet: one instance per project or product, each with its own hub, log, token,
-    /// spool, replica and fleet.toml [default: in a herdr pane, the instance named after its
-    /// session when that instance has a hub file; else `default`].
+    /// spool, replica and fleet.toml [default: `default`].
     #[arg(
         long,
         global = true,
@@ -86,7 +88,7 @@ struct Cli {
     /// Bearer token file [default: <data dir>/token].
     #[arg(long, global = true, env = "AGENT_FLEET_TOKEN_FILE")]
     token_file: Option<PathBuf>,
-    /// Who is writing: `agent:<host>/<session>/<name>`. Derived from herdr when run inside a pane.
+    /// Who is writing: `agent:<host>/<server>/<name>`, supplied to sessions by the host.
     #[arg(long = "as", global = true, env = "AGENT_FLEET_AGENT")]
     me: Option<String>,
     /// Project for events that do not name one through a task id.
@@ -107,6 +109,18 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Record an OpenCode session event for its current Fleet generation.
+    Signal {
+        /// OpenCode session ID. The event payload is read as JSON from stdin.
+        #[arg(long)]
+        session: String,
+        /// Logical server name from metadata.fleet.server.
+        #[arg(long)]
+        server: String,
+        /// Fully qualified identity from metadata.fleet.agent.
+        #[arg(long)]
+        agent: String,
+    },
     /// Run the hub: the log, the fold and the sequencer, over HTTP + SSE.
     Hub {
         /// Repeat to bind several addresses; clients on this host get the loopback one.
@@ -129,12 +143,18 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
-    /// Run the host agent for one herdr session: presence, machine load/memory/disk, replica,
-    /// doorbell delivery, and spawn requests for this host.
+    /// Run the host agent for an OpenCode server label.
     Host {
-        #[arg(long, env = "HERDR_SOCKET_PATH")]
-        herdr_socket: PathBuf,
-        #[arg(long, env = "HERDR_SESSION")]
+        /// OpenCode V2 server URL.
+        #[arg(long, env = "OPENCODE_SERVER_URL")]
+        opencode_url: Option<String>,
+        /// OpenCode CLI used to discover a local server when no URL is given.
+        #[arg(long, default_value = "opencode-cli")]
+        opencode_cli: PathBuf,
+        /// Allow switching while old-backend agent generations are still recorded as live.
+        #[arg(long)]
+        takeover: bool,
+        #[arg(long = "server", env = "AGENT_FLEET_SERVER", default_value = "local")]
         session: String,
         /// A repository whose worktrees to watch even when no agent works in it, as
         /// `<owner/repo>=<checkout>` also the checkout a `spawn.requested` runs against.
@@ -179,25 +199,37 @@ enum Cmd {
     /// The agent-fleet instances on this machine and the hub each one uses.
     Instances,
     /// Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir
-    /// (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent
-    /// program on PATH and one default rule. Never overwrites an existing file. Lists the
-    /// user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux).
+    /// (`AGENT_FLEET_CONFIG_DIR` overrides it). Never overwrites an existing file.
     Init,
-    /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
-    /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
-    /// with the project rules to read for it. With `claude` or `omp`, start that program in this
-    /// terminal with the prompt loaded; its first message has it take the root-coordinator role.
-    /// Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs
-    /// and probes and wakes the coordinator only on change.
+    /// Print the layered coordinator prompt, or start a managed OpenCode coordinator.
+    /// Rotate hands over a session; tick wakes the coordinator when the fleet changes.
     #[command(args_conflicts_with_subcommands = true)]
     Coordinator {
         #[command(subcommand)]
         cmd: Option<CoordinatorCmd>,
-        /// The agent program to start (`claude` or `omp`). Omit to print the prompt.
+        /// Use `opencode` to spawn; omit to print the prompt.
         program: Option<String>,
-        /// Start Claude in this herdr pane (at a shell prompt) instead of this terminal.
+        /// Connected repository for the coordinator's checkout (required when several exist).
         #[arg(long, requires = "program")]
-        pane: Option<String>,
+        repo: Option<String>,
+        /// Initial assignment for the coordinator.
+        #[arg(long, requires = "program")]
+        task: Option<String>,
+        /// Select a configured OpenCode profile.
+        #[arg(long, requires = "program")]
+        profile: Option<String>,
+        /// Override the model role.
+        #[arg(long, requires = "program")]
+        role: Option<String>,
+        /// Host on which to start the coordinator.
+        #[arg(long, requires = "program")]
+        host: Option<String>,
+        /// Show the spawn decision and prompt without writing.
+        #[arg(long, requires = "program")]
+        dry_run: bool,
+        /// Return after writing the spawn request.
+        #[arg(long, requires = "program")]
+        no_wait: bool,
     },
     /// Connect a repository to the fleet on this machine: `add` records its checkout in the
     /// machine's fleet.toml, `ls` lists, `rm` disconnects. The host picks changes up without a
@@ -248,14 +280,11 @@ enum Cmd {
         #[arg(long)]
         pid: Option<u32>,
     },
-    /// Signal processes safely: TERM, then KILL after --grace. Refuses agents, panes, the fleet's
-    /// daemons and anything above them, your own ancestors and other agents' processes; kills
-    /// only your own processes, orphans `doctor` proved, and processes the watch reported hung
-    /// that a 5 s sample finds idle. A refusal kills nothing and is logged.
+    /// Diagnose processes and notify the lead. Termination is disabled; no signal is sent.
     Kill {
         #[arg(required = true)]
         pids: Vec<u32>,
-        /// Seconds between TERM and KILL.
+        /// Deprecated compatibility option; ignored because no signal is sent.
         #[arg(long, default_value_t = 5)]
         grace: u64,
     },
@@ -338,6 +367,9 @@ enum Cmd {
         /// `root-coordinator`, `domain-lead`, `implementation-lead` or `implementer`.
         #[arg(value_name = "LEVEL", value_parser = parse_level)]
         level: Option<Level>,
+        /// Select a Roles plugin model role without changing Fleet responsibility.
+        #[arg(long, conflicts_with = "clear")]
+        model_role: Option<String>,
         /// Whom the agent reports to [default: the caller, when it is not the subject].
         #[arg(long, conflicts_with = "clear")]
         lead: Option<String>,
@@ -377,6 +409,9 @@ enum Cmd {
         /// Skip the rules and use this profile.
         #[arg(long)]
         profile: Option<String>,
+        /// Override the profile's Roles plugin model role.
+        #[arg(long)]
+        role: Option<String>,
         /// Spawn on this host [default: the rule's, else this machine].
         #[arg(long)]
         host: Option<String>,
@@ -427,7 +462,7 @@ enum Cmd {
     /// stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove`
     /// (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host
     /// through the hub, so the request and the host's result are in the log.
-    /// `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's
+    /// `--worktree <path>` asks its live host to retire exactly that linked worktree — one a spawn's
     /// record or the marker spawn left in its git dir proves the fleet made. A live pane the hub
     /// has no agent for must be closed by hand first. A domain-lead or root-coordinator is a
     /// standing lead and is refused unless `--replace-lead <reason>` replaces it.
@@ -435,7 +470,7 @@ enum Cmd {
         /// The agent: a name or full id with a spawn record.
         #[arg(required_unless_present = "worktree", conflicts_with = "worktree")]
         agent: Option<String>,
-        /// A worktree to retire by path instead, locally and with no agent lifecycle record.
+        /// A worktree to retire by path through its live host, without retiring an agent.
         /// The tree still has to prove the fleet made it: a spawn's record, or the marker a
         /// spawn left in its git admin dir.
         #[arg(long)]
@@ -447,21 +482,18 @@ enum Cmd {
         #[arg(long, value_name = "REASON", conflicts_with = "worktree")]
         replace_lead: Option<String>,
     },
-    /// Re-register a live herdr pane as the named agent the hub lost (its name was dropped when
-    /// it restarted in the pane). Run in a herdr pane of the same session. Refuses a pane another
-    /// agent holds and a name already up in another pane.
+    /// Re-register a Fleet-owned OpenCode session using its metadata.
     Adopt {
-        /// The herdr pane id, e.g. `w1:p1`.
+        /// OpenCode session ID.
+        #[arg(value_name = "SESSION_ID")]
         pane: String,
-        /// The agent's name.
-        name: String,
     },
     /// Give a PR's verdict: writes `review.verdict` — the only evidence `merge` reads — and,
     /// only when the fold keeps it, posts the `VERDICT:` comment as the human-readable trail.
     /// The fold counts it when the writer is the reviewer the host spawned for the PR at this
     /// sha, or a lead or root; the PR's own implementer's verdict is refused, naming its
-    /// writer, while a CHANGES is a veto anyone may write. In a herdr pane the writer is the
-    /// pane's agent; a `--as` that disagrees is refused.
+    /// writer, while a CHANGES is a veto anyone may write. In a managed OpenCode session
+    /// the writer must match the assigned agent; a conflicting `--as` is refused.
     Verdict {
         /// `<owner/repo>#<pr>`.
         target: String,
@@ -745,21 +777,14 @@ fn parse_window(s: &str) -> Result<i64, String> {
 enum ApiCmd {
     /// Print the JSON Schema of events and state.
     Schema,
+    /// Print the current hub state as JSON.
+    State,
 }
 
 #[derive(Subcommand)]
 enum CoordinatorCmd {
-    /// Hand the root-coordinator role to a fresh Claude session in this herdr pane, under the same
-    /// name, so its role and unread tells carry over. Run it as the coordinator, after writing
-    /// the handover (open asks, in-flight work, decisions pending, standing leads) to
-    /// `coordinator-handover.md` in the config dir. Then end the turn: once this session is
-    /// idle it gets `/exit`, and a new one starts in the pane with the coordinator prompt plus
-    /// the handover. The swap's progress goes to `coordinator-rotate.log` beside it.
-    Rotate {
-        /// The detached second half: the pane to swap the session in.
-        #[arg(long, hide = true, value_name = "PANE")]
-        finish: Option<String>,
-    },
+    /// Queue a managed OpenCode session handover after writing coordinator-handover.md.
+    Rotate,
     /// Snapshot host pressure, quota exhaustion, probes and open PRs; tell the coordinator only
     /// when the snapshot changed. This is the cheap script a scheduler runs instead of a model turn.
     Tick {
@@ -777,7 +802,7 @@ enum RepoCmd {
     /// Record `<dir>`'s checkout (default: the one holding the current directory) as
     /// `<owner/repo>`'s. Refuses a directory outside a git checkout and a checkout whose
     /// `origin` remote is another repository. Lists the checkout's Claude and Codex skills that
-    /// drive terminals (herdr, tmux, cmux).
+    /// drive external terminals.
     Add {
         /// `owner/repo`.
         repo: String,
@@ -857,8 +882,7 @@ enum AskCmd {
 #[derive(Subcommand)]
 enum HookCmd {
     /// PreToolUse hook for Claude Code and Devin CLI: reads the tool call on stdin and refuses
-    /// (exit 2) a shell command that runs a raw kill, pkill or killall, starts an agent outside
-    /// herdr, or types into another agent's herdr pane (use `agent-fleet tell`).
+    /// (exit 2) prohibited process commands. Use `agent-fleet tell` to contact another agent.
     Bash,
     /// Claude Code status-line command: records the `rate_limits` it is fed for the host to
     /// publish as `agent.quota`, then runs an optional wrapped command on the same stdin and
@@ -870,15 +894,8 @@ enum HookCmd {
     },
     /// Harness hook (Claude Code `StopFailure`/`Notification`/`PreCompact`/`Stop`/
     /// `UserPromptSubmit`, and any harness whose payload matches): maps the hook JSON on
-    /// stdin to an `agent.signal` event and writes it. Never fails; outside herdr it exits 0.
+    /// stdin to an `agent.signal` event and writes it. Always exits 0.
     Signal {
-        /// Ignored: a hook exits 0 on any error, argument errors included.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// PostToolUse hook for Claude Code and Devin CLI: hands the agent the tells its host left in
-    /// its pane's mailbox while it was busy (`additionalContext`). Always exits 0.
-    Mail {
         /// Ignored: a hook exits 0 on any error, argument errors included.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -1003,6 +1020,15 @@ struct Ctx {
     paths: Paths,
 }
 
+fn old_backend_agents(state: &State, host: &str) -> Vec<String> {
+    state
+        .agents
+        .iter()
+        .filter(|(_, a)| a.host == host && a.pane.as_deref().is_none_or(|p| !p.starts_with("ses_")))
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
 impl Ctx {
     fn host_name(&self) -> String {
         host_name(&self.cli)
@@ -1046,40 +1072,23 @@ impl Ctx {
         self.pane_agent().await
     }
 
-    /// The agent this herdr pane holds, answered by herdr itself.
+    /// The agent identity supplied to an OpenCode session by the host.
     async fn pane_agent(&self) -> Result<Actor> {
-        if let (Ok("1"), Ok(pane), Ok(session), Ok(sock)) = (
-            std::env::var("HERDR_ENV").as_deref(),
-            std::env::var("HERDR_PANE_ID"),
-            std::env::var("HERDR_SESSION"),
-            std::env::var("HERDR_SOCKET_PATH"),
-        ) {
-            // The pane id stands in only for an agent herdr knows to be unnamed, as `agent-fleet host`
-            // does; a failed lookup must not quietly give this agent a second identity.
-            let got = host::herdr_call(sock.as_ref(), "agent.get", json!({ "target": pane }))
-                .await
-                .map_err(|err| {
-                    anyhow::anyhow!(
-                        "could not ask herdr which agent this pane holds ({err:#}); pass --as or set AGENT_FLEET_AGENT"
-                    )
-                })?;
-            let name = got["agent"]["name"].as_str().map_or(pane, str::to_string);
+        if let Ok(id) = std::env::var("AGENT_FLEET_AGENT")
+            && !id.is_empty()
+        {
             return Ok(Actor {
                 kind: ActorKind::Agent,
-                id: format!("agent:{}/{session}/{name}", self.host_name()),
+                id,
             });
         }
-        bail!("who is writing? pass --as agent:<host>/<session>/<name> or set AGENT_FLEET_AGENT")
+        bail!("who is writing? pass --as agent:<host>/<server>/<name> or set AGENT_FLEET_AGENT")
     }
 
-    /// Who a PR evidence command writes as. The hub does not authenticate the writer per agent,
-    /// so in a herdr pane it pins the pane's own agent — a `--as` or `AGENT_FLEET_AGENT`
-    /// that disagrees is refused rather than let an agent write in another's name.
+    /// Pin PR evidence to the identity supplied to this OpenCode session.
+    /// Environment variables are not a security boundary against same-user processes.
     async fn pane_pinned_me(&self) -> Result<Actor> {
-        let in_pane = matches!(std::env::var("HERDR_ENV").as_deref(), Ok("1"))
-            && std::env::var("HERDR_PANE_ID").is_ok()
-            && std::env::var("HERDR_SESSION").is_ok()
-            && std::env::var("HERDR_SOCKET_PATH").is_ok();
+        let in_pane = std::env::var("AGENT_FLEET_SESSION_ID").is_ok();
         if !in_pane {
             return self.me().await;
         }
@@ -1087,7 +1096,7 @@ impl Ctx {
         if let Some(id) = &self.cli.me
             && id != &pane.id
         {
-            bail!("--as {id} disagrees with this pane's agent {}", pane.id);
+            bail!("--as {id} disagrees with this session's agent {}", pane.id);
         }
         Ok(pane)
     }
@@ -1461,20 +1470,18 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
             }
             if found.is_empty() {
                 println!(
-                    "no agent program ({}) on PATH: every profile is in; keep the ones you use",
+                    "OpenCode CLI ({}) was not found on PATH; set --opencode-url when starting the host",
                     setup::KINDS.join(", ")
                 );
             } else {
-                println!("profiles: {}", found.join(", "));
+                println!("OpenCode CLI: {}", found.join(", "));
             }
             println!(
                 "\nNext:\n  1. Read the comments in fleet.toml and brief.md and adjust them.\n  \
                  2. Start the hub: agent-fleet hub\n  \
-                 3. Start the host: agent-fleet host --herdr-socket <socket> --session <name>\n  \
+                 3. Start the host: agent-fleet host --opencode-url <url> --server local\n  \
                  4. Connect a repository: agent-fleet repo add <owner/repo> [<checkout>]"
             );
-            let found = setup::terminal_skills(&setup::user_skill_dirs());
-            print!("{}", setup::skills_report(&found));
         }
         Cmd::Repo {
             cmd: RepoCmd::Add { repo, dir: co },
@@ -1490,46 +1497,9 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
                 "already connected:"
             };
             println!("{what} {repo} {}", top.display());
-            let found = setup::terminal_skills(&setup::project_skill_dirs(&top));
-            print!("{}", setup::skills_report(&found));
         }
-        Cmd::Coordinator { program, pane, .. } => {
-            let prompt = setup::coordinator_prompt(&dir)?;
-            let Some(program) = program else {
-                print!("{prompt}");
-                return Ok(());
-            };
-            let argv = setup::coordinator_argv(
-                program,
-                &dir,
-                prompt,
-                pane.as_deref().map(|p| (p, COORDINATOR)),
-            )?;
-            if setup::registered(&dir)?.is_empty() {
-                eprintln!(
-                    "no connected repositories yet: `agent-fleet repo add <owner/repo>` in a checkout"
-                );
-            }
-            let Some(pane) = pane else {
-                use std::os::unix::process::CommandExt;
-                let err = std::process::Command::new(&argv[0]).args(&argv[1..]).exec();
-                return Err(anyhow::Error::new(err).context(format!("start {}", argv[0])));
-            };
-            let st = std::process::Command::new(&argv[0])
-                .args(&argv[1..])
-                .status()
-                .with_context(|| format!("start {}", argv[0]))?;
-            if !st.success() {
-                bail!("{} {st}", argv.join(" "));
-            }
-            // herdr starts it unnamed (#402): without the name its tells are signed by the pane.
-            let st = std::process::Command::new("herdr")
-                .args(["agent", "rename", pane, COORDINATOR])
-                .status()
-                .context("herdr agent rename")?;
-            if !st.success() {
-                bail!("started, but not named: herdr agent rename {pane} {COORDINATOR} {st}");
-            }
+        Cmd::Coordinator { program: None, .. } => {
+            print!("{}", setup::coordinator_prompt(&dir)?);
         }
         Cmd::Repo { cmd: RepoCmd::Ls } => {
             for (repo, co) in setup::registered(&dir)? {
@@ -1546,275 +1516,6 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
         _ => unreachable!(),
     }
     Ok(())
-}
-
-/// What the detached finish child proved before its rotation attempt may start.
-#[derive(Debug)]
-struct RotationStart {
-    state: State,
-    session: String,
-    handover: String,
-    attempt: u32,
-}
-
-/// Record the replacement incarnation unless another writer already moved the rotation. A
-/// table refusal means the race is over and the next read decides; an I/O error is real.
-async fn complete_replacement_incarnation(dir: &std::path::Path, session: &str) -> Result<()> {
-    let event = rotate::RotationEvent::NewIncarnation {
-        session: session.to_string(),
-    };
-    match rotate::update_rotation(dir, &event).await {
-        Ok(_) => {
-            rotate::mark_handover_used(dir);
-            Ok(())
-        }
-        Err(e) if e.downcast_ref::<rotate::RotationRefused>().is_some() => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-/// Herdr already seeing an agent in the rotation's pane past durable `OldGone` is the
-/// replacement, even before its `agent.up` folds: the host's check, on the same recorded pane.
-/// Record that success unless another writer already moved the file.
-async fn complete_pane_incarnation(
-    dir: &std::path::Path,
-    sock: &std::path::Path,
-    rotation: &rotate::Rotation,
-) -> Result<bool> {
-    let rotate::Rotation::Rotating {
-        attempt,
-        session,
-        step,
-        pane,
-        ..
-    } = rotation
-    else {
-        return Ok(false);
-    };
-    if !matches!(step, rotate::Step::OldGone | rotate::Step::Starting { .. }) {
-        return Ok(false);
-    }
-    // Past the old session's exit an unread pane may hold the replacement: refuse rather than
-    // let the caller recover the attempt as failed. The host decides it after its grace.
-    match rotate::holds_agent(sock, pane).await {
-        Ok(true) => {}
-        Ok(false) => return Ok(false),
-        Err(e) => bail!("cannot read {pane} past the old session's exit; run again: {e:#}"),
-    }
-    let event = rotate::RotationEvent::Finish {
-        attempt: *attempt,
-        session: session.clone(),
-        new_session: None,
-    };
-    match rotate::update_rotation(dir, &event).await {
-        Ok(_) => {
-            rotate::mark_handover_used(dir);
-            Ok(true)
-        }
-        Err(e) if e.downcast_ref::<rotate::RotationRefused>().is_some() => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
-/// Report the dead-child recovery this reader just wrote. Only the reader owns that
-/// transition — the host never sees the `Rotating` state again — so it must put the failure on
-/// the fleet record itself.
-async fn report_recovered_rotation(
-    ctx: &Ctx,
-    me: &Actor,
-    state: &State,
-    recovered: &rotate::RecoveredRotation,
-) {
-    let agent = if recovered.agent.is_empty() {
-        me.id.clone()
-    } else {
-        recovered.agent.clone()
-    };
-    let failed = Known::RotateFailed(event::RotateFailed {
-        agent: agent.clone(),
-        reason: recovered.reason.clone(),
-        session: Some(recovered.session.clone()),
-        attempt: Some(recovered.attempt),
-        at_shell: Some(recovered.at_shell),
-    });
-    if let Err(w) = ctx
-        .write(Envelope::new(me.clone(), &ctx.cli.project, failed))
-        .await
-    {
-        eprintln!("agent-fleet: rotate: write the recovered rotate.failed: {w:#}");
-    }
-    let how = if recovered.at_shell {
-        format!(
-            "start it with: agent-fleet coordinator claude --pane {}",
-            recovered.pane
-        )
-    } else {
-        "inspect the rotation and start it again".into()
-    };
-    let text = format!(
-        "coordinator rotation of {agent} attempt {} failed: {}; {how}",
-        recovered.attempt, recovered.reason
-    );
-    for to in rotate::failure_recipients(state, recovered.at_shell) {
-        let body = Known::MsgSent(MsgSent {
-            to: to.clone(),
-            kind: "BLOCKED".into(),
-            reference: "coordinator-rotate".into(),
-            text: text.clone(),
-            closes: Vec::new(),
-            group: None,
-        });
-        if let Err(w) = ctx
-            .write(Envelope::new(me.clone(), &ctx.cli.project, body))
-            .await
-        {
-            eprintln!("agent-fleet: rotate: tell {to} about the recovered rotation: {w:#}");
-        }
-    }
-}
-
-/// Why `me`, up in `session`, cannot start the next attempt over `current` once recovery ran:
-/// the one check of both the `coordinator rotate` parent and its finish child.
-fn refuse_unstartable(current: &rotate::Rotation, me: &str, session: &str) -> Result<()> {
-    let attempt = current.last_attempt();
-    match current {
-        rotate::Rotation::Rotating {
-            agent,
-            pid,
-            pid_started,
-            started,
-            ..
-        } => {
-            if rotate::rotation_holder_alive(*pid, *pid_started, *started) {
-                bail!("rotation attempt {attempt} is already in flight");
-            }
-            if !(agent.is_empty() || agent == me) {
-                bail!(
-                    "rotation attempt {attempt} belongs to {agent}; its host must recover and report it"
-                );
-            }
-            bail!("rotation attempt {attempt} is still owned by its finish process");
-        }
-        rotate::Rotation::Done {
-            session: rotated, ..
-        } if rotated == session => bail!(
-            "rotation attempt {attempt} is done, but the fleet still sees {me} in the rotated session; run again once its new agent.up has folded"
-        ),
-        _ => Ok(()),
-    }
-}
-
-/// The checks and the first state-write of the detached finish child. Everything here happens
-/// before the attempt exists in the rotation file, so a failure has no `rotate.failed` shape:
-/// the caller reports it as a tell instead.
-async fn rotation_start(
-    ctx: &Ctx,
-    me: &Actor,
-    dir: &std::path::Path,
-    pane: &str,
-    sock: &std::path::Path,
-) -> Result<RotationStart> {
-    let state = ctx.state().await?;
-    rotate::refuse_unless_coordinator(&state, &me.id)?;
-    let Some(session) = state.session_of(&me.id) else {
-        bail!("{} is not up in the fleet state; not rotating", me.id);
-    };
-    let handover = rotate::read_handover(dir, std::time::SystemTime::now())?;
-    let before = rotate::read_rotation(dir).await?;
-    if rotate::is_replacement_incarnation(&before, &session) {
-        complete_replacement_incarnation(dir, &session).await?;
-    } else {
-        complete_pane_incarnation(dir, sock, &before).await?;
-    }
-    let at_shell = rotate::pane_at_shell(sock, pane).await;
-    let reportable = matches!(
-        &before,
-        rotate::Rotation::Rotating { agent, .. } if agent.is_empty() || agent == &me.id
-    );
-    if reportable && let Some(recovered) = rotate::recover_dead_rotation(dir, at_shell).await? {
-        report_recovered_rotation(ctx, me, &state, &recovered).await;
-    }
-    let mut current = rotate::read_rotation(dir).await?;
-    let stale_incarnation = match &current {
-        rotate::Rotation::Nudged { session: old, .. }
-        | rotate::Rotation::Failed { session: old, .. } => old != &session,
-        _ => false,
-    };
-    if stale_incarnation {
-        current = rotate::update_rotation(
-            dir,
-            &rotate::RotationEvent::NewIncarnation {
-                session: session.clone(),
-            },
-        )
-        .await?;
-    }
-    refuse_unstartable(&current, &me.id, &session)?;
-    let attempt = current.last_attempt() + 1;
-    let pid = std::process::id();
-    let start = rotate::RotationEvent::Start {
-        session: session.clone(),
-        attempt,
-        agent: me.id.clone(),
-        pid,
-        pid_started: rotate::process_started(pid),
-        started: Utc::now(),
-        handover: handover.clone(),
-        pane: pane.to_string(),
-    };
-    if let Err(e) = rotate::update_rotation(dir, &start).await {
-        bail!("the rotation state refused this attempt: {e:#}");
-    }
-    Ok(RotationStart {
-        state,
-        session,
-        handover,
-        attempt,
-    })
-}
-
-/// The parent tells the coordinator that a failure comes back as a tell. Before `Start` there
-/// is no attempt to put on `rotate.failed`, so the failure itself is the tell.
-async fn report_rotation_start_failure(
-    ctx: &Ctx,
-    me: &Actor,
-    log_path: &std::path::Path,
-    err: &anyhow::Error,
-) {
-    let reason = format!("{err:#}");
-    eprintln!("agent-fleet: rotate: {reason}");
-    let text = format!(
-        "coordinator rotate failed before a new attempt started: {reason}. If no rotation is in flight, write a fresh handover and run `agent-fleet coordinator rotate` again; log: {}",
-        log_path.display()
-    );
-    let body = Known::MsgSent(MsgSent {
-        to: COORDINATOR.into(),
-        kind: "BLOCKED".into(),
-        reference: "coordinator-rotate".into(),
-        text,
-        closes: Vec::new(),
-        group: None,
-    });
-    if let Err(w) = ctx
-        .write(Envelope::new(me.clone(), &ctx.cli.project, body))
-        .await
-    {
-        eprintln!("agent-fleet: rotate: tell the pre-start failure: {w:#}");
-    }
-}
-
-async fn rotation_start_or_report(
-    ctx: &Ctx,
-    me: &Actor,
-    dir: &std::path::Path,
-    pane: &str,
-    sock: &std::path::Path,
-) -> Result<RotationStart> {
-    let started = rotation_start(ctx, me, dir, pane, sock).await;
-    if let Err(e) = &started {
-        report_rotation_start_failure(ctx, me, &dir.join("coordinator-rotate.log"), e).await;
-    }
-    started
 }
 
 /// The `spawn.requested` of a spawn; `queued` is the entry it retries, its `re`.
@@ -1849,13 +1550,6 @@ fn unqueue_report(s: &State, id: &str, target: &str) -> Result<String> {
 async fn main() -> Result<()> {
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
-    if matches.value_source("instance") == Some(clap::parser::ValueSource::DefaultValue)
-        && let Ok(session) = std::env::var("HERDR_SESSION")
-        && let Ok(base) = Paths::base()
-        && let Some(name) = client::session_instance(&base, &session)
-    {
-        cli.instance = name;
-    }
     if let Cmd::Api {
         cmd: ApiCmd::Schema,
     } = cli.cmd
@@ -1874,27 +1568,6 @@ async fn main() -> Result<()> {
                 std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
                 if let Some(msg) = kill::hook(&input) {
                     eprintln!("{msg}");
-                    std::process::exit(2);
-                }
-                if let Some((w, agent, pane)) = kill::herdr_hook(&input).await {
-                    eprintln!("{}", kill::pane_refusal(&w, &agent, &pane));
-                    if let Some(paths) = &paths {
-                        let body = Known::PaneRefused(PaneRefused {
-                            host: host_name(&cli),
-                            pane,
-                            agent,
-                            command: w.cmd.chars().take(300).collect(),
-                        });
-                        signal::log(
-                            paths,
-                            cli.hub.as_deref(),
-                            cli.token_file.as_deref(),
-                            &cli.project,
-                            &host_name(&cli),
-                            body,
-                        )
-                        .await;
-                    }
                     std::process::exit(2);
                 }
             }
@@ -1950,25 +1623,77 @@ async fn main() -> Result<()> {
                 }
                 std::process::exit(0);
             }
-            HookCmd::Mail { .. } => {
-                let mut input = String::new();
-                let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut input);
-                if let Some(paths) = &paths
-                    && let Some(out) = host::mail_hook(paths, |k| std::env::var(k).ok()).await
-                {
-                    // A closed stdout must not panic the hook: exit 0 whatever happens.
-                    let _ = std::io::Write::write_all(
-                        &mut std::io::stdout().lock(),
-                        format!("{out}\n").as_bytes(),
-                    );
-                }
-                std::process::exit(0);
-            }
         }
         return Ok(());
     }
-    if let Cmd::Init | Cmd::Coordinator { cmd: None, .. } | Cmd::Repo { .. } = &cli.cmd {
+    if let Cmd::Init
+    | Cmd::Coordinator {
+        cmd: None,
+        program: None,
+        ..
+    }
+    | Cmd::Repo { .. } = &cli.cmd
+    {
         return machine_config(&cli.cmd, &cli.instance);
+    }
+    // Lower the convenience command to the same managed spawn path as every other agent.
+    let mut coordinator_brief = None;
+    if let Cmd::Coordinator {
+        cmd: None,
+        program: Some(program),
+        repo,
+        task,
+        profile,
+        role,
+        host,
+        dry_run,
+        no_wait,
+    } = &cli.cmd
+    {
+        if program != "opencode" {
+            bail!("unsupported coordinator program {program:?}; use opencode");
+        }
+        if role.as_ref().is_some_and(|r| r.trim().is_empty()) {
+            bail!("model role must not be empty");
+        }
+        let dir = spawn::machine_dir(&cli.instance)
+            .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
+        let repos = setup::registered(&dir)?;
+        let target = match repo {
+            Some(repo) if repos.contains_key(repo) => repo.clone(),
+            Some(repo) => bail!("{repo} is not connected (agent-fleet repo ls)"),
+            None if repos.len() == 1 => repos.keys().next().unwrap().clone(),
+            None if repos.is_empty() => bail!("connect a repository first (agent-fleet repo add)"),
+            None => bail!("multiple repositories connected; specify --repo <owner/repo>"),
+        };
+        let assignment = task.as_deref().unwrap_or("Coordinate the fleet");
+        if assignment.trim().is_empty() {
+            bail!("coordinator task must not be empty");
+        }
+        coordinator_brief = Some(format!(
+            "{}\n\n## Initial assignment\n\n{}\n",
+            setup::coordinator_prompt(&dir)?,
+            assignment
+        ));
+        cli.cmd = Cmd::Spawn {
+            target,
+            title: Some(assignment.to_owned()),
+            scope: None,
+            name: Some("coordinator".into()),
+            branch: None,
+            in_place: true,
+            brief: None,
+            profile: profile.clone(),
+            role: role.clone(),
+            host: host.clone(),
+            level: Some(Level::RootCoordinator),
+            expect: None,
+            set: Vec::new(),
+            dry_run: *dry_run,
+            no_wait: *no_wait,
+            no_queue: false,
+            queued: None,
+        };
     }
     if let Cmd::Dev { cmd } = &cli.cmd
         && !matches!(
@@ -1995,360 +1720,81 @@ async fn main() -> Result<()> {
     };
     let now = Utc::now();
     match &ctx.cli.cmd {
-        Cmd::Api { .. } | Cmd::Init | Cmd::Coordinator { cmd: None, .. } | Cmd::Repo { .. } => {
+        Cmd::Api { cmd: ApiCmd::State } => {
+            println!("{}", serde_json::to_string(&ctx.client()?.state().await?)?);
+        }
+        Cmd::Signal {
+            session,
+            server,
+            agent,
+        } => {
+            let mut input = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut input)?;
+            let client = ctx.client()?;
+            let state = client.state().await?;
+            if let Some(event) = signal::session_event(
+                &state,
+                session,
+                &ctx.host_name(),
+                server,
+                agent,
+                &ctx.cli.project,
+                &input,
+            )? {
+                client.write_unspooled(&event).await?;
+            }
+        }
+        Cmd::Api {
+            cmd: ApiCmd::Schema,
+        }
+        | Cmd::Init
+        | Cmd::Coordinator { cmd: None, .. }
+        | Cmd::Repo { .. } => {
             unreachable!()
         }
         Cmd::Coordinator {
-            cmd: Some(CoordinatorCmd::Rotate { finish }),
+            cmd: Some(CoordinatorCmd::Rotate),
             ..
         } => {
-            let dir = spawn::machine_dir(&ctx.cli.instance)
-                .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
-            let (Ok(pane), Some(sock)) = (
-                std::env::var("HERDR_PANE_ID"),
-                std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
-            ) else {
-                bail!(
-                    "run rotate in the coordinator's herdr pane: HERDR_PANE_ID and HERDR_SOCKET_PATH are unset"
-                );
-            };
-            let log_path = dir.join("coordinator-rotate.log");
             let me = ctx.me().await?;
-            if let Some(pane) = finish {
-                eprintln!("{now}: rotating {} in {pane}", me.id);
-                let RotationStart {
-                    state,
-                    session,
-                    handover,
-                    attempt,
-                } = rotation_start_or_report(&ctx, &me, &dir, pane, &sock).await?;
-                let started = Known::RotateStarted(event::RotateStarted {
-                    agent: me.id.clone(),
-                    session: session.clone(),
-                    attempt,
-                });
-                if let Err(e) = ctx
-                    .write(Envelope::new(me.clone(), &ctx.cli.project, started))
-                    .await
-                {
-                    eprintln!("agent-fleet: rotate: write rotate.started: {e:#}");
-                }
-
-                // #458: on the record, for `doctor` and the host's next nudge; told to `to`.
-                // A stall is a step of Rotating, not a failure: only `over` writes rotate.failed.
-                let report = async |reason: String, to: Vec<String>, over: bool, at_shell: bool| {
-                    eprintln!("agent-fleet: rotate: {reason}");
-                    if over {
-                        let failed = Known::RotateFailed(event::RotateFailed {
-                            agent: me.id.clone(),
-                            reason: reason.clone(),
-                            session: Some(session.clone()),
-                            attempt: Some(attempt),
-                            at_shell: Some(at_shell),
-                        });
-                        if let Err(w) = ctx
-                            .write(Envelope::new(me.clone(), &ctx.cli.project, failed))
-                            .await
-                        {
-                            eprintln!("agent-fleet: rotate: write rotate.failed: {w:#}");
-                        }
-                    }
-                    let text = match over {
-                        true => format!(
-                            "coordinator rotate failed: {reason}. The handover is back at {}; log: {}",
-                            rotate::handover_path(&dir).display(),
-                            log_path.display()
-                        ),
-                        false => format!(
-                            "coordinator rotate stalled: {reason}. Look at the pane; log: {}",
-                            log_path.display()
-                        ),
-                    };
-                    for to in to {
-                        let body = Known::MsgSent(MsgSent {
-                            to: to.clone(),
-                            kind: "BLOCKED".into(),
-                            reference: "coordinator-rotate".into(),
-                            text: text.clone(),
-                            closes: Vec::new(),
-                            group: None,
-                        });
-                        if let Err(w) = ctx
-                            .write(Envelope::new(me.clone(), &ctx.cli.project, body))
-                            .await
-                        {
-                            eprintln!("agent-fleet: rotate: tell {to}: {w:#}");
-                        }
-                    }
-                };
-
-                let backup = rotate::rotating_path(&dir);
-                if let Err(e) = std::fs::rename(rotate::handover_path(&dir), &backup) {
-                    let reason = format!("move the handover aside for the rotation: {e}");
-                    if let Err(w) =
-                        rotate::fail_rotation(&dir, attempt, &session, reason.clone(), false).await
-                    {
-                        eprintln!(
-                            "agent-fleet: rotate: record the failure: {w:#}; no rotate.failed is reported"
-                        );
-                        return Err(anyhow::Error::msg(reason));
-                    }
-                    report(reason.clone(), vec![COORDINATOR.to_string()], true, false).await;
-                    return Err(anyhow::Error::msg(reason));
-                }
-                let prep = || -> Result<(String, Vec<String>)> {
-                    let name = rotate::name_of(&me.id, pane)?.to_string();
-                    let prompt =
-                        rotate::rotated_prompt(&setup::coordinator_prompt(&dir)?, &handover);
-                    // Its own file: a `coordinator claude` meanwhile must not drop the handover
-                    // from the command a failure reports.
-                    let file = setup::write_prompt(&dir, rotate::PROMPT_FILE, &prompt)?;
-                    let argv = setup::claude_argv(
-                        &file,
-                        Some((pane, &name)),
-                        rotate::ROTATED_OPENING,
-                        setup::coordinator_model(&dir)?.as_deref(),
-                    );
-                    Ok((name, argv))
-                };
-                let (name, argv) = match prep() {
-                    Ok(prepared) => prepared,
-                    Err(e) => {
-                        let reason = format!("{e:#}");
-                        if let Err(w) =
-                            rotate::fail_rotation(&dir, attempt, &session, reason.clone(), false)
-                                .await
-                        {
-                            eprintln!(
-                                "agent-fleet: rotate: record the failure: {w:#}; no rotate.failed is reported"
-                            );
-                            return Err(e);
-                        }
-                        report(reason.clone(), vec![COORDINATOR.to_string()], true, false).await;
-                        return Err(e);
-                    }
-                };
-
-                // The nudge is this session's: acked once the rotation state owns the attempt,
-                // never typed into the next one, and its snapshot never nudges that one (#414).
-                rotate::retire_session(&ctx.paths.dir, &me.id);
-                for ack in rotate_acks(&state, &me, &ctx.cli.project, Utc::now()) {
-                    if let Err(e) = ctx.write(ack).await {
-                        eprintln!("agent-fleet: rotate: ack the ROTATE nudge: {e:#}");
-                    }
-                }
-
-                let (late_tx, mut late_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-                let (step_tx, mut step_rx) =
-                    tokio::sync::mpsc::unbounded_channel::<rotate::StepWrite>();
-                let step_dir = dir.clone();
-                let step_session = session.clone();
-                let step_writer = tokio::spawn(async move {
-                    while let Some((step, ack)) = step_rx.recv().await {
-                        let written = match step {
-                            rotate::Step::OldGone => {
-                                rotate::record_old_gone(&step_dir, attempt, &step_session).await
-                            }
-                            _ => {
-                                let event = rotate::RotationEvent::Step {
-                                    attempt,
-                                    session: step_session.clone(),
-                                    step,
-                                };
-                                rotate::update_rotation(&step_dir, &event).await.map(|_| ())
-                            }
-                        };
-                        if let Some(ack) = ack {
-                            let _ = ack.send(written.map_err(|e| format!("{e:#}")));
-                        } else if let Err(e) = written {
-                            eprintln!("agent-fleet: rotate: write rotation step: {e:#}");
-                        }
-                    }
-                });
-                let swap = async move {
-                    let done = rotate::finish_watched(
-                        &sock,
-                        pane,
-                        &name,
-                        &argv,
-                        &backup,
-                        &rotate::WAITS,
-                        rotate::FinishWatch {
-                            late: Some(&late_tx),
-                            steps: Some(&step_tx),
-                        },
-                    )
-                    .await;
-                    drop(step_tx);
-                    drop(late_tx);
-                    if let Err(e) = step_writer.await {
-                        eprintln!("agent-fleet: rotate: rotation step writer: {e:#}");
-                    }
-                    done.map(|()| name)
-                };
-                let stalls = async {
-                    while let Some(why) = late_rx.recv().await {
-                        let leads = match ctx.state().await {
-                            Ok(s) => rotate::standing_leads(&s),
-                            Err(_) => vec![COORDINATOR.to_string()],
-                        };
-                        report(why, leads, false, false).await;
-                    }
-                };
-                let (done, ()) = tokio::join!(swap, stalls);
-                let e = match done {
-                    Ok(name) => {
-                        // The file must know the swap succeeded before this process exits:
-                        // the host fails a Rotating whose finish child is gone. A refusal is
-                        // final; an I/O error is retried for a few seconds. Success is never
-                        // printed while the authority did not record it.
-                        let mut recorded = false;
-                        let mut record_error = None;
-                        for try_ in 0..5 {
-                            match rotate::finish_rotation(&dir, attempt, &session).await {
-                                Ok(_) => {
-                                    recorded = true;
-                                    break;
-                                }
-                                Err(e) if e.downcast_ref::<rotate::RotationRefused>().is_some() => {
-                                    eprintln!(
-                                        "agent-fleet: rotate: record the finished rotation: {e:#}"
-                                    );
-                                    record_error = Some(e);
-                                    break;
-                                }
-                                Err(e) => {
-                                    eprintln!(
-                                        "agent-fleet: rotate: record the finished rotation: {e:#}"
-                                    );
-                                    record_error = Some(e);
-                                    if try_ < 4 {
-                                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                                    }
-                                }
-                            }
-                        }
-                        if !recorded {
-                            let e = record_error.unwrap_or_else(|| {
-                                anyhow::Error::msg("unknown rotation write error")
-                            });
-                            return Err(e.context(
-                                "the rotation finished, but the rotation state did not record it",
-                            ));
-                        }
-                        println!(
-                            "{}: rotated: a fresh session of {name} started in {pane}",
-                            Utc::now()
-                        );
-                        return Ok(());
-                    }
-                    Err(e) => e,
-                };
-                // The pane at its shell has no coordinator to read a tell now: the standing
-                // leads hear of it, and the coordinator copy waits for the next role holder.
-                // Otherwise the old session still holds the role.
-                let at_shell = e.downcast_ref::<rotate::AtShell>().is_some();
-                let reason = format!("{e:#}");
-                if let Err(w) =
-                    rotate::fail_rotation(&dir, attempt, &session, reason.clone(), at_shell).await
-                {
-                    eprintln!(
-                        "agent-fleet: rotate: record the failure: {w:#}; no rotate.failed is reported"
-                    );
-                    // The host recorded the attempt done from a new session in the pane, yet this
-                    // process saw its own start fail. That session is most likely the
-                    // replacement, so no failure is declared; the coordinator role's holder
-                    // gets a note to check the pane, never the standing leads.
-                    if matches!(
-                        rotate::read_rotation(&dir).await,
-                        Ok(rotate::Rotation::Done { attempt: done, .. }) if done == attempt
-                    ) {
-                        report(
-                            format!(
-                                "its own start failed ({reason}), though the rotation was recorded done; check that {pane} holds the coordinator"
-                            ),
-                            vec![COORDINATOR.to_string()],
-                            false,
-                            false,
-                        )
-                        .await;
-                    }
-                    return Err(e);
-                }
-                // The failure is recorded: a failed state read still reports it.
-                let to = ctx
-                    .state()
-                    .await
-                    .map(|s| rotate::failure_recipients(&s, at_shell))
-                    .unwrap_or_else(|_| vec![COORDINATOR.to_string()]);
-                report(reason, to, true, at_shell).await;
-                return Err(e);
-            }
-            let state = ctx.state().await?;
+            let client = ctx.client()?;
+            let state = client.state().await?;
             rotate::refuse_unless_coordinator(&state, &me.id)?;
-            rotate::name_of(&me.id, &pane)?;
-            let mut current = rotate::read_rotation(&dir).await?;
-            if let rotate::Rotation::Rotating {
-                pid,
-                pid_started,
-                started,
-                ..
-            } = &current
+            let live = state.agents.get(&me.id).context("coordinator is not up")?;
+            let old_session = live.pane.as_deref().context("coordinator has no session")?;
+            if let Ok(session) = std::env::var("AGENT_FLEET_SESSION_ID")
+                && session != old_session
             {
-                if rotate::rotation_holder_alive(*pid, *pid_started, *started) {
-                    bail!(
-                        "rotation attempt {} is already in flight; progress in {}",
-                        current.last_attempt(),
-                        log_path.display()
-                    );
-                }
-                if let Some(current_session) = state.session_of(&me.id)
-                    && rotate::is_replacement_incarnation(&current, &current_session)
-                {
-                    complete_replacement_incarnation(&dir, &current_session).await?;
-                } else if complete_pane_incarnation(&dir, &sock, &current).await? {
-                } else {
-                    let reportable = matches!(
-                        &current,
-                        rotate::Rotation::Rotating { agent, .. } if agent.is_empty() || agent == &me.id
-                    );
-                    let at_shell = rotate::pane_at_shell(&sock, &pane).await;
-                    if reportable
-                        && let Some(recovered) =
-                            rotate::recover_dead_rotation(&dir, at_shell).await?
-                    {
-                        report_recovered_rotation(&ctx, &me, &state, &recovered).await;
-                    }
-                }
-                current = rotate::read_rotation(&dir).await?;
+                bail!("this session is no longer the current coordinator generation");
             }
-            let session = state.session_of(&me.id).unwrap_or_default();
-            if let Err(e) = refuse_unstartable(&current, &me.id, &session) {
-                bail!("{e:#}; progress in {}", log_path.display());
-            }
-            rotate::read_handover(&dir, std::time::SystemTime::now())?;
-            let log = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&log_path)
-                .with_context(|| format!("open {}", log_path.display()))?;
-            // Its own process group: the old session's exit must not take the swap with it.
-            use std::os::unix::process::CommandExt;
-            let child = std::process::Command::new(std::env::current_exe()?)
-                .args(["--instance", &ctx.cli.instance, "coordinator", "rotate"])
-                .args(["--finish", &pane])
-                .stdin(std::process::Stdio::null())
-                .stdout(log.try_clone()?)
-                .stderr(log)
-                .process_group(0)
-                .spawn();
-            if let Err(e) = child {
-                return Err(anyhow::Error::new(e).context("start the rotation"));
+            let dir =
+                spawn::machine_dir(&ctx.cli.instance).context("no machine config directory")?;
+            let handover = rotate::read_handover(&dir, std::time::SystemTime::now())?;
+            let brief = rotate::rotated_prompt(&setup::coordinator_prompt(&dir)?, &handover);
+            let (_, record) = spawn::find_spawn_entry(&state, &me.id)
+                .context("coordinator has no spawn profile")?;
+            let attempt = rotate::next_v2_attempt(&dir, old_session)?;
+            let job = rotate::RotationJob {
+                attempt,
+                agent: me.id.clone(),
+                host: live.host.clone(),
+                server: record.request.session.clone(),
+                old_session: old_session.to_owned(),
+                old_generation: live.session.clone(),
+                project: ctx.cli.project.clone(),
+                spawn: record.request.clone(),
+                brief,
+                completed: false,
+            };
+            rotate::queue_job(&dir, &job).await?;
+            for ack in rotate_acks(&state, &me, &ctx.cli.project, chrono::Utc::now()) {
+                if let Err(err) = client.write(&ack).await {
+                    eprintln!("rotation queued but the ROTATE nudge was not acknowledged: {err:#}");
+                }
             }
             println!(
-                "rotating {}: end this turn now. Once you are idle you get /exit and a fresh session starts in {pane} with the handover; progress in {}, a failure comes back as a tell",
-                me.id,
-                log_path.display()
+                "coordinator rotation queued for host {} (attempt {})",
+                live.host, attempt
             );
         }
         Cmd::Coordinator {
@@ -2519,7 +1965,9 @@ async fn main() -> Result<()> {
             );
         }
         Cmd::Host {
-            herdr_socket,
+            opencode_url,
+            opencode_cli,
+            takeover,
             session,
             repos,
             locks,
@@ -2527,10 +1975,53 @@ async fn main() -> Result<()> {
             waiting_min,
             stuck_act,
         } => {
+            let client = ctx.client()?;
+            let state = client
+                .state()
+                .await
+                .context("cannot check live generations before host startup")?;
+            let old = old_backend_agents(&state, &ctx.host_name());
+            if !old.is_empty() && !takeover {
+                bail!(
+                    "old-backend agents are still up: {}; stop the old host and pass --takeover after reviewing them",
+                    old.join(", ")
+                );
+            }
+            let url = match opencode_url {
+                Some(url) => url.clone(),
+                None => {
+                    let output = tokio::process::Command::new(opencode_cli).args(["api", "GET", "/api/info"]).output().await
+                        .context("discover OpenCode server; set --opencode-url if CLI discovery is unavailable")?;
+                    if !output.status.success() {
+                        bail!("OpenCode CLI discovery failed; set --opencode-url");
+                    }
+                    let info: serde_json::Value = serde_json::from_slice(&output.stdout)
+                        .context("invalid OpenCode CLI discovery response")?;
+                    info.get("url")
+                        .or_else(|| info.pointer("/data/url"))
+                        .or_else(|| info.get("baseURL"))
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| {
+                            info.get("urls")
+                                .or_else(|| info.pointer("/data/urls"))
+                                .and_then(serde_json::Value::as_array)
+                                .and_then(|urls| {
+                                    urls.iter()
+                                        .filter_map(serde_json::Value::as_str)
+                                        .find(|url| {
+                                            url.starts_with("http://")
+                                                || url.starts_with("https://")
+                                        })
+                                })
+                        })
+                        .context("OpenCode CLI did not report a server URL; set --opencode-url")?
+                        .to_string()
+                }
+            };
             let cfg = host::Config {
                 host: ctx.host_name(),
                 session: session.clone(),
-                herdr_socket: herdr_socket.clone(),
+                oc: opencode::Oc::configured(url, ctx.cli.instance.clone(), session.clone())?,
                 replica: ctx.paths.replica(),
                 data_dir: ctx.paths.dir.clone(),
                 repos: repos
@@ -2551,7 +2042,7 @@ async fn main() -> Result<()> {
                 waiting_min: *waiting_min,
                 stuck_act: *stuck_act,
             };
-            host::run(cfg, ctx.client()?).await?;
+            host::run(cfg, client).await?;
         }
         Cmd::Tui { all: false } => tui::run(std::slice::from_ref(&ctx), 0).await?,
         Cmd::Tui { all: true } => unreachable!("runs before the context"),
@@ -2584,7 +2075,24 @@ async fn main() -> Result<()> {
                         _ => (false, false),
                     };
                     let repos = worktree::repos(registered, &s, &host, here, repo.as_deref())?;
-                    print!("{}", worktree::run(&ctx, &repos, &s, clean, execute).await);
+                    if clean && execute {
+                        let client = ctx.client()?;
+                        print!(
+                            "{}",
+                            worktree::run_with_client(
+                                &ctx,
+                                &repos,
+                                &s,
+                                clean,
+                                execute,
+                                &client,
+                                &ctx.cli.project,
+                            )
+                            .await
+                        );
+                    } else {
+                        print!("{}", worktree::run(&ctx, &repos, &s, clean, execute).await);
+                    }
                 }
                 dev::Cmd::Agents => {
                     let Some(repo) = here else {
@@ -2776,45 +2284,100 @@ async fn main() -> Result<()> {
                 detail.map(|d| format!(": {d}")).unwrap_or_default()
             );
         }
-        Cmd::Adopt { pane, name } => {
-            let (Some(sock), Ok(session)) = (
-                std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
-                std::env::var("HERDR_SESSION"),
-            ) else {
-                bail!("run adopt in a herdr pane: HERDR_SOCKET_PATH and HERDR_SESSION are unset");
-            };
-            let state = ctx.state().await?;
-            let host_name = ctx.host_name();
-            let plan = adopt::plan(&state, &host_name, &session, pane, name)
-                .map_err(anyhow::Error::msg)?;
-            let got = host::herdr_call(&sock, "agent.get", json!({ "target": pane })).await?;
-            if host::running_agent(&got).is_none() {
-                bail!("pane {pane} holds no agent herdr knows");
+        Cmd::Adopt { pane } => {
+            let dir = spawn::machine_dir(&ctx.cli.instance).context("no Fleet config directory")?;
+            let _fence = rotate::rotation_lock(&dir).await?;
+            let server = std::env::var("AGENT_FLEET_SERVER").unwrap_or_else(|_| "local".into());
+            let url = std::env::var("OPENCODE_SERVER_URL").context("set OPENCODE_SERVER_URL")?;
+            let oc = opencode::Oc::configured(url, ctx.cli.instance.clone(), &server)?;
+            let session = oc.get(pane).await?.context("OpenCode session not found")?;
+            let meta = session
+                .fleet
+                .as_ref()
+                .context("session has no Fleet metadata")?;
+            if session.id != *pane
+                || session.archived
+                || spawn::name_problem(&meta.name).is_some()
+                || meta.instance != ctx.cli.instance
+                || meta.server != server
+                || meta.host != ctx.host_name()
+                || meta.agent != format!("agent:{}/{}/{}", meta.host, meta.server, meta.name)
+            {
+                bail!("session does not belong to this Fleet host and server");
             }
-            host::herdr_call(
-                &sock,
-                "agent.rename",
-                json!({ "target": pane, "name": name }),
-            )
-            .await?;
-            let body = Known::AgentRenamed(event::AgentRenamed {
-                agent: plan.agent.clone(),
-                pane: pane.clone(),
-                from: plan.from,
-                rule: "adopt".into(),
-            });
-            ctx.write(Envelope::new(ctx.me().await?, &ctx.cli.project, body))
-                .await?;
-            println!(
-                "adopted {pane} as {}; its host registers it within a tick if the hub got the event (check: agent-fleet ps; if the hub was down more than 10 min, run adopt again)",
-                plan.agent
+            let client = ctx.client()?;
+            let state = client.state().await?;
+            let binding = adopt::plan(&state, &meta.host, &server, pane, &meta.name)
+                .map_err(anyhow::Error::msg)?;
+            if binding.agent != meta.agent || binding.from.is_some() {
+                bail!("session belongs to another agent");
+            }
+            if state
+                .agents
+                .get(&meta.agent)
+                .is_some_and(|a| a.pane.as_deref() == Some(pane))
+            {
+                println!("already up: {}", meta.agent);
+                return Ok(());
+            }
+            if !rotate::presence_allowed(&dir, &client, &oc, &meta.agent, pane).await? {
+                bail!("session has no proven spawn or has been superseded");
+            }
+            let status = match oc.status(pane).await? {
+                opencode::Status::Idle => AgentState::Idle,
+                opencode::Status::Working => AgentState::Working,
+                opencode::Status::Blocked(_) => AgentState::Blocked,
+            };
+            let event = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: format!("host:{}", meta.host),
+                },
+                &ctx.cli.project,
+                Known::AgentUp(AgentUp {
+                    agent: meta.agent.clone(),
+                    host: meta.host.clone(),
+                    kind: session.agent.clone(),
+                    state: status,
+                    pane: Some(pane.clone()),
+                }),
             );
+            client.write_unspooled(&event).await?;
+            if !client
+                .state()
+                .await?
+                .agents
+                .get(&meta.agent)
+                .is_some_and(|agent| {
+                    agent.session == event.id && agent.pane.as_deref() == Some(pane)
+                })
+            {
+                bail!("hub did not confirm the adopted generation");
+            }
+            println!("adopted {pane} as {}", meta.agent);
         }
         Cmd::Doctor { json, apply } => {
             let state = ctx.state().await?;
             // The `worktree.procs` records are already vetted at publish: a pid a live
             // agent still owns was never recorded as killable (#449).
             let mut f = doctor::findings(&state, now);
+            if let Ok(url) = std::env::var("OPENCODE_SERVER_URL") {
+                let server = std::env::var("AGENT_FLEET_SERVER").unwrap_or_else(|_| "local".into());
+                let oc = opencode::Oc::configured(url, ctx.cli.instance.clone(), &server)?;
+                match oc.list().await {
+                    Ok(sessions) => f.extend(doctor::unknown_sessions(
+                        &state,
+                        &ctx.host_name(),
+                        &server,
+                        &sessions,
+                    )),
+                    Err(err) => f.push(doctor::Finding {
+                        kind: "opencode",
+                        subject: server,
+                        detail: format!("inventory unavailable: {err}"),
+                    }),
+                }
+            }
             if let Some(base) = tmpdir::base() {
                 f.extend(doctor::tmp_findings(&state, &ctx.host_name(), &base));
             }
@@ -2849,30 +2412,6 @@ async fn main() -> Result<()> {
                     &state,
                     &ctx.host_name(),
                     std::path::Path::new(&home),
-                ));
-            }
-            // Only from inside a herdr pane: that session's herdr is the one to compare with.
-            if let (Some(sock), Ok(session)) = (
-                std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
-                std::env::var("HERDR_SESSION"),
-            ) && let Ok(list) = host::herdr_call(&sock, "agent.list", json!({})).await
-            {
-                let panes: Vec<(String, Option<String>)> = list["agents"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|a| {
-                        Some((
-                            a["pane_id"].as_str()?.to_string(),
-                            a["name"].as_str().map(str::to_string),
-                        ))
-                    })
-                    .collect();
-                f.extend(doctor::unknown_panes(
-                    &state,
-                    &ctx.host_name(),
-                    &session,
-                    &panes,
                 ));
             }
             if let Some(commit) = state
@@ -3090,351 +2629,63 @@ async fn main() -> Result<()> {
             ctx.task_event(task, Known::BlockerRaised(body)).await?;
         }
         Cmd::Hook { .. } => unreachable!("handled before the context"),
-        Cmd::Kill { pids, grace } => {
-            // Pin each pid's process attempt before any check reads the process table: every
-            // judgement below reads a later table, so a pid reused after this read fails the
-            // same-attempt check before TERM instead of being judged as the process it replaced.
-            let pinned = scan::Procs::read();
-            let t = kill::table()?;
-            let me = std::process::id();
-            let host = ctx.host_name();
-            let state = ctx
-                .state()
-                .await
-                .inspect_err(|e| {
-                    eprintln!("agent-fleet kill: no state, so no orphan or hung proof: {e:#}")
-                })
-                .ok();
-            let orphans = state
-                .as_ref()
-                .map_or_else(Default::default, |s| doctor::killable(s, now, &host));
-            // The scan is minutes old: the pid must still be the process the proof recorded (its
-            // start time, every platform), and a cwd-backed proof's directory must still contain it.
-            // A descendant keep's cover needs the live cwd too, which macOS only has through
-            // the lsof-backed table. If the table or this pid's cwd cannot be read while a
-            // cwd-declared keep stands, fail closed: the keep may cover this pid and the
-            // missing cwd cannot disprove it.
-            let has_covering_keep = state.as_ref().is_some_and(|s| {
-                s.kepts()
-                    .any(|k| k.host == host && k.cwd.is_some() && s.keep_live(k, now))
-            });
-            let live_table = if has_covering_keep {
-                scan::table_wait().await
-            } else {
-                None
-            };
-            let table_unknown = has_covering_keep && live_table.is_none();
-            let live = live_table.unwrap_or_else(scan::Procs::read);
-            // Both signals bind the attempt `pinned` read, never whatever later reuses its pid:
-            // the checks and the hung confirmation can take seconds.
-            let first_started: std::collections::HashMap<u32, Option<chrono::DateTime<Utc>>> = pids
-                .iter()
-                .map(|&pid| (pid, pinned.0.get(&pid).and_then(|p| p.started)))
-                .collect();
-            // The whole-table read's cwds first; the per-pid `lsof` is only the fallback.
-            let cwd_of_live = |pid: u32| {
-                live.0
-                    .get(&pid)
-                    .and_then(|p| p.cwd.clone())
-                    .or_else(|| scan::cwd_of(pid))
-            };
-            let still_orphaned = |pid: u32| {
-                let started = live.0.get(&pid).and_then(|p| p.started);
-                orphans.get(&pid).is_some_and(|proof| {
-                    let keep_covered = table_unknown
-                        || state.as_ref().is_some_and(|s| {
-                            crate::scan::keep_covers(s, &live, &host, pid, now)
-                                || crate::scan::keep_cover_unknown(s, &live, &host, pid, now)
-                        });
-                    let cwd =
-                        cwd_of_live(pid).map(|c| c.trim_end_matches(" (deleted)").to_string());
-                    let here = doctor::proof_cwd_matches(proof, cwd.as_deref());
-                    !keep_covered && doctor::proof_attempt(proof, started) && here
-                })
-            };
-            // A hung report is only a claim: any process that can read the host's token file can
-            // post one. It counts when kill's own sample of the live process agrees with it, the
-            // process that hung (not a later one with its pid) and idle by the watch's rules.
-            // pid → why the sample disagrees, `None` when it agrees.
-            let hung = state
-                .as_ref()
-                .map_or_else(Default::default, |s| doctor::hung_pids(s, &host, now));
-            let claimed: Vec<u32> = pids
-                .iter()
-                .copied()
-                .filter(|p| hung.contains_key(p))
-                .collect();
-            let checked: std::collections::HashMap<u32, Option<String>> = if claimed.is_empty() {
-                Default::default()
-            } else {
-                let waiting = state
-                    .iter()
-                    .flat_map(|s| s.resources.values())
-                    .filter(|r| r.host == host)
-                    .flat_map(|r| {
-                        r.waiting
-                            .iter()
-                            .map(|w| (w.pid, (r.resource.clone(), w.since)))
-                    })
-                    .collect();
-                // The `ios` preset as the host reads it, from this machine's connected repos.
-                let machine = spawn::machine_dir(&ctx.cli.instance);
-                let ios = machine.as_deref().is_some_and(|m| {
-                    setup::registered(m).is_ok_and(|r| spawn::ios_on(&r, Some(m)))
+        Cmd::Kill { pids, grace: _ } => {
+            // V2 shares a server among sessions, so PID ownership is not sufficient to
+            // authorize signalling. Diagnostics and notices must never imply termination.
+            let table = kill::table();
+            if let Err(err) = &table {
+                eprintln!("agent-fleet kill: process table unavailable: {err:#}");
+            }
+            let report = kill::diagnose(pids, table.as_ref().ok());
+            for line in &report {
+                eprintln!("agent-fleet kill: {line}");
+            }
+            let actor = ctx.me().await;
+            let state = ctx.state().await;
+            if let Ok(actor) = &actor {
+                let to = state
+                    .as_ref()
+                    .ok()
+                    .and_then(|s| s.roles.get(&actor.id))
+                    .and_then(|role| role.lead.clone())
+                    .unwrap_or_else(|| COORDINATOR.into());
+                let notice = Known::MsgSent(MsgSent {
+                    to,
+                    kind: "INFO".into(),
+                    reference: "process-diagnostic".into(),
+                    text: format!(
+                        "Process termination is disabled; no signal was sent.\n{}",
+                        report.join("\n")
+                    ),
+                    closes: Vec::new(),
+                    group: None,
                 });
-                let sample = watch::Sample::take(&claimed, waiting, ios).await;
-                claimed
-                    .iter()
-                    .map(|&p| {
-                        let why = sample.contradicts(p, hung[&p], kill::command_of(&t, p));
-                        (p, why)
-                    })
-                    .collect()
-            };
-            let hung_ok = |pid: u32| matches!(checked.get(&pid), Some(None));
-            // The caller's worktree is the one the fleet assigned at spawn (`spawn.result`), or, for
-            // a hand-started agent, where its host first saw it; never its pane's live cwd, which
-            // follows a `cd`; and never a main checkout. No record fails closed.
-            let homes = match (&state, ctx.me().await) {
-                (Some(s), Ok(a)) => {
-                    let here: Vec<_> = s
-                        .worktrees
-                        .values()
-                        .filter(|w| w.state.host == host)
-                        .collect();
-                    let trees: Vec<_> = here
-                        .iter()
-                        .map(|w| (w.state.path.clone(), w.state.repo.clone()))
-                        .collect();
-                    let assigned: Vec<_> = s
-                        .assigned_worktree_details(&host)
-                        .into_iter()
-                        .map(|a| (a.agent, a.worktree, a.in_place))
-                        .collect();
-                    // Held trees and process cwds are resolved paths: the trees, mains and
-                    // assigned cwds go in resolved too, or a symlinked stored path would
-                    // never meet the cwd that spells the same place as the OS reports it.
-                    let mut h = kill::homes_real(&a.id, &assigned, &trees);
-                    h.level = s.roles.get(&a.id).map(|r| r.level);
-                    // The caller's env-marked and `run --detach`-recorded processes (#224)
-                    // and everything under them — leftovers of a tree it killed too (#143):
-                    // attribution walks the ancestors, so a marked root owns its whole
-                    // subtree. Signalling stays narrow (#449): only a fleet-issued mark
-                    // makes a kill of the agent's own — a pane mark alone never signals a
-                    // daemon or a login shell's. kill's `t` has no pgid or start times;
-                    // the scan's table does.
-                    {
-                        let sp = scan::Procs::read();
-                        let attrib = scan::Attrib::of(s, &host, &sp, Vec::new(), scan::env_mark);
-                        h.marked = scan::attributed(
-                            &sp,
-                            &attrib,
-                            &a.id,
-                            &std::collections::HashSet::new(),
-                        )
-                        .into_iter()
-                        .map(|l| l.pid)
-                        .collect();
-                        // A named pid whose own environment carries the caller's job mark is
-                        // its job, also once it left the recorded group (a server that set
-                        // its own process group).
-                        h.marked.extend(
-                            pids.iter()
-                                .copied()
-                                .filter(|&p| scan::own_job(&sp, p, &a.id, scan::env_mark)),
-                        );
-                        // One that hides its environment (`PR_SET_DUMPABLE=0`) is its job by
-                        // the session it started in (#470). No login-shell list: none is.
-                        if let Ok(logins) = kill::login_shells() {
-                            h.marked.extend(pids.iter().copied().filter(|&p| {
-                                scan::own_session_job(
-                                    &sp,
-                                    p,
-                                    &a.id,
-                                    &host,
-                                    &s.job_sessions,
-                                    &logins,
-                                )
-                            }));
+                let event = Envelope::new(actor.clone(), &ctx.cli.project, notice);
+                match ctx.client() {
+                    Ok(client) => match client.write(&event).await {
+                        Ok(Sent::Accepted { .. }) => {
+                            eprintln!("agent-fleet kill: diagnostic notice accepted by hub")
                         }
-                    }
-                    // A tree the caller holds here by record, marker or name: its job started
-                    // over ssh has sshd for an ancestor, yet it is the caller's (#325).
-                    let linked: Vec<String> = here
-                        .iter()
-                        .filter(|w| w.state.path != w.state.repo)
-                        .map(|w| scan::real(&w.state.path))
-                        .collect();
-                    let recorded = |t: &str| {
-                        s.spawns
-                            .values()
-                            .filter(|sp| sp.request.host == host)
-                            .filter(|sp| {
-                                sp.result().is_some_and(|r| {
-                                    r.ok && r
-                                        .worktree
-                                        .as_deref()
-                                        .is_some_and(|w| scan::real(w) == t)
-                                })
-                            })
-                            .max_by_key(|sp| sp.since)
-                            .map(|sp| sp.request.agent.clone())
-                            .or_else(|| scan::marked_agent(t))
-                    };
-                    let root = scan::herdr_worktrees().map(|r| scan::real(&r.to_string_lossy()));
-                    let live: Vec<&str> = s.agents.keys().map(String::as_str).collect();
-                    h.held = kill::held_trees(&a.id, &linked, &recorded, root.as_deref(), &live);
-                    // A gate tree its agent's job over ssh left here, named for it (#362).
-                    let named = |t: &str| {
-                        std::path::Path::new(t)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .and_then(|d| cache::tree_owner(s, d))
-                    };
-                    let leads = |x: &str| {
-                        s.roles.get(x).and_then(|r| r.lead.as_deref()) == Some(a.id.as_str())
-                    };
-                    for t in kill::named_trees(&a.id, &linked, &recorded, &named, &leads) {
-                        if !h.held.contains(&t) {
-                            h.held.push(t);
-                        }
-                    }
-                    // No list of logins: no held ground at all, rather than a person's shell.
-                    match kill::login_shells() {
-                        Ok(l) => h.sessions = l,
-                        Err(e) => {
-                            eprintln!(
-                                "agent-fleet kill: no login-shell list, so no held trees: {e:#}"
-                            );
-                            h.held.clear();
-                        }
-                    }
-                    h
-                }
-                _ => Default::default(),
-            };
-            // Why a held-tree kill was allowed, read before the process (and its cwd) can be
-            // gone; the whole-table cwd answer avoids a per-pid `lsof` where there is one.
-            let held: std::collections::HashMap<u32, String> = if homes.held.is_empty() {
-                Default::default()
-            } else {
-                pids.iter()
-                    .filter_map(|&pid| {
-                        let tree = kill::held_in(&homes, cwd_of_live(pid).as_deref())?;
-                        Some((pid, format!("; cwd in your worktree {tree}")))
-                    })
-                    .collect()
-            };
-            let same_attempt = |table: &scan::Procs, pid: u32| {
-                scan::same_attempt(table, pid, first_started.get(&pid).copied().flatten())
-            };
-            let mut refused: Vec<(u32, String)> = pids
-                .iter()
-                .filter_map(|&pid| {
-                    if let Some(why) = kill::ssh_master_refusal(&t, pid, &scan::args_of) {
-                        return Some((pid, why));
-                    }
-                    kill::judge_in(
-                        &t,
-                        me,
-                        pid,
-                        |foreign| hung_ok(pid) || (!foreign && still_orphaned(pid)),
-                        &homes,
-                        &cwd_of_live,
-                    )
-                    .err()
-                    .map(|why| match checked.get(&pid) {
-                        Some(Some(no)) => (
-                            pid,
-                            format!("{why}; the hung report is not confirmed: {no}"),
+                        Ok(Sent::Spooled(why)) => eprintln!(
+                            "agent-fleet kill: diagnostic notice queued locally, not confirmed by hub: {why}"
                         ),
-                        _ => (pid, why),
-                    })
-                })
-                .collect();
-            // The judgement above can read argv and cwds for seconds on a slow machine. After
-            // it, and before any signal, prove every pid is still the attempt the first table
-            // read; a refusal here goes through the same logged all-or-nothing path.
-            let confirmed = scan::Procs::read();
-            for &pid in pids {
-                if refused.iter().any(|(p, _)| *p == pid) {
-                    continue;
+                        Err(err) => {
+                            eprintln!("agent-fleet kill: diagnostic notice failed: {err:#}")
+                        }
+                    },
+                    Err(err) => eprintln!("agent-fleet kill: diagnostic notice failed: {err:#}"),
                 }
-                if !same_attempt(&confirmed, pid) {
-                    refused.push((
-                        pid,
-                        format!("pid {pid}: no longer the process attempt the kill checks read"),
-                    ));
-                }
-            }
-            refused.sort_unstable_by_key(|(pid, _)| *pid);
-            if !refused.is_empty() {
-                let actor = ctx.me().await;
-                for (pid, why) in &refused {
-                    eprintln!("agent-fleet kill: REFUSED {why}");
-                    let body = Known::KillRefused(KillRefused {
-                        host: host.clone(),
-                        pid: *pid,
-                        name: t.get(pid).map_or("?".into(), |p| p.name.clone()),
-                        reason: why.clone(),
-                    });
-                    let logged = match &actor {
-                        Ok(a) => ctx
-                            .write(Envelope::new(a.clone(), &ctx.cli.project, body))
-                            .await
-                            .map(|_| ()),
-                        Err(err) => Err(anyhow::anyhow!("{err:#}")),
-                    };
-                    if let Err(err) = logged {
-                        eprintln!("agent-fleet kill: refusal not logged: {err:#}");
-                    }
-                }
-                bail!(
-                    "killed nothing: {} of {} refused",
-                    refused.len(),
-                    pids.len()
+            } else {
+                eprintln!(
+                    "agent-fleet kill: diagnostic notice not sent: caller identity unavailable"
                 );
             }
-            let signal = |pid: u32, sig| unsafe { libc::kill(pid as i32, sig) };
-            for &pid in pids {
-                signal(pid, libc::SIGTERM);
-            }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(*grace);
-            let mut left: Vec<u32> = pids.clone();
-            while !left.is_empty() && std::time::Instant::now() < deadline {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                left.retain(|&pid| scan::alive(pid));
-            }
-            let running = scan::Procs::read();
-            let mut killed = std::collections::HashSet::new();
-            for &pid in &left {
-                if same_attempt(&running, pid) {
-                    signal(pid, libc::SIGKILL);
-                    killed.insert(pid);
-                }
-            }
-            for &pid in pids {
-                let how = if killed.contains(&pid) {
-                    format!("KILL after {grace}s")
-                } else {
-                    "TERM".into()
-                };
-                let held = held.get(&pid).map_or("", String::as_str);
-                let stray = if kill::stray_host(&t, pid) {
-                    "; a stray agent-fleet host in an agent's tree"
-                } else {
-                    ""
-                };
-                let unconfirmed = if left.contains(&pid) && !killed.contains(&pid) {
-                    "; KILL skipped: the pid no longer proves to be the same process"
-                } else {
-                    ""
-                };
-                println!(
-                    "killed {pid} ({}): {how}{held}{stray}{unconfirmed}",
-                    t.get(&pid).map_or("?", |p| &p.name)
+            if let Err(err) = state {
+                eprintln!(
+                    "agent-fleet kill: lead unavailable; coordinator was selected when possible: {err:#}"
                 );
             }
+            bail!("process termination is disabled; no signal was sent");
         }
         Cmd::Keep {
             pid,
@@ -3647,25 +2898,31 @@ async fn main() -> Result<()> {
         Cmd::Role {
             agent,
             level,
+            model_role,
             lead,
             domain,
             clear,
         } => {
             let id = ctx.role_agent(agent).await?;
-            if let (None, false) = (level, clear) {
+            if let (None, false, None) = (level, clear, model_role) {
                 print!("{}", ui::role(&ctx.state().await?, &id, now));
                 return Ok(());
             }
             let me = ctx.me().await?;
+            let current = ctx.client()?.state().await?;
             let data = if *clear {
                 AgentRole {
-                    agent: id,
+                    model_role: None,
+                    agent: id.clone(),
                     level: None,
                     lead: None,
                     domain: None,
                 }
             } else {
-                let level = level.unwrap();
+                let old = current.roles.get(&id);
+                let level = level
+                    .or_else(|| old.map(|r| r.level))
+                    .context("agent has no Fleet role; provide a level")?;
                 let lead = if level == Level::RootCoordinator {
                     if lead.is_some() {
                         bail!("a root-coordinator takes no lead; drop --lead");
@@ -3674,19 +2931,103 @@ async fn main() -> Result<()> {
                 } else {
                     match lead {
                         Some(l) => Some(ctx.role_agent(l).await?),
+                        None if model_role.is_some() && old.is_some_and(|r| r.level == level) => {
+                            old.and_then(|r| r.lead.clone())
+                        }
                         None if id != me.id => Some(me.id.clone()),
                         None => bail!("who does {id} report to? a {level} needs --lead <agent>"),
                     }
                 };
                 AgentRole {
-                    agent: id,
+                    model_role: model_role
+                        .clone()
+                        .or_else(|| old.and_then(|r| r.model_role.clone())),
+                    agent: id.clone(),
                     level: Some(level),
                     lead,
-                    domain: domain.clone(),
+                    domain: domain
+                        .clone()
+                        .or_else(|| old.and_then(|r| r.domain.clone())),
                 }
             };
-            ctx.write(Envelope::new(me, &ctx.cli.project, Known::AgentRole(data)))
-                .await?;
+            let selection = if let Some(role) = model_role {
+                if role.trim().is_empty() {
+                    bail!("model role must not be empty");
+                }
+                if level.is_none() && !current.roles.contains_key(&id) {
+                    bail!("agent has no Fleet role; provide a level");
+                }
+                if *level == Some(Level::RootCoordinator) && lead.is_some() {
+                    bail!("a root-coordinator takes no lead; drop --lead");
+                }
+                let live = current.agents.get(&id).context("agent is not up")?;
+                let sid = live
+                    .pane
+                    .as_deref()
+                    .context("agent has no OpenCode session")?;
+                let server = id
+                    .strip_prefix("agent:")
+                    .and_then(|s| s.split('/').nth(1))
+                    .context("invalid agent ID")?;
+                let url = std::env::var("OPENCODE_SERVER_URL")
+                    .context("set OPENCODE_SERVER_URL to select a model role")?;
+                let oc = opencode::Oc::configured(url, ctx.cli.instance.clone(), server)?;
+                let session = oc.get(sid).await?.context("OpenCode session not found")?;
+                if session.archived
+                    || !session.fleet.as_ref().is_some_and(|f| {
+                        f.instance == ctx.cli.instance
+                            && f.server == server
+                            && f.host == live.host
+                            && f.agent == id
+                    })
+                {
+                    bail!("OpenCode session does not match the current Fleet agent");
+                }
+                let selected = match oc.select_role(sid, role, &session.directory).await? {
+                    opencode::RoleOutcome::Applied { model } => model,
+                    opencode::RoleOutcome::Unavailable(reason) => {
+                        bail!("model role not applied: {reason}")
+                    }
+                };
+                let latest = ctx.client()?.state().await?;
+                if latest
+                    .agents
+                    .get(&id)
+                    .is_none_or(|a| a.session != live.session || a.pane.as_deref() != Some(sid))
+                {
+                    bail!("agent generation changed while selecting role; role event not written");
+                }
+                Some((oc, session, role, selected))
+            } else {
+                None
+            };
+            let mut event = Envelope::new(me, &ctx.cli.project, Known::AgentRole(data));
+            if let Some((oc, session, role, selected)) = selection {
+                event.re = current.agents.get(&id).map(|a| a.session.clone());
+                ctx.client()?.write_unspooled(&event).await?;
+                let applied = ctx.client()?.state().await?;
+                if applied.agents.get(&id).map(|a| a.session.as_str()) != event.re.as_deref()
+                    || applied.roles.get(&id).and_then(|r| r.model_role.as_deref())
+                        != model_role.as_deref()
+                {
+                    bail!("model role event was not applied to the current generation");
+                }
+                oc.record_role(&session, role).await.context(
+                    "Roles and hub updated, but OpenCode metadata is unconfirmed; reconcile before rotation",
+                )?;
+                println!(
+                    "{}: {role} → {}/{}{}",
+                    id,
+                    selected.provider,
+                    selected.id,
+                    selected
+                        .variant
+                        .map(|v| format!("#{v}"))
+                        .unwrap_or_default()
+                );
+            } else {
+                ctx.write(event).await?;
+            }
         }
         Cmd::Spawn {
             target,
@@ -3697,6 +3038,7 @@ async fn main() -> Result<()> {
             in_place,
             brief: brief_file,
             profile,
+            role,
             host,
             level,
             expect,
@@ -3805,9 +3147,16 @@ async fn main() -> Result<()> {
                 Err(e) => return Err(e),
             };
             let prof = &cfg.profiles[&d.profile];
+            if coordinator_brief.is_some() && prof.kind != "opencode" {
+                bail!(
+                    "coordinator requires an opencode profile, but {:?} has kind {:?}",
+                    d.profile,
+                    prof.kind
+                );
+            }
             let name = name.clone().unwrap_or_else(|| match issue_n {
                 Some(n) => format!("{}{n}", prof.prefix),
-                // herdr caps an agent name at 32 characters.
+                // Fleet caps an agent name at 32 characters.
                 None => format!(
                     "{}{}",
                     prof.prefix,
@@ -3870,10 +3219,11 @@ async fn main() -> Result<()> {
             let brief = spawn::render(spawn::brief_body(&src), &vals)?;
             let machine = spawn::machine_dir(&ctx.cli.instance)
                 .context("no user config dir; set AGENT_FLEET_CONFIG_DIR")?;
-            let brief = match brief_file {
-                Some(f) => std::fs::read_to_string(f)
+            let brief = match (coordinator_brief.as_ref(), brief_file) {
+                (Some(prompt), _) => prompt.clone(),
+                (None, Some(f)) => std::fs::read_to_string(f)
                     .with_context(|| format!("read brief {}", f.display()))?,
-                None => setup::brief_for(d.level, brief, &machine)?,
+                (None, None) => setup::brief_for(d.level, brief, &machine)?,
             };
             if brief.trim().is_empty() {
                 bail!("the brief is empty");
@@ -3888,6 +3238,13 @@ async fn main() -> Result<()> {
                 println!("name      {name}");
                 println!("branch    {branch}");
                 println!("level     {}", d.level);
+                if let Some(model_role) = role
+                    .as_deref()
+                    .or(prof.role.as_deref())
+                    .or_else(|| cfg.roles.get(&d.level.to_string()).map(String::as_str))
+                {
+                    println!("model role {model_role}");
+                }
                 println!("lead      {lead}");
                 println!("task      {task}");
                 println!("--- brief ---");
@@ -3936,6 +3293,7 @@ async fn main() -> Result<()> {
             .task(&task);
             let agent_id = agent.clone();
             let req = SpawnRequested {
+                model_role: role.clone(),
                 name,
                 agent,
                 host: d.host.clone(),
@@ -3946,7 +3304,7 @@ async fn main() -> Result<()> {
                 profile: d.profile.clone(),
                 brief,
                 level: Some(d.level),
-                lead: Some(lead),
+                lead: (d.level != Level::RootCoordinator).then_some(lead),
                 worktree: None,
                 replaces: None,
                 handoff: None,
@@ -4012,7 +3370,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Handoff { agent, to, note } => {
             let state = ctx.state().await?;
-            let Some((_, sp)) =
+            let Some((old_spawn_id, sp)) =
                 spawn::find_spawn_entry(&state, agent).map(|(id, sp)| (id.clone(), sp.clone()))
             else {
                 bail!("{agent} has no spawn record; it was not spawned by the fleet");
@@ -4055,17 +3413,19 @@ async fn main() -> Result<()> {
                 &title,
                 spawn::machine_dir(&ctx.cli.instance).as_deref(),
             )?;
+            req.replaces = Some(old_spawn_id);
+            req.handoff = Some(crate::handoff::Why::Manual);
             spawn::canonicalize_worktree_at_writer(&mut req, &ctx.host_name());
             if state.agents.contains_key(&req.agent) {
                 bail!("{} is already up", req.agent);
             }
-            let id = ctx
-                .write(Envelope::new(
-                    ctx.me().await?,
-                    &sp.project,
-                    Known::SpawnRequested(Box::new(req)),
-                ))
-                .await?;
+            let event = Envelope::new(
+                ctx.me().await?,
+                &sp.project,
+                Known::SpawnRequested(Box::new(req)),
+            );
+            let id = event.id.clone();
+            ctx.client()?.write_exclusive(&event).await?;
             spawn::wait_result(&ctx.client()?, &id).await?;
         }
         Cmd::Retire {
@@ -4075,16 +3435,14 @@ async fn main() -> Result<()> {
             replace_lead,
         } => {
             if let Some(wt) = worktree {
-                let state = ctx.state().await?;
-                let done = retire::run_path(&retire::PathArgs {
-                    state: &state,
+                let done = retire::request_path(
+                    &ctx.client()?,
+                    &ctx.cli.project,
+                    &ctx.host_name(),
                     wt,
-                    host: &ctx.host_name(),
-                    decide: *decide,
-                    machine: spawn::machine_dir(&ctx.cli.instance),
-                    data_dir: &ctx.paths.dir,
-                })
-                .await;
+                    *decide,
+                )
+                .await?;
                 if done.ok {
                     println!("{}", done.text);
                 } else {
@@ -4852,6 +4210,36 @@ fn review_post_outcome(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn takeover_detects_only_live_old_backend_agents_on_this_host() {
+        use super::*;
+        let mut state = State::default();
+        let up = |id: &str, host: &str, pane: &str| {
+            Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: format!("host:{host}"),
+                },
+                "p",
+                Known::AgentUp(AgentUp {
+                    agent: id.into(),
+                    host: host.into(),
+                    kind: None,
+                    state: AgentState::Idle,
+                    pane: Some(pane.into()),
+                }),
+            )
+            .into_event()
+        };
+        state.apply(&up("agent:h/local/old", "h", "w1:p1"));
+        state.apply(&up("agent:h/local/new", "h", "ses_new"));
+        state.apply(&up("agent:other/local/old", "other", "w1:p2"));
+        assert_eq!(old_backend_agents(&state, "h"), vec!["agent:h/local/old"]);
+        assert_eq!(
+            old_backend_agents(&state, "other"),
+            vec!["agent:other/local/old"]
+        );
+    }
     use super::*;
 
     #[test]
@@ -5052,541 +4440,7 @@ mod tests {
         assert!(read_acks(&s, &agent("agent:h/s/c"), "p", now).is_empty());
     }
 
-    /// A hub, a live up root coordinator and its CLI context for rotation tests.
-    async fn rotation_rig(
-        dir: &tempfile::TempDir,
-    ) -> (Ctx, Actor, Client, tokio::task::JoinHandle<()>, String) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = hub::router(
-            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
-            "tok".into(),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let token = dir.path().join("token");
-        std::fs::write(&token, "tok").unwrap();
-        let data = dir.path().join("data");
-        std::fs::create_dir_all(&data).unwrap();
-        let seed = Client::new(&base, "tok".into(), data.join("spool"));
-        let c = "agent:h/s/coordinator";
-        let up = Envelope::new(
-            Actor {
-                kind: ActorKind::Host,
-                id: "host:h".into(),
-            },
-            "p",
-            Known::AgentUp(AgentUp {
-                agent: c.into(),
-                host: "h".into(),
-                kind: Some("claude".into()),
-                state: AgentState::Idle,
-                pane: Some("w:1".into()),
-            }),
-        );
-        let session = up.id.clone();
-        seed.write(&up).await.unwrap();
-        seed.write(&Envelope::new(
-            Actor {
-                kind: ActorKind::Agent,
-                id: c.into(),
-            },
-            "p",
-            Known::AgentRole(AgentRole {
-                agent: c.into(),
-                level: Some(Level::RootCoordinator),
-                lead: None,
-                domain: None,
-            }),
-        ))
-        .await
-        .unwrap();
-        let cli = Cli::try_parse_from([
-            "agent-fleet",
-            "--hub",
-            &base,
-            "--token-file",
-            token.to_str().unwrap(),
-            "--as",
-            c,
-            "--project",
-            "p",
-            "coordinator",
-            "rotate",
-        ])
-        .unwrap();
-        let ctx = Ctx {
-            cli,
-            paths: Paths { dir: data },
-        };
-        let me = Actor {
-            kind: ActorKind::Agent,
-            id: c.into(),
-        };
-        (ctx, me, seed, server, session)
-    }
-
-    /// A rotation reader that recovers a dead finish child puts that failure on the fleet
-    /// record itself. Otherwise a retry before the host's next minute would make the failure
-    /// vanish into the local file.
-    #[tokio::test]
-    async fn a_recovered_dead_rotation_is_reported_by_the_reader() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ctx, me, seed, server, session) = rotation_rig(&dir).await;
-        let cfg = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::write(rotate::handover_path(&cfg), "handover").unwrap();
-        rotate::update_rotation(
-            &cfg,
-            &rotate::RotationEvent::Start {
-                session: session.clone(),
-                attempt: 1,
-                agent: me.id.clone(),
-                pid: 999_999,
-                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
-                started: Utc::now(),
-                handover: "handover".into(),
-                pane: "w:1".into(),
-            },
-        )
-        .await
-        .unwrap();
-        let started = rotation_start(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
-            .await
-            .unwrap();
-        assert_eq!(started.attempt, 2, "the retry starts after the recovery");
-        let s = seed.state().await.unwrap();
-        assert!(
-            matches!(
-                s.rotations.get(&me.id),
-                Some(crate::state::Rotation::Failed { attempt: 1, .. })
-            ),
-            "the recovered failure folded: {:?}",
-            s.rotations
-        );
-        assert!(
-            s.mail.values().map(|m| &m.msg).any(|m| {
-                m.to == COORDINATOR
-                    && m.kind == "BLOCKED"
-                    && m.reference == "coordinator-rotate"
-                    && m.text.contains("attempt 1")
-                    && m.text.contains("finish process")
-            }),
-            "the recovery is told: {:?}",
-            s.mail.values().map(|m| &m.msg).collect::<Vec<_>>()
-        );
-        server.abort();
-    }
-
-    /// A rotation another agent id owns is not consumed by the coordinator that inherited the
-    /// role: only that agent or its host may write the failure, so the dead child waits for the
-    /// host rather than vanishing into the local file.
-    #[tokio::test]
-    async fn a_foreign_dead_rotation_is_left_for_its_host_to_report() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ctx, me, seed, server, session) = rotation_rig(&dir).await;
-        let cfg = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::write(rotate::handover_path(&cfg), "handover").unwrap();
-        rotate::update_rotation(
-            &cfg,
-            &rotate::RotationEvent::Start {
-                session: session.clone(),
-                attempt: 1,
-                agent: "agent:h/s/old-coordinator".into(),
-                pid: 999_999,
-                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
-                started: Utc::now(),
-                handover: "handover".into(),
-                pane: "w:1".into(),
-            },
-        )
-        .await
-        .unwrap();
-        let err = rotation_start(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("host"),
-            "the refusal names the owner that may report it: {err:#}"
-        );
-        assert!(
-            matches!(
-                rotate::read_rotation(&cfg).await.unwrap(),
-                rotate::Rotation::Rotating { attempt: 1, .. }
-            ),
-            "the foreign recovery is left for the host"
-        );
-        let s = seed.state().await.unwrap();
-        assert!(
-            s.mail
-                .values()
-                .map(|m| &m.msg)
-                .all(|m| m.reference != "coordinator-rotate"),
-            "no half-reported failure: {:?}",
-            s.mail.values().map(|m| &m.msg).collect::<Vec<_>>()
-        );
-        server.abort();
-    }
-
-    /// A rotation file from before `Rotating` carried its agent id is ambiguous. The current
-    /// coordinator that recovers it is the same fallback the host uses, so the fleet record is
-    /// not lost merely because the old file cannot name its writer.
-    #[tokio::test]
-    async fn a_legacy_dead_rotation_is_reported_as_the_current_coordinator() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ctx, me, seed, server, session) = rotation_rig(&dir).await;
-        let cfg = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::write(rotate::handover_path(&cfg), "handover").unwrap();
-        rotate::update_rotation(
-            &cfg,
-            &rotate::RotationEvent::Start {
-                session: session.clone(),
-                attempt: 1,
-                agent: String::new(),
-                pid: 999_999,
-                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
-                started: Utc::now(),
-                handover: "handover".into(),
-                pane: "w:1".into(),
-            },
-        )
-        .await
-        .unwrap();
-        let started = rotation_start(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
-            .await
-            .unwrap();
-        assert_eq!(started.attempt, 2);
-        let s = seed.state().await.unwrap();
-        assert!(
-            matches!(
-                s.rotations.get(&me.id),
-                Some(crate::state::Rotation::Failed { attempt: 1, .. })
-            ),
-            "the legacy recovery folds against the current coordinator: {:?}",
-            s.rotations
-        );
-        assert!(
-            s.mail
-                .values()
-                .any(|m| m.msg.reference == "coordinator-rotate"
-                    && m.msg
-                        .text
-                        .contains(&format!("rotation of {} attempt 1", me.id))),
-            "the tell names the agent it was reported as: {:?}",
-            s.mail.values().map(|m| &m.msg).collect::<Vec<_>>()
-        );
-        server.abort();
-    }
-
-    /// A dead finish child whose replacement is already the caller is a completed rotation,
-    /// never a recovered failure. The CLI reader applies the same incarnation proof as the host
-    /// before it may consume the dead pid.
-    #[tokio::test]
-    async fn a_dead_childs_new_incarnation_is_not_reported_as_a_failure_by_a_retry() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ctx, me, seed, server, session) = rotation_rig(&dir).await;
-        let cfg = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::write(rotate::handover_path(&cfg), "handover").unwrap();
-        std::fs::write(rotate::rotating_path(&cfg), "old handover").unwrap();
-        rotate::update_rotation(
-            &cfg,
-            &rotate::RotationEvent::Start {
-                session: "old-session".into(),
-                attempt: 1,
-                agent: me.id.clone(),
-                pid: 999_999,
-                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
-                started: Utc::now(),
-                handover: "handover".into(),
-                pane: "w:1".into(),
-            },
-        )
-        .await
-        .unwrap();
-        for step in [
-            rotate::Step::ExitSent {
-                dialog_answered: false,
-            },
-            rotate::Step::OldGone,
-        ] {
-            rotate::update_rotation(
-                &cfg,
-                &rotate::RotationEvent::Step {
-                    attempt: 1,
-                    session: "old-session".into(),
-                    step,
-                },
-            )
-            .await
-            .unwrap();
-        }
-        let started = rotation_start(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
-            .await
-            .unwrap();
-        assert_eq!(started.attempt, 2, "the caller asked for another rotation");
-        assert_eq!(started.session, session);
-        assert!(
-            cfg.join("coordinator-handover.md.used").exists(),
-            "the dead child's handover is consumed before the new attempt"
-        );
-        let s = seed.state().await.unwrap();
-        assert!(
-            !matches!(
-                s.rotations.get(&me.id),
-                Some(crate::state::Rotation::Failed { .. })
-            ),
-            "the successful incarnation is not failed: {:?}",
-            s.rotations
-        );
-        assert!(
-            !s.mail
-                .values()
-                .map(|m| &m.msg)
-                .any(|m| m.reference == "coordinator-rotate" && m.kind == "BLOCKED"),
-            "no failure tell: {:?}",
-            s.mail.values().map(|m| &m.msg).collect::<Vec<_>>()
-        );
-        server.abort();
-    }
-
-    /// Herdr seeing an agent in the pane past durable `OldGone` is the same success proof for a
-    /// CLI reader as it is for the host, even before the replacement's `agent.up` folds. Without
-    /// it a retry reports the successful rotation as a dead-child failure. The caller, still seen
-    /// in the rotated session, cannot start the next attempt until its own `agent.up` folds.
-    #[tokio::test]
-    async fn a_cli_reader_takes_an_agent_in_the_past_exit_pane_as_the_rotation_success() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-
-        let dir = tempfile::tempdir().unwrap();
-        let (ctx, me, seed, server, session) = rotation_rig(&dir).await;
-        let cfg = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::write(rotate::handover_path(&cfg), "handover").unwrap();
-        std::fs::write(rotate::rotating_path(&cfg), "old handover").unwrap();
-        rotate::update_rotation(
-            &cfg,
-            &rotate::RotationEvent::Start {
-                session: session.clone(),
-                attempt: 1,
-                agent: me.id.clone(),
-                pid: 999_999,
-                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
-                started: Utc::now(),
-                handover: "handover".into(),
-                pane: "w:1".into(),
-            },
-        )
-        .await
-        .unwrap();
-        for step in [
-            rotate::Step::ExitSent {
-                dialog_answered: false,
-            },
-            rotate::Step::OldGone,
-        ] {
-            rotate::update_rotation(
-                &cfg,
-                &rotate::RotationEvent::Step {
-                    attempt: 1,
-                    session: session.clone(),
-                    step,
-                },
-            )
-            .await
-            .unwrap();
-        }
-        let sock = dir.path().join("herdr.sock");
-        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
-        let fake = tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                tokio::spawn(async move {
-                    let (rd, mut wr) = stream.into_split();
-                    if let Ok(Some(_line)) = BufReader::new(rd).lines().next_line().await {
-                        let body = serde_json::json!({
-                            "result": { "agent": { "agent": "claude", "agent_status": "working" } }
-                        });
-                        wr.write_all(
-                            format!(
-                                "{body}
-"
-                            )
-                            .as_bytes(),
-                        )
-                        .await
-                        .unwrap();
-                    }
-                });
-            }
-        });
-        let err = rotation_start(&ctx, &me, &cfg, "w:1", &sock)
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("again"),
-            "a caller still seen in the rotated session is asked to wait for its agent.up: {err:#}"
-        );
-        assert!(
-            matches!(
-                rotate::read_rotation(&cfg).await.unwrap(),
-                rotate::Rotation::Done { attempt: 1, .. }
-            ),
-            "the pane's agent completed the rotation"
-        );
-        assert!(
-            cfg.join("coordinator-handover.md.used").exists(),
-            "the proved replacement consumed the handover"
-        );
-        let s = seed.state().await.unwrap();
-        assert!(
-            !matches!(
-                s.rotations.get(&me.id),
-                Some(crate::state::Rotation::Failed { .. })
-            ),
-            "the pane's replacement is not reported as a failure: {:?}",
-            s.rotations
-        );
-        assert!(
-            !s.mail
-                .values()
-                .map(|m| &m.msg)
-                .any(|m| m.reference == "coordinator-rotate" && m.kind == "BLOCKED"),
-            "no failure tell: {:?}",
-            s.mail.values().map(|m| &m.msg).collect::<Vec<_>>()
-        );
-        fake.abort();
-        server.abort();
-    }
-
-    /// A fresh incarnation started by hand must not wait for the host's next minute before it
-    /// can rotate: the rotation file's stale `Failed` session is reset by the same incarnation
-    /// proof the host uses.
-    #[tokio::test]
-    async fn a_new_incarnation_can_rotate_after_a_failure_without_the_host() {
-        let dir = tempfile::tempdir().unwrap();
-        let (ctx, me, _seed, server, session) = rotation_rig(&dir).await;
-        let cfg = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfg).unwrap();
-        std::fs::write(rotate::handover_path(&cfg), "handover").unwrap();
-        rotate::update_rotation(
-            &cfg,
-            &rotate::RotationEvent::Start {
-                session: "old-session".into(),
-                attempt: 1,
-                agent: me.id.clone(),
-                pid: 999_999,
-                pid_started: Some(DateTime::from_timestamp(1_700_000_000, 0).unwrap()),
-                started: Utc::now(),
-                handover: "handover".into(),
-                pane: "w:1".into(),
-            },
-        )
-        .await
-        .unwrap();
-        rotate::update_rotation(
-            &cfg,
-            &rotate::RotationEvent::Fail {
-                attempt: 1,
-                session: "old-session".into(),
-                reason: "the old session stayed".into(),
-                at_shell: false,
-                at: Utc::now(),
-            },
-        )
-        .await
-        .unwrap();
-        let started = rotation_start(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
-            .await
-            .unwrap();
-        assert_eq!(started.session, session);
-        assert_eq!(started.attempt, 2);
-        assert!(matches!(
-            rotate::read_rotation(&cfg).await.unwrap(),
-            rotate::Rotation::Rotating { attempt: 2, .. }
-        ));
-        server.abort();
-    }
-
-    /// A detached finish child can fail before its attempt enters the rotation file (here:
-    /// the role is gone). The parent already promised a tell, so that failure is reported
-    /// instead of living only in the rotation log.
-    #[tokio::test]
-    async fn a_rotation_that_cannot_start_reports_before_the_finish_child_exits() {
-        let dir = tempfile::tempdir().unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        let app = hub::router(
-            hub::Hub::new(Store::open(&dir.path().join("hub.db")).unwrap()).unwrap(),
-            "tok".into(),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let token = dir.path().join("token");
-        std::fs::write(&token, "tok").unwrap();
-        let data = dir.path().join("data");
-        std::fs::create_dir_all(&data).unwrap();
-        let seed = Client::new(&base, "tok".into(), data.join("spool"));
-        let c = "agent:h/s/coordinator";
-        seed.write(&Envelope::new(
-            Actor {
-                kind: ActorKind::Host,
-                id: "host:h".into(),
-            },
-            "p",
-            Known::AgentUp(AgentUp {
-                agent: c.into(),
-                host: "h".into(),
-                kind: Some("claude".into()),
-                state: AgentState::Idle,
-                pane: Some("w:1".into()),
-            }),
-        ))
-        .await
-        .unwrap();
-        let cli = Cli::try_parse_from([
-            "agent-fleet",
-            "--hub",
-            &base,
-            "--token-file",
-            token.to_str().unwrap(),
-            "--as",
-            c,
-            "--project",
-            "p",
-            "coordinator",
-            "rotate",
-        ])
-        .unwrap();
-        let ctx = Ctx {
-            cli,
-            paths: Paths { dir: data },
-        };
-        let me = Actor {
-            kind: ActorKind::Agent,
-            id: c.into(),
-        };
-        let cfg = dir.path().join("cfg");
-        std::fs::create_dir_all(&cfg).unwrap();
-        let err =
-            rotation_start_or_report(&ctx, &me, &cfg, "w:1", std::path::Path::new("/missing"))
-                .await
-                .unwrap_err();
-        assert!(err.to_string().contains("root-coordinator"), "{err:#}");
-        let s = seed.state().await.unwrap();
-        assert!(
-            s.mail.values().map(|m| &m.msg).any(|m| {
-                m.to == COORDINATOR
-                    && m.kind == "BLOCKED"
-                    && m.reference == "coordinator-rotate"
-                    && m.text.contains("before a new attempt started")
-                    && m.text.contains("root-coordinator")
-            }),
-            "the pre-start failure is a BLOCKED tell: {:?}",
-            s.mail.values().map(|m| &m.msg).collect::<Vec<_>>()
-        );
-        server.abort();
-    }
+    // V2 rotation replay, failed handoff and generation proofs are tested in rotate::v2_tests.
 
     /// #414: the session that runs `coordinator rotate` acks its own ROTATE nudge, so the host
     /// never types it into the next session; any other tell carries over to that session, and
@@ -5800,6 +4654,7 @@ mod tests {
         s.roles.insert(
             "agent:h/s/w1:p1".into(),
             state::Role {
+                model_role: None,
                 level: Level::RootCoordinator,
                 lead: None,
                 domain: None,
@@ -5882,7 +4737,7 @@ mod tests {
             _ => panic!("not coordinator"),
         };
         let (cmd, program) = f(&["agent-fleet", "coordinator", "rotate"]);
-        assert!(matches!(cmd, Some(CoordinatorCmd::Rotate { finish: None })) && program.is_none());
+        assert!(matches!(cmd, Some(CoordinatorCmd::Rotate)) && program.is_none());
         let (cmd, program) = f(&["agent-fleet", "coordinator", "tick", "--dry-run"]);
         assert!(
             matches!(
@@ -5893,8 +4748,16 @@ mod tests {
                 })
             ) && program.is_none()
         );
-        let (cmd, program) = f(&["agent-fleet", "coordinator", "claude", "--pane", "p1"]);
-        assert!(cmd.is_none() && program.as_deref() == Some("claude"));
+        let (cmd, program) = f(&["agent-fleet", "coordinator", "opencode", "--role", "slow"]);
+        assert!(cmd.is_none() && program.as_deref() == Some("opencode"));
+        assert!(
+            Cli::try_parse_from(["agent-fleet", "coordinator", "opencode", "--pane", "p1"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["agent-fleet", "coordinator", "rotate", "--finish", "p1"])
+                .is_err()
+        );
         assert!(f(&["agent-fleet", "coordinator"]).0.is_none());
     }
 
@@ -6063,6 +4926,7 @@ mod tests {
             actor("agent:h/s/sweeper", ActorKind::Agent),
             "p",
             Known::AgentRole(AgentRole {
+                model_role: None,
                 agent: "agent:h/s/sweeper".into(),
                 level: Some(Level::RootCoordinator),
                 lead: None,
@@ -6470,8 +5334,20 @@ mod tests {
     }
 
     #[test]
-    fn hook_mail_eats_any_arguments() {
-        assert!(Cli::try_parse_from(["agent-fleet", "hook", "mail", "--bogus", "x"]).is_ok());
+    fn old_terminal_mail_hook_is_not_registered() {
+        assert!(Cli::try_parse_from(["agent-fleet", "hook", "mail", "--bogus", "x"]).is_err());
+    }
+
+    #[test]
+    fn cli_model_role_is_independent_of_responsibility_level() {
+        let cli =
+            Cli::try_parse_from(["agent-fleet", "role", "worker", "--model-role", "fast"]).unwrap();
+        assert!(
+            matches!(cli.cmd, Cmd::Role { level: None, model_role: Some(role), .. } if role == "fast")
+        );
+        let cli =
+            Cli::try_parse_from(["agent-fleet", "spawn", "org/repo#1", "--role", "fast"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Spawn { role: Some(role), .. } if role == "fast"));
     }
 
     #[test]

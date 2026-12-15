@@ -309,7 +309,7 @@ mod tests {
                         files: vec![],
                         last_commit: now,
                         in_main: false,
-                        herdr: true,
+                        fleet_managed: true,
                     },
                     since: now,
                     orphaned: None,

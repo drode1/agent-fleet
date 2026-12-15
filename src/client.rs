@@ -33,19 +33,6 @@ fn valid_instance_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// The instance a herdr session's panes use when none is named: the one named after the session,
-/// once its data dir under `base` holds a hub URL file. Any other session stays on the default.
-pub fn session_instance(base: &Path, session: &str) -> Option<String> {
-    (valid_instance_name(session)
-        && session != DEFAULT_INSTANCE
-        && Paths {
-            dir: instance_dir(base, session),
-        }
-        .hub_file()
-        .is_file())
-    .then(|| session.to_string())
-}
-
 /// `base` for the default instance, `base/instances/<name>` for any other: the layout of both
 /// the data dirs and the config dirs.
 pub fn instance_dir(base: &Path, instance: &str) -> PathBuf {
@@ -112,26 +99,6 @@ impl Paths {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_HUB.into())
-    }
-
-    /// Every pane's mailbox (`mailbox`), under this instance's data dir.
-    pub fn mail_root(&self) -> PathBuf {
-        self.dir.join("mail")
-    }
-
-    /// The mailbox of agent `name` in herdr pane `pane`: doorbells the host leaves for it while it
-    /// is busy and cannot take typed input, which `hook mail` hands it at its next tool call. Keyed
-    /// by the agent too, so the pane's next agent never gets them.
-    pub fn mailbox(&self, pane: &str, name: &str) -> PathBuf {
-        let safe = |s: &str| -> String {
-            s.chars()
-                .map(|c| match c {
-                    'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => c,
-                    _ => '_',
-                })
-                .collect()
-        };
-        self.mail_root().join(safe(pane)).join(safe(name))
     }
 
     pub fn hub_file(&self) -> PathBuf {
@@ -288,6 +255,38 @@ enum Post {
     Transient(String),
 }
 
+/// Trusted values supplied by the host, never by a profile.
+pub struct SessionIdentity<'a> {
+    pub agent: &'a str,
+    pub session: &'a str,
+    pub server: &'a str,
+    pub host: &'a str,
+    pub instance: &'a str,
+    pub project: &'a str,
+    pub data_dir: &'a Path,
+    pub config_dir: Option<&'a Path>,
+}
+
+/// Refuse addresses that would disclose URL-embedded credentials to a session.
+/// Errors intentionally never contain the input URL.
+pub(crate) fn session_hub_url(raw: &str) -> Result<&str> {
+    let authority = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+        .context("hub URL must use HTTP or HTTPS")?;
+    let host = authority.split('/').next().unwrap_or("");
+    if host.is_empty()
+        || host.contains('@')
+        || raw.contains(['?', '#', '\\'])
+        || raw.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        bail!(
+            "hub URL with credentials, query, fragment, or invalid characters cannot be passed to an agent"
+        );
+    }
+    Ok(raw)
+}
+
 impl Client {
     pub fn new(base: &str, token: String, spool: PathBuf) -> Self {
         let http = reqwest::Client::builder()
@@ -300,6 +299,72 @@ impl Client {
             http,
             spool,
         }
+    }
+
+    /// Complete V2 session environment. Profile-specific variables survive, while
+    /// Fleet identity and the hub come only from the host's effective client.
+    pub fn session_environment(
+        &self,
+        mut env: std::collections::BTreeMap<String, String>,
+        id: SessionIdentity<'_>,
+    ) -> Result<std::collections::BTreeMap<String, String>> {
+        let hub = session_hub_url(&self.base)?;
+        // The server may have a different working directory. Resolve a relative
+        // host data directory before handing it to the session.
+        let data_path = if id.data_dir.is_absolute() {
+            id.data_dir.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(id.data_dir)
+        };
+        let data_dir = data_path
+            .to_str()
+            .context("Fleet data directory is not valid UTF-8")?;
+        // The server may have been launched independently of Fleet. Child
+        // spawns must resolve this host's profiles, brief and repository map.
+        env.remove("AGENT_FLEET_CONFIG_DIR");
+        if let Some(dir) = id.config_dir {
+            let path = std::path::absolute(dir)?;
+            env.insert(
+                "AGENT_FLEET_CONFIG_DIR".into(),
+                path.to_str()
+                    .context("Fleet config directory is not valid UTF-8")?
+                    .into(),
+            );
+        }
+        let mut parts = id.agent.strip_prefix("agent:").unwrap_or("").split('/');
+        if parts.next() != Some(id.host)
+            || parts.next() != Some(id.server)
+            || parts.next().is_none_or(str::is_empty)
+            || parts.next().is_some()
+            || id.session.is_empty()
+            || id.instance.is_empty()
+            || id.project.is_empty()
+        {
+            bail!("session identity does not match its Fleet host and server");
+        }
+        // Host service credentials are never forwarded, including accidental profile overrides.
+        for key in [
+            "AGENT_FLEET_TOKEN",
+            "AGENT_FLEET_TOKEN_FILE",
+            "AGENT_FLEET_OPENCODE_PASSWORD_FILE",
+            "OPENCODE_SERVER_PASSWORD",
+            "OPENCODE_SERVER_USERNAME",
+        ] {
+            env.remove(key);
+        }
+        for (key, value) in [
+            ("AGENT_FLEET_HUB", hub),
+            ("AGENT_FLEET_HOME", data_dir),
+            ("AGENT_FLEET_HOST", id.host),
+            ("AGENT_FLEET_PROJECT", id.project),
+            ("AGENT_FLEET_INSTANCE", id.instance),
+            ("AGENT_FLEET_AGENT", id.agent),
+            ("AGENT_FLEET_SERVER", id.server),
+            ("AGENT_FLEET_SESSION_ID", id.session),
+        ] {
+            env.insert(key.into(), value.into());
+        }
+        Ok(env)
     }
 
     fn url(&self, path: &str) -> String {
@@ -354,7 +419,9 @@ impl Client {
             Known::TaskAssigned(_) => {
                 bail!("task.assigned is exclusive: use write_exclusive, it is never spooled");
             }
-            Known::TaskUnassigned(_) | Known::TaskState(_) => bail!(
+            Known::TaskUnassigned(_)
+            | Known::TaskState(_)
+            | Known::WorktreePathRetireRequested(_) => bail!(
                 "{} is exclusive: use write_unspooled, it is never spooled",
                 e.body.type_name()
             ),
@@ -416,7 +483,9 @@ impl Client {
             Known::TaskAssigned(_) => {
                 bail!("task.assigned is exclusive: use write_exclusive, it is never spooled");
             }
-            Known::TaskUnassigned(_) | Known::TaskState(_) => bail!(
+            Known::TaskUnassigned(_)
+            | Known::TaskState(_)
+            | Known::WorktreePathRetireRequested(_) => bail!(
                 "{} is exclusive: use write_unspooled, it is never spooled",
                 e.body.type_name()
             ),
@@ -734,31 +803,143 @@ mod tests {
     use crate::hub::{Hub, router};
 
     #[test]
+    fn session_environment_uses_effective_client_and_protects_identity() {
+        let client = Client::new(
+            "https://fleet.example.invalid/alternate/",
+            "host-secret".into(),
+            PathBuf::from("spool"),
+        );
+        let mut profile = std::collections::BTreeMap::new();
+        for key in [
+            "AGENT_FLEET_CONFIG_DIR",
+            "AGENT_FLEET_HUB",
+            "AGENT_FLEET_HOME",
+            "AGENT_FLEET_HOST",
+            "AGENT_FLEET_PROJECT",
+            "AGENT_FLEET_INSTANCE",
+            "AGENT_FLEET_AGENT",
+            "AGENT_FLEET_SERVER",
+            "AGENT_FLEET_SESSION_ID",
+            "AGENT_FLEET_TOKEN",
+            "AGENT_FLEET_TOKEN_FILE",
+            "AGENT_FLEET_OPENCODE_PASSWORD_FILE",
+            "OPENCODE_SERVER_PASSWORD",
+            "OPENCODE_SERVER_USERNAME",
+        ] {
+            profile.insert(key.to_string(), "profile-override".into());
+        }
+        profile.insert("CUSTOM_PROFILE_SETTING".into(), "unchanged".into());
+        let env = client
+            .session_environment(
+                profile,
+                SessionIdentity {
+                    agent: "agent:worker-name/remote-server/builder",
+                    session: "ses_123",
+                    server: "remote-server",
+                    host: "worker-name",
+                    instance: "custom-instance",
+                    project: "repo-name",
+                    data_dir: Path::new("/fleet/custom"),
+                    config_dir: Some(Path::new("/config/custom")),
+                },
+            )
+            .unwrap();
+        for (key, value) in [
+            ("AGENT_FLEET_HUB", "https://fleet.example.invalid/alternate"),
+            ("AGENT_FLEET_CONFIG_DIR", "/config/custom"),
+            ("AGENT_FLEET_HOME", "/fleet/custom"),
+            ("AGENT_FLEET_HOST", "worker-name"),
+            ("AGENT_FLEET_PROJECT", "repo-name"),
+            ("AGENT_FLEET_INSTANCE", "custom-instance"),
+            (
+                "AGENT_FLEET_AGENT",
+                "agent:worker-name/remote-server/builder",
+            ),
+            ("AGENT_FLEET_SERVER", "remote-server"),
+            ("AGENT_FLEET_SESSION_ID", "ses_123"),
+            ("CUSTOM_PROFILE_SETTING", "unchanged"),
+        ] {
+            assert_eq!(env[key], value, "{key}");
+        }
+        for key in [
+            "AGENT_FLEET_TOKEN",
+            "AGENT_FLEET_TOKEN_FILE",
+            "AGENT_FLEET_OPENCODE_PASSWORD_FILE",
+            "OPENCODE_SERVER_PASSWORD",
+            "OPENCODE_SERVER_USERNAME",
+        ] {
+            assert!(!env.contains_key(key));
+        }
+        assert!(!env.values().any(|v| v.contains("host-secret")));
+    }
+
+    #[test]
+    fn named_instance_uses_its_real_hub_and_data_directory() {
+        let base = tempfile::tempdir().unwrap();
+        let path = instance_dir(base.path(), "staging");
+        std::fs::create_dir_all(&path).unwrap();
+        let paths = Paths { dir: path.clone() };
+        std::fs::write(paths.hub_file(), "http://127.0.0.1:9123\n").unwrap();
+        let client = Client::new(&paths.hub_url(), "secret".into(), paths.spool());
+        let env = client
+            .session_environment(
+                Default::default(),
+                SessionIdentity {
+                    agent: "agent:custom-host/staging-server/build",
+                    session: "ses_named",
+                    server: "staging-server",
+                    host: "custom-host",
+                    instance: "staging",
+                    project: "repo",
+                    data_dir: &path,
+                    config_dir: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(env["AGENT_FLEET_HUB"], "http://127.0.0.1:9123");
+        assert_eq!(env["AGENT_FLEET_INSTANCE"], "staging");
+        assert_eq!(env["AGENT_FLEET_HOST"], "custom-host");
+        assert_eq!(env["AGENT_FLEET_HOME"], path.to_str().unwrap());
+        assert!(!env.values().any(|v| v == "secret"));
+    }
+
+    #[test]
+    fn session_hub_rejects_secrets_without_echoing_them_and_rejects_wrong_identity() {
+        for url in [
+            "https://user:private@example.invalid",
+            "http://example.invalid/?token=private",
+            "http://example.invalid/#private",
+            "http://example.invalid\\private",
+        ] {
+            let error = session_hub_url(url).unwrap_err().to_string();
+            assert!(
+                !error.contains("private"),
+                "error must not reveal URL contents"
+            );
+        }
+        let client = Client::new(
+            "http://127.0.0.1:7710",
+            "token".into(),
+            PathBuf::from("spool"),
+        );
+        let bad = SessionIdentity {
+            agent: "agent:other/local/a",
+            session: "ses_1",
+            server: "local",
+            host: "host",
+            instance: "custom",
+            project: "repo",
+            data_dir: Path::new("/fleet"),
+            config_dir: None,
+        };
+        assert!(client.session_environment(Default::default(), bad).is_err());
+    }
+
+    #[test]
     fn named_instances_live_under_instances() {
         let base = Path::new("/base");
         assert_eq!(instance_dir(base, DEFAULT_INSTANCE), base);
         assert_eq!(instance_dir(base, "web"), base.join("instances/web"));
-    }
-
-    #[test]
-    fn a_session_picks_the_instance_named_after_it_once_that_has_a_hub_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = dir.path();
-        assert_eq!(session_instance(base, "web"), None, "no instance dir");
-        std::fs::create_dir_all(base.join("instances/web")).unwrap();
-        assert_eq!(
-            session_instance(base, "web"),
-            None,
-            "an instance dir with no hub file"
-        );
-        std::fs::write(base.join("instances/web/hub"), "http://127.0.0.1:7711\n").unwrap();
-        assert_eq!(session_instance(base, "web").as_deref(), Some("web"));
-        assert_eq!(session_instance(base, "other"), None);
-        std::fs::create_dir_all(base.join("instances/default")).unwrap();
-        std::fs::write(base.join("instances/default/hub"), "x").unwrap();
-        assert_eq!(session_instance(base, DEFAULT_INSTANCE), None);
-        assert_eq!(session_instance(base, "../instances/web"), None);
-        assert_eq!(session_instance(base, ""), None);
     }
 
     async fn start_hub(

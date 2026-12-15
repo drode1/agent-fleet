@@ -19,7 +19,7 @@ env = { AGENT_FLEET_HOME = "{state}/fleet" }
 health = "http://127.0.0.1:{port.hub}/"
 url = "http://127.0.0.1:{port.hub}"
 
-# Optional; run it from a herdr pane (HERDR_SOCKET_PATH, HERDR_SESSION): `./dev up hub host`.
+# Optional; run it with OPENCODE_SERVER_URL pointing at an isolated V2 server: `./dev up hub host`.
 [services.host]
 before = "cargo build -q"
 run = "exec {root}/target/debug/agent-fleet host --repo kirmalyshev/agent-fleet={root}"

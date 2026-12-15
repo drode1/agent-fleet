@@ -416,9 +416,31 @@ pub async fn run(
     clean: bool,
     execute: bool,
 ) -> String {
+    run_inner(fleet, repos, s, clean, execute, None).await
+}
+
+pub(crate) async fn run_with_client(
+    fleet: &impl Fleet,
+    repos: &[(String, PathBuf)],
+    s: &State,
+    clean: bool,
+    execute: bool,
+    client: &crate::client::Client,
+    project: &str,
+) -> String {
+    run_inner(fleet, repos, s, clean, execute, Some((client, project))).await
+}
+
+async fn run_inner(
+    fleet: &impl Fleet,
+    repos: &[(String, PathBuf)],
+    s: &State,
+    clean: bool,
+    execute: bool,
+    remote: Option<(&crate::client::Client, &str)>,
+) -> String {
     let here = std::env::current_dir().unwrap_or_default();
     let host = fleet.host();
-    let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
     let procs = crate::scan::table();
     // Process groups and start times, which every platform reports: what `dev` records.
     let groups = Procs::read();
@@ -426,13 +448,13 @@ pub async fn run(
     if procs.is_none() {
         out += "processes unknown (no cwd from /proc or lsof): every worktree is kept\n";
     }
-    // One line per process clean stops, under its worktree's line.
+    // One diagnostic line per process holding a candidate worktree.
     let stops = |r: &Row| -> String {
         r.stops
             .iter()
             .map(|l| {
                 let cmd: String = l.command.chars().take(100).collect();
-                format!("      stop {} {cmd}\n", l.pid)
+                format!("      process {} {cmd} (not stopped)\n", l.pid)
             })
             .collect()
     };
@@ -476,7 +498,7 @@ pub async fn run(
                 let b = r.branch.as_deref().unwrap_or("-");
                 out += &format!("  retire {} [{b}: pr]\n", r.path);
                 if let Some(d) = &r.dev {
-                    out += &format!("      dev down --release: {d}\n");
+                    out += &format!("      services (not stopped): {d}\n");
                 }
                 out += &stops(r);
             } else if r.reason == Some("pr") {
@@ -495,46 +517,50 @@ pub async fn run(
         if !execute {
             continue;
         }
-        let repo = dir.to_string_lossy();
-        git(dir, &["worktree", "prune"]);
+        if remote.is_none() {
+            out += "  cleanup not executed: a live host-owned worktree request is required\n";
+            continue;
+        }
         let mut branches: Vec<&str> = sc.delete.iter().map(|(b, _)| b.as_str()).collect();
+        let mut remote_verified = remote.is_none();
+        let mut remote_ok = true;
         for r in retire {
-            // Its dev services first, through their own process groups; then what is left.
-            match crate::dev::release(Path::new(&r.path)) {
-                Ok(Some(line)) => out += &format!("  {line}\n"),
-                Ok(None) => {}
-                Err(e) => {
-                    out += &format!("  could not release {}'s slot: {e:#}; kept\n", r.path);
-                    continue;
-                }
+            // A shared OpenCode server and its children cannot be attributed safely to a
+            // single session. Do not release services or signal processes during cleanup.
+            if r.dev.is_some() || !r.stops.is_empty() {
+                remote_ok = false;
+                out += &format!(
+                    "  {} has services or processes; automatic stopping is disabled; kept\n",
+                    r.path
+                );
+                continue;
             }
-            if !r.stops.is_empty() {
-                let protect = |table: &crate::scan::Procs, pid: u32| {
-                    let at = chrono::Utc::now();
-                    crate::scan::keep_covers_for_automation(s, table, &host, pid, at)
-                        || crate::scan::keep_cover_unknown_for_automation(s, table, &host, pid, at)
-                };
-                match crate::scan::stop_guarded(&r.stops, &r.path, crate::scan::GRACE, &protect)
-                    .await
-                {
-                    Ok(line) => out += &format!("  {line}\n"),
+            let (ok, text) = if let Some((client, project)) = remote {
+                match crate::retire::request_path(client, project, &host, &r.path, None).await {
+                    Ok(result) => {
+                        remote_verified = true;
+                        remote_ok &= result.ok;
+                        (result.ok, result.text)
+                    }
                     Err(e) => {
-                        out += &format!("  could not stop all in {}: {e}; kept\n", r.path);
-                        continue;
+                        remote_ok = false;
+                        (false, format!("{e:#}"))
                     }
                 }
+            } else {
+                remote_ok = false;
+                (false, "live host required".into())
+            };
+            if ok {
+                out += &format!("  {text}\n");
+                branches.extend(r.branch.as_deref());
+            } else {
+                out += &format!("  could not remove {}: {text}; branch kept\n", r.path);
             }
-            match crate::tui::retire(&repo, &r.path).await {
-                Ok(()) => {
-                    out += &format!(
-                        "  {}\n",
-                        crate::tui::removed_line(fleet, &gh, &repo, &r.path, r.branch.as_deref())
-                            .await
-                    );
-                    branches.extend(r.branch.as_deref());
-                }
-                Err(e) => out += &format!("  could not remove {}: {e}; branch kept\n", r.path),
-            }
+        }
+        if !remote_verified || !remote_ok {
+            out += "  branch cleanup skipped: the live host did not confirm every path request\n";
+            continue;
         }
         for b in branches {
             // `git branch <b> <sha>` restores one: the sha is in the line it prints.
@@ -643,6 +669,7 @@ mod tests {
         };
         let request = host(Known::SpawnRequested(Box::new(req)));
         let result = host(Known::SpawnResult(SpawnResult {
+            detail: None,
             agent: "agent:h/s/a".into(),
             ok: true,
             pane: Some("p".into()),
@@ -830,7 +857,7 @@ mod tests {
         let procs = Procs(std::collections::HashMap::from([
             (1, proc(0, "init", "/")),
             (10, proc(1, "bun", "/w/done/web")), // left behind: stopped
-            (20, proc(1, "herdr", "/w/done")),
+            (20, proc(1, "opencode", "/w/done")),
             (21, proc(20, "zsh", "/w/done")), // a pane's shell
             (30, proc(1, "claude", "/w/other")),
             (31, proc(30, "bash", "/w/other")),
@@ -845,7 +872,7 @@ mod tests {
         let pids: Vec<u32> = stop.iter().map(|l| l.pid).collect();
         assert_eq!(pids, [10]);
         assert_eq!(stop[0].command, "bun --flag");
-        assert_eq!(guarded, ["agent-fleet", "cargo", "herdr", "sh", "zsh"]);
+        assert_eq!(guarded, ["agent-fleet", "cargo", "opencode", "sh", "zsh"]);
         assert_eq!(
             blocked(false, false, None, &dead(), 0, &guarded[1..2]).unwrap(),
             "cargo runs in it (an agent's or yours)"
@@ -1003,7 +1030,7 @@ mod tests {
                 files: vec![],
                 last_commit: now,
                 in_main: true,
-                herdr: true,
+                fleet_managed: true,
             },
             since: now,
             orphaned: None,

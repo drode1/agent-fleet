@@ -7,7 +7,7 @@ labels: bug
 **Versions**
 - `agent-fleet --version`:
 - OS and version:
-- `herdr --version`:
+- OpenCode server and Rune versions:
 
 **What you did**
 The commands you ran, in order.

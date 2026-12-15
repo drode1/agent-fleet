@@ -533,7 +533,7 @@ function agentsTab(s) {
     return `<tr><td class="mono">${esc(short(id))}</td><td>${st(a.state)}${stuckBadge(id)}</td><td class="r num">${ago(a.since)}</td>
       <td class="r num">${u?.cpu_pct != null ? u.cpu_pct + "%" : `<span class="zero">–</span>`}</td><td class="r num">${u?.rss_kb != null ? mb(u.rss_kb) : `<span class="zero">–</span>`}</td>
       <td class="mono">${esc(short(owned[id] || ""))}</td><td class="mono">${r ? esc(r.level + (r.domain ? " · " + r.domain : "")) : ""}</td><td class="mono">${r?.lead ? esc(short(r.lead)) : ""}</td><td class="mono hide-sm">${esc(branch(id))}</td><td class="dim hide-sm">${esc(a.host)}</td><td>${findingBadges(ix, id)}</td></tr>`;
-  }), ["No agents up", "Agents appear here as soon as a host agent sees them in herdr."]);
+  }), ["No agents up", "Agents appear here as soon as a host agent sees their OpenCode sessions."]);
 }
 
 function worktreesTab(s) {
@@ -624,7 +624,7 @@ function hostsTab(s) {
   const cards = hub ? `<div class="cards">${card(dur(hub.uptime_s * 1000), "hub up")}${card(mb(hub.max_rss_kb), "hub memory")}
     ${card(hub.events, "events in the log")}${card(hub.followers, "followers")}${card(dur(Math.round(hub.post_us.p50 / 1000)), "write, median")}</div>` : "";
   const rows = Object.entries(s.hosts).filter(([h]) => match(h));
-  return cards + table([["Host"], ["Agents", "r"], ["Load 1/5/15", "r"], ["Memory", "r"], ["Disk free", "r"], ["Last report", "r"], ["Up", "r"], ["Host memory", "r"], ["Rings", "r"], ["herdr errors", "r"], ["Spooled", "r"]], rows.map(([h, x]) => {
+  return cards + table([["Host"], ["Agents", "r"], ["Load 1/5/15", "r"], ["Memory", "r"], ["Disk free", "r"], ["Last report", "r"], ["Up", "r"], ["Host memory", "r"], ["Rings", "r"], ["OpenCode errors", "r"], ["Spooled", "r"]], rows.map(([h, x]) => {
     const l = hs[h]?.last, late = Date.now() - Date.parse(x.ts) > 180000, gb = b => (b / 1e9).toFixed(1), m = x.machine;
     const loadBad = m && m.cores > 0 && m.load5 > 2.0 * m.cores, diskBad = x.disk_total > 0 && x.disk_free < 5e9;
     const load = m ? `${m.load1.toFixed(1)} / ${m.load5.toFixed(1)} / ${m.load15.toFixed(1)} · ${m.cores}c` : "";
@@ -636,7 +636,7 @@ function hostsTab(s) {
       <td class="r num">${diskBad ? `<span class="count-bad">${gb(x.disk_free)} of ${gb(x.disk_total)} GB</span>` : `${gb(x.disk_free)} of ${gb(x.disk_total)} GB`}${top ? `<div class="dim">${top}</div>` : ""}</td>
       <td class="r num">${late ? `<span class="count-bad">${ago(x.ts)} ago</span>` : ago(x.ts) + " ago"}</td><td class="r num">${l ? dur(l.uptime_s * 1000) : ""}</td>
       <td class="r num">${l ? mb(l.max_rss_kb) : ""}</td><td class="r num">${l ? l.rings + (l.ring_failures ? ` <span class="count-bad">(${l.ring_failures} failed)</span>` : "") : ""}</td>
-      <td class="r num">${l ? n0(l.herdr_errors, "count-warn") : ""}</td><td class="r num">${l ? n0(l.spooled, "count-warn") : ""}</td></tr>`;
+      <td class="r num">${l ? n0(l.opencode_errors ?? l.herdr_errors, "count-warn") : ""}</td><td class="r num">${l ? n0(l.spooled, "count-warn") : ""}</td></tr>`;
   }), ["No host has reported", "Start agent-fleet host on each machine; it reports every minute."]);
 }
 
