@@ -2402,21 +2402,23 @@ fn hang_rank(n: Option<HangNotice>) -> u8 {
 
 /// The transition table of one hung-process report, keyed by pid and process start. A report
 /// that names no `started`, or lands on a stored one that names none, is of the stored process
-/// (a tick that could not read the start time must not reset the episode); two different
-/// `started` values are two processes, and a report of another process starts a new episode
-/// (an older one too: a start time read a second off must not freeze the record). A clear
-/// naming an older `started` than the stored one is a late clear of a reused pid and is
+/// (a tick that could not read the start time must not reset the episode). Two different
+/// `started` values are two processes: a report of a newer one starts a new episode, and a
+/// report or clear naming an older one is a late event of the reused pid's earlier process —
 /// refused. Within one process the report dates from its first sighting and its notice only
 /// moves forward: `None` and `Untold` both mean untold, a higher step replaces the stored one
 /// (skipping `OwnerTold` is legal: a lead told while the owner's tell was lost), anything else
 /// keeps it, and a report without a notice (an older writer) keeps it. A clear that names no
 /// `started` (an older writer) clears whatever stands. `None`: refused.
 fn hang_next(stored: Option<&ProcessHung>, d: &ProcessHung, ts: DateTime<Utc>) -> Option<HangMove> {
+    let older = stored
+        .and_then(|h| h.started.zip(d.started))
+        .is_some_and(|(have, got)| got < have);
+    if older {
+        return None;
+    }
     if d.evidence.is_none() {
-        let older = stored
-            .and_then(|h| h.started.zip(d.started))
-            .is_some_and(|(have, got)| got < have);
-        return (!older).then_some(HangMove::Clear);
+        return Some(HangMove::Clear);
     }
     let same =
         stored.filter(|h| h.started.is_none() || d.started.is_none() || h.started == d.started);
@@ -10521,7 +10523,7 @@ mod tests {
     }
 
     #[test]
-    fn a_report_of_another_start_is_a_new_episode_and_one_naming_no_start_keeps_the_episode() {
+    fn a_late_report_of_an_older_process_on_a_reused_pid_changes_nothing() {
         let old = Utc::now() - chrono::Duration::hours(1);
         let new = Utc::now();
         let mut s = State::default();
@@ -10531,14 +10533,36 @@ mod tests {
             Some(HangNotice::Escalated { at: new }),
         ));
         let before = s.hung["h:30"].clone();
-        s.apply(&hang(Some("e"), None, None));
-        assert_eq!(s.hung["h:30"], before, "no start: the stored process");
         s.apply(&hang(Some("e"), Some(old), None));
+        assert_eq!(s.hung["h:30"], before, "a late report of the old process");
+        s.apply(&hang(Some("e"), Some(new), Some(HangNotice::Untold)));
         let h = &s.hung["h:30"];
         assert_eq!(
             (h.started, h.notice),
-            (Some(old), None),
-            "another start: new episode"
+            (Some(new), Some(HangNotice::Escalated { at: new })),
+            "the same process still folds"
+        );
+    }
+
+    #[test]
+    fn a_report_of_a_newer_start_is_a_new_episode_and_one_naming_no_start_keeps_the_episode() {
+        let old = Utc::now() - chrono::Duration::hours(1);
+        let new = Utc::now();
+        let mut s = State::default();
+        s.apply(&hang(
+            Some("e"),
+            Some(old),
+            Some(HangNotice::Escalated { at: old }),
+        ));
+        let before = s.hung["h:30"].clone();
+        s.apply(&hang(Some("e"), None, None));
+        assert_eq!(s.hung["h:30"], before, "no start: the stored process");
+        s.apply(&hang(Some("e"), Some(new), None));
+        let h = &s.hung["h:30"];
+        assert_eq!(
+            (h.started, h.notice),
+            (Some(new), None),
+            "a newer start: new episode"
         );
     }
 
