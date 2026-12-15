@@ -1074,8 +1074,9 @@ the host re-reads it each minute.
 - `[sweep] dead_tree_after` (default `"6h"`, `<n>d` or `<n>h`, at least 1h; #438): a due sweep
   also retires a dead agent's own worktree — one a spawn record or the marker names, never a
   tree the fleet did not make — once every agent the record or marker names has been down that
-  long (`agent.down`, or the last spawn activity of an agent never up; a newer spawn means it
-  may come back, and an up agent's or an unnamed tree is never touched), its HEAD has no
+  long (`agent.down`, or the last spawn activity of an agent never up — request,
+  `spawn.started` or result; a newer spawn means it may come back, and an up agent's or an
+  unnamed tree is never touched), its HEAD has no
   commit on no remote ref or is the tip of one of the repo's merged or closed PRs for its
   branch (an open PR keeps it), and every process rooted in it is the login shell of a pane
   no agent runs in, childless — any other process keeps it. Such a tree's pane is closed,
@@ -2110,12 +2111,17 @@ sends the requester `SPAWN-FAILED` and the lead `NEVER_STARTED` (one message whe
 agent). `retire` runs (5 min) when an agent's
 last pane is closed (`pane.closed`, `pane.exited`, `workspace.closed`; not an agent that left its
 pane, not a herdr listing gap), and on a failed spawn's new worktree before it is removed; only for
-a worktree a spawn made, and not while another agent holds it (a handoff, a reviewer). The script must itself refuse an
+a worktree a spawn made, and not while another agent holds it (a handoff, a reviewer). A closed pane's
+retire first claims the tree with `worktree.retiring`; the log is then read again, and a spawn or
+agent that claimed it or came alive since the close ends the claim `done: false` without the hook
+running. The script must itself refuse an
 occupied or dirty tree; the host does not look while it runs, except that it waits up to 5 s
 for processes rooted in the tree to leave before the script runs: a closed pane's own hooks
 (a statusline script) outlive it by a second or so. A refusal becomes a
 `blocker.raised` naming the agent, and nothing is forced. Any failure undoes what the spawn
-took and answers `ok=false`; a request older than 15 min when first seen is answered `expired`.
+took and answers `ok=false`. The host reads each request again immediately before `spawn.started`:
+one answered meanwhile, claimed by another run or whose agent came up is left alone; one older than
+15 min is answered `expired`, never run.
 
 `agent-fleet handoff <agent> [--to <profile>] [--note TEXT]` gives the agent's issue, branch and
 existing worktree to a new agent of `--to` (default: its profile's fallback) with a HANDOFF note.

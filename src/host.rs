@@ -2035,9 +2035,39 @@ impl Host {
     ) {
         let host = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = crate::spawn::retire_in(&host, &repo, &wt, &agent).await {
-                host.retire_refused(&agent, &repo, issue, &wt, &e).await;
-            }
+            // The tree is claimed before the retire runs it (#536): the `worktree.retiring`
+            // claim refuses a spawn's success on the path while the locks and checks take
+            // their minutes, and `claim_tree` itself refuses when the log holds a live claim —
+            // a replacement or respawn that registered since the pane closed. `after` is zero:
+            // a close is fresh proof only that its agent went down, so any live claim stands.
+            let t = crate::scan::real(&wt);
+            let marked = crate::scan::marked_agent(&t);
+            let attempt = Utc::now();
+            let live = match host
+                .claim_tree(
+                    &t,
+                    attempt,
+                    marked.as_deref(),
+                    std::slice::from_ref(&agent),
+                    Duration::ZERO,
+                )
+                .await
+            {
+                Ok(live) => live,
+                Err(why) => {
+                    eprintln!("agent-fleet host: retire of {wt} skipped: {why}");
+                    return;
+                }
+            };
+            let done = match crate::spawn::retire_in(&host, &repo, &wt, &agent).await {
+                Ok(()) => !Path::new(&wt).exists(),
+                Err(e) => {
+                    host.retire_refused(&agent, &repo, issue, &wt, &e).await;
+                    false
+                }
+            };
+            host.end_retire(&t, attempt, done).await;
+            drop(live);
         });
     }
 
