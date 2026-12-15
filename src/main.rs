@@ -425,7 +425,8 @@ enum Cmd {
     /// Close a spawned agent and retire its worktree, locked: real uncommitted changes stop the
     /// retire and are shown to you and the agent's lead until `--decide` says delete, keep, or
     /// stash (a patch first). fleet.toml's `retire` hook removes the tree, else `git worktree remove`
-    /// (ignored files such as `target/` go with it). Run it on any host: from another host it asks the agent's host (through the hub) to run it there.
+    /// (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host
+    /// through the hub, so the request and the host's result are in the log.
     /// `--worktree <path>` instead retires a linked worktree by path, on this host — one a spawn's
     /// record or the marker spawn left in its git dir proves the fleet made. A live pane the hub
     /// has no agent for must be closed by hand first. A domain-lead or root-coordinator is a
@@ -434,7 +435,7 @@ enum Cmd {
         /// The agent: a name or full id with a spawn record.
         #[arg(required_unless_present = "worktree", conflicts_with = "worktree")]
         agent: Option<String>,
-        /// A worktree to retire by path instead — an agent name needs a record to follow.
+        /// A worktree to retire by path instead, locally and with no agent lifecycle record.
         /// The tree still has to prove the fleet made it: a spawn's record, or the marker a
         /// spawn left in its git admin dir.
         #[arg(long)]
@@ -4071,153 +4072,76 @@ async fn main() -> Result<()> {
             let agent = agent.as_ref().expect("clap requires one of them");
             let state = ctx.state().await?;
             let host = ctx.host_name();
-            let Some(sp) = spawn::find_spawn(&state, agent).cloned() else {
-                // The record aged out (#390): an up agent here whose first cwd is a tree the
-                // fleet made for it still retires by name.
-                let Some(u) =
-                    retire::unrecorded(&state, agent, &host).map_err(anyhow::Error::msg)?
-                else {
-                    bail!(
-                        "{agent} has no spawn record and no tree the fleet made for it can be shown here; `agent-fleet retire --worktree <path>` retires a tree by path"
-                    );
-                };
-                let sock = std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from);
-                let done = retire::run_unrecorded(
-                    &u,
-                    &retire::PathArgs {
-                        state: &state,
-                        wt: &u.tree,
-                        host: &host,
-                        decide: *decide,
-                        machine: spawn::machine_dir(&ctx.cli.instance),
-                        data_dir: &ctx.paths.dir,
-                    },
-                    sock.as_deref(),
-                )
-                .await;
-                if done.ok {
-                    println!("{}", done.text);
-                } else {
-                    eprintln!("{}", done.text);
-                    std::process::exit(1);
-                }
-                return Ok(());
-            };
-            // A domain-lead or root-coordinator is a standing lead: its retire is fleet
-            // business, never a silent local close. It always goes through the hub, even on the
-            // agent's own host, so the log carries the refused `retire.result` or the request's
-            // `replace_lead` reason — only the host may write a retire's result.
+            // Every retire by agent name goes through the hub, also of an agent on this host:
+            // the request's fold pins the life it is about, and only the agent's host may write
+            // the result that releases its tasks and keeps.
+            let sweeps_before: std::collections::HashSet<String> =
+                state.sweeps.keys().cloned().collect();
+            let (project, req) = retire::request(
+                &state,
+                agent,
+                &host,
+                *decide,
+                replace_lead.as_deref(),
+                &ctx.cli.project,
+            )?;
+            let target_agent = req.agent.clone();
+            let target_host = req.host.clone();
             let standing = matches!(
-                state.roles.get(&sp.request.agent).map(|r| r.level),
+                state.roles.get(&target_agent).map(|r| r.level),
                 Some(event::Level::DomainLead | event::Level::RootCoordinator)
             );
-            // The agent's host runs the retire: its herdr socket closes the pane, its checkout
-            // and hook retire the tree. From any other host the request goes through the hub.
-            if sp.request.host != host || standing {
-                // A short name is reused across hosts: never retire a remote agent by a name that
-                // also names another one.
-                let mut same: Vec<&str> = state
-                    .spawns
-                    .values()
-                    .filter(|o| spawn::short(&o.request.agent) == agent.as_str())
-                    .map(|o| o.request.agent.as_str())
-                    .collect();
-                same.sort();
-                same.dedup();
-                if same.len() > 1 {
-                    bail!(
-                        "{agent} names {} agents ({}): use the full id",
-                        same.len(),
-                        same.join(", ")
-                    );
-                }
-                let body = Known::RetireRequested(event::RetireRequested {
-                    agent: sp.request.agent.clone(),
-                    host: sp.request.host.clone(),
-                    decide: decide.map(|d| d.to_string()),
-                    rule: None,
-                    replace_lead: replace_lead.clone(),
-                });
-                if standing && replace_lead.is_none() {
-                    // The answer is the standing-lead refusal, and the host's `retire.result`
-                    // is the logged refusal: don't hold the operator on a host that may be
-                    // down. Best-effort — the refusal stands whether the write lands or not.
-                    if let Err(e) = ctx
-                        .write(Envelope::new(ctx.me().await?, &sp.project, body))
-                        .await
-                    {
-                        eprintln!("the refusal was not logged: {e:#}");
-                    }
-                    eprintln!("standing lead; leads are not retired");
-                    std::process::exit(1);
-                }
-                let id = ctx
-                    .write(Envelope::new(ctx.me().await?, &sp.project, body))
-                    .await?;
-                eprintln!(
-                    "{agent} runs on {}: asked its host to retire it",
-                    sp.request.host
-                );
-                let done = retire::wait_result(&ctx.client()?, &id).await?;
-                if done.ok {
-                    println!("{}", done.text);
-                } else {
-                    eprintln!("{}", done.text);
-                    std::process::exit(1);
-                }
-                return Ok(());
-            }
-            let here = retire::Here {
-                state: &state,
-                sp: &sp,
-                host: &host,
-                decide: *decide,
-                replace_lead: replace_lead.as_deref(),
-                machine: spawn::machine_dir(&ctx.cli.instance),
-                cwd_checkout: git_toplevel().ok().map(PathBuf::from),
-                data_dir: &ctx.paths.dir,
-                sock: std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),
-                recheck: None,
-            };
-            let done = retire::run_here(&here).await;
-            let (agent, repo) = (&sp.request.agent, &sp.request.repo);
-            let sweeps = retire::sweep_requests(&state, agent, repo, &host, now, done.outcome);
-            let mut asked = Vec::new();
-            // The retire is done: no identity to write with must not lose its line.
-            let me = if sweeps.is_empty() {
-                None
-            } else {
-                ctx.me()
-                    .await
-                    .inspect_err(|e| {
-                        eprintln!("no other host was asked to take {agent}'s trees: {e:#}")
-                    })
-                    .ok()
-            };
-            for r in sweeps.into_iter().filter(|_| me.is_some()) {
-                let there = r.host.clone();
-                let actor = me.clone().expect("filtered");
-                match ctx
-                    .write(Envelope::new(actor, &sp.project, Known::TreesRequested(r)))
+            let body = Known::RetireRequested(req);
+            if standing && replace_lead.is_none() {
+                // The answer is the standing-lead refusal, and the host's `retire.result`
+                // is the logged refusal: don't hold the operator on a host that may be
+                // down. Best-effort — the refusal stands whether the write lands or not.
+                if let Err(e) = ctx
+                    .write(Envelope::new(ctx.me().await?, &project, body))
                     .await
                 {
-                    Ok(id) => asked.push((there, id)),
-                    Err(e) => eprintln!("{there} was not asked to take {agent}'s trees: {e:#}"),
+                    eprintln!("the refusal was not logged: {e:#}");
                 }
+                eprintln!("standing lead; leads are not retired");
+                std::process::exit(1);
             }
-            if let Some(body) = done.blocked
-                && let Err(e) = ctx
-                    .write(Envelope::new(
-                        ctx.me().await?,
-                        &ctx.cli.project,
-                        Known::MsgSent(body),
-                    ))
-                    .await
+            if let Some(why) =
+                retire::unheard(&state, &target_agent, &target_host, chrono::Utc::now())
             {
-                eprintln!("the lead was not told: {e:#}");
+                bail!("{agent}: {why}");
             }
+            let e = Envelope::new(ctx.me().await?, &project, body);
+            let (ty, id) = (e.body.type_name(), e.id.clone());
+            // The hub's append order is the life-pinning order: a spooled request the host has
+            // not seen is not a retire this command can wait on, so it is sent or refused here.
+            ctx.client()?.write_unspooled(&e).await.with_context(|| {
+                format!("{ty} {id}: if the hub did take it, {target_host} still runs it")
+            })?;
+            println!("{ty} {id}");
+            eprintln!("{agent}: asked host {target_host} to retire it");
+            let done = retire::wait_result(&ctx.client()?, &id).await?;
             if done.ok {
                 println!("{}", done.text);
+                // The host asks the other hosts before it answers. The requests new since this
+                // command's first state read are its own; no clock comparison across hosts is
+                // needed.
+                let asked = ctx
+                    .client()?
+                    .state()
+                    .await
+                    .inspect_err(|e| {
+                        eprintln!("the other hosts' answers about their trees are unknown: {e:#}")
+                    })
+                    .map(|s| {
+                        s.sweeps
+                            .iter()
+                            .filter(|(id, w)| {
+                                !sweeps_before.contains(*id) && w.request.agent == target_agent
+                            })
+                            .map(|(id, w)| (w.request.host.clone(), id.clone()))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
                 for line in retire::wait_sweeps(&ctx.client()?, &asked).await {
                     println!("{line}");
                 }

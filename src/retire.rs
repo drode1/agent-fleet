@@ -11,6 +11,8 @@
 
 use anyhow::{Context, Result, bail};
 use rustix::fs::{FlockOperation, flock};
+use serde::{Deserialize, Serialize};
+use std::io::Write as _;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1847,6 +1849,89 @@ pub fn unrecorded(
     }))
 }
 
+/// The `retire.requested` `agent-fleet retire <name>` writes. Every retire by agent name goes
+/// through the hub, also on the agent's own host: the hub's fold pins the life the request is
+/// about, and only that host may answer it. `fallback_project` is the CLI's project for an
+/// unrecorded agent, whose spawn record (and its project) is gone.
+pub fn request(
+    state: &crate::state::State,
+    name: &str,
+    here: &str,
+    decide: Option<Decide>,
+    replace_lead: Option<&str>,
+    fallback_project: &str,
+) -> Result<(String, crate::event::RetireRequested)> {
+    let decide = decide.map(|d| d.to_string());
+    let replace_lead = replace_lead.map(str::to_string);
+    if let Some(sp) = crate::spawn::find_spawn(state, name) {
+        // A short name is reused across hosts: never retire an agent by a name that also names
+        // another one.
+        let mut same: Vec<&str> = state
+            .spawns
+            .values()
+            .filter(|o| crate::spawn::short(&o.request.agent) == name)
+            .map(|o| o.request.agent.as_str())
+            .collect();
+        same.sort();
+        same.dedup();
+        if same.len() > 1 {
+            bail!(
+                "{name} names {} agents ({}): use the full id",
+                same.len(),
+                same.join(", ")
+            );
+        }
+        return Ok((
+            sp.project.clone(),
+            crate::event::RetireRequested {
+                agent: sp.request.agent.clone(),
+                host: sp.request.host.clone(),
+                decide,
+                rule: None,
+                replace_lead,
+            },
+        ));
+    }
+    // The record aged out (#390): an up agent here whose first cwd is a tree the fleet made for
+    // it still retires by name. The host proves it again when it serves the request.
+    let Some(u) = unrecorded(state, name, here).map_err(anyhow::Error::msg)? else {
+        bail!(
+            "{name} has no spawn record and no tree the fleet made for it can be shown here; `agent-fleet retire --worktree <path>` retires a tree by path"
+        );
+    };
+    Ok((
+        fallback_project.to_string(),
+        crate::event::RetireRequested {
+            agent: u.agent,
+            host: here.to_string(),
+            decide,
+            rule: None,
+            replace_lead,
+        },
+    ))
+}
+
+/// Why `retire <name>` must not ask `host` now: only its host agent can answer, and it has sent
+/// no health lately. `agent` is the full id, which names the herdr session to restart it for.
+pub fn unheard(
+    state: &crate::state::State,
+    agent: &str,
+    host: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<String> {
+    if state
+        .hosts
+        .get(host)
+        .is_some_and(|h| now - h.ts <= chrono::Duration::minutes(3))
+    {
+        return None;
+    }
+    let session = agent.split('/').nth(1).unwrap_or("<session>");
+    Some(format!(
+        "no health from {host} in 3 min, so nothing was asked. Restart its host agent on {host} (its service, or `agent-fleet host --herdr-socket <socket> --session {session}`), then run this again"
+    ))
+}
+
 /// Whether the latest ok spawn of `agent` on `host` handed it `tree` from a predecessor, and no
 /// newer spawn handed it on to another. With the marker (which names the chain's first agent,
 /// whose record may be gone) this shows the fleet's own tree now belongs to `agent` (#507).
@@ -1872,9 +1957,19 @@ fn handed_to(state: &crate::state::State, agent: &str, host: &str, tree: &str) -
 
 /// `retire <name>` for an `Unrecorded` agent: the `--worktree` retire of its tree, with the
 /// agent's own claim on it allowed and its pane closed once the tree is read and found ready —
-/// a refusal leaves the agent up, as for a recorded spawn. A standing lead is always refused:
-/// its retire is fleet business, logged through the hub, and that route needs its record.
+/// a refusal leaves the agent up, as for a recorded spawn. A standing lead is always refused.
+#[cfg(test)]
 pub async fn run_unrecorded(u: &Unrecorded, h: &PathArgs<'_>, sock: Option<&Path>) -> Done {
+    run_unrecorded_rechecked(u, h, sock, None).await
+}
+
+/// `run_unrecorded` with the host's stale-request check once its locks are held.
+async fn run_unrecorded_rechecked(
+    u: &Unrecorded,
+    h: &PathArgs<'_>,
+    sock: Option<&Path>,
+    recheck: Option<Recheck<'_>>,
+) -> Done {
     if matches!(
         h.state.roles.get(&u.agent).map(|r| r.level),
         Some(crate::event::Level::DomainLead | crate::event::Level::RootCoordinator)
@@ -1884,7 +1979,7 @@ pub async fn run_unrecorded(u: &Unrecorded, h: &PathArgs<'_>, sock: Option<&Path
             "standing lead; leads are not retired (its spawn record aged out, so not by name even with --replace-lead)",
         );
     }
-    match try_path(h, Some((u, sock)), None).await {
+    match try_path(h, Some((u, sock)), recheck).await {
         Ok(d) => d,
         Err(e) => done(RetireOutcome::Refused, format!("{e:#}")),
     }
@@ -2397,7 +2492,10 @@ pub fn due(
                 // be running a retire it took just before the request expired.
                 && (now - r.since > crate::spawn::REQUEST_MAX_AGE * 2
                     || crate::spawn::find_spawn(state, &r.request.agent)
-                        .is_some_and(|sp| sp.request.session == session))
+                        .is_some_and(|sp| sp.request.session == session)
+                    // The record may have aged out: the full agent id still names its herdr
+                    // session (`agent:<host>/<session>/<name>`).
+                    || r.request.agent.split('/').nth(1) == Some(session))
                 && r.open()
                 && seen.insert((*id).clone())
         })
@@ -2405,25 +2503,193 @@ pub fn due(
         .collect()
 }
 
-/// What `serve` remembers between ticks: the requests it has taken up, and the answers the hub
-/// did not take.
-#[derive(Default)]
+/// The host's retire journal directory, under the instance data dir.
+const SPOOL_DIR: &str = "retire-spool";
+const SPOOL_MAX_AGE: chrono::Duration = chrono::Duration::hours(24);
+
+/// What is durable about one taken request. `running` (with the tree of an unrecorded agent,
+/// once known: a rerun can no longer find it after the pane closed) is replaced by `answer`
+/// before anything is published; a restart then sends the same events again instead of running
+/// the retire again. A file still `running` after a crash means no answer was completed, so the
+/// request is taken up again.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+enum SpoolEntry {
+    Running {
+        tree: Option<String>,
+    },
+    Answer {
+        id: String,
+        /// Not yet accepted: the follow-ups (the lead's BLOCKED, sweep requests), then the
+        /// `retire.result`.
+        send: Vec<Envelope<crate::event::Known>>,
+    },
+}
+
+fn spool_file(root: &Path, id: &str) -> PathBuf {
+    let safe: String = id
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => c,
+            _ => '_',
+        })
+        .collect();
+    root.join(SPOOL_DIR).join(format!("{safe}.json"))
+}
+
+fn read_spool(file: &Path) -> Result<SpoolEntry> {
+    Ok(serde_json::from_slice(&std::fs::read(file)?)?)
+}
+
+fn write_spool(root: &Path, id: &str, entry: &SpoolEntry) -> Result<()> {
+    let file = spool_file(root, id);
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = file.with_extension("tmp");
+    std::fs::File::create(&tmp)
+        .and_then(|mut f| {
+            f.write_all(&serde_json::to_vec(entry)?)?;
+            f.sync_all()
+        })
+        .with_context(|| format!("write {}", tmp.display()))?;
+    std::fs::rename(&tmp, &file).with_context(|| format!("replace {}", file.display()))?;
+    Ok(())
+}
+
+/// What `serve` remembers between ticks: the requests it has taken up, and the events the hub
+/// did not take. `dir` is the instance data dir whose retire spool survives a host restart.
 pub struct Served {
     seen: std::collections::HashSet<String>,
-    unsent: Vec<(String, Envelope<crate::event::Known>)>,
+    unsent: Vec<(String, Vec<Envelope<crate::event::Known>>)>,
+    dir: PathBuf,
+}
+
+impl Served {
+    /// Loads what a previous host process completed but could not send. Running entries are
+    /// deliberately not taken from here: their work may have stopped halfway, so the ordinary
+    /// request path runs them again.
+    pub fn load(data_dir: &Path) -> Self {
+        let mut unsent = Vec::new();
+        if let Ok(files) = std::fs::read_dir(data_dir.join(SPOOL_DIR)) {
+            for file in files.flatten().map(|f| f.path()) {
+                if file.extension().and_then(|x| x.to_str()) != Some("json") {
+                    continue;
+                }
+                match read_spool(&file) {
+                    Ok(SpoolEntry::Answer { id, send }) => unsent.push((id, send)),
+                    Ok(SpoolEntry::Running { .. }) => {}
+                    Err(e) => eprintln!(
+                        "agent-fleet host: retire spool {} is unreadable ({e:#}); ignored",
+                        file.display()
+                    ),
+                }
+            }
+        }
+        // Also taken: a request whose answer still waits must not run again while the hub
+        // refuses it, though the fold still holds it open.
+        Self {
+            seen: unsent.iter().map(|(id, _)| id.clone()).collect(),
+            unsent,
+            dir: data_dir.to_path_buf(),
+        }
+    }
+
+    /// `Some` when an earlier run of `id` stopped before its answer: the tree it had found.
+    fn interrupted(&self, id: &str) -> Option<Option<String>> {
+        match read_spool(&spool_file(&self.dir, id)) {
+            Ok(SpoolEntry::Running { tree }) => Some(tree),
+            _ => None,
+        }
+    }
+
+    fn write(&self, id: &str, entry: &SpoolEntry) -> Result<()> {
+        write_spool(&self.dir, id, entry)
+            .inspect_err(|e| eprintln!("agent-fleet host: retire {id}: could not journal: {e:#}"))
+    }
+
+    /// Journals `send`, publishes it in order, and keeps what the hub refused for the next
+    /// tick (and, journaled, for the next process). A journal write that failed is retried then.
+    async fn deliver(
+        &mut self,
+        host: &crate::host::Host,
+        id: String,
+        send: Vec<Envelope<crate::event::Known>>,
+    ) {
+        let entry = |send: &Vec<_>| SpoolEntry::Answer {
+            id: id.clone(),
+            send: send.clone(),
+        };
+        let _ = self.write(&id, &entry(&send));
+        let mut left = Vec::new();
+        for e in send {
+            if host.publish(e.clone()).await {
+                continue;
+            }
+            if chrono::Utc::now() - e.ts > SPOOL_MAX_AGE {
+                eprintln!(
+                    "agent-fleet host: retire {id}: giving up on {} after {} h refused",
+                    e.body.type_name(),
+                    SPOOL_MAX_AGE.num_hours()
+                );
+            } else {
+                left.push(e);
+            }
+        }
+        if left.is_empty() {
+            self.clear(&id);
+        } else {
+            let _ = self.write(&id, &entry(&left));
+            self.unsent.push((id, left));
+        }
+    }
+
+    /// Removes old `running` files whose request will not be taken up again.
+    fn prune(&self, state: &crate::state::State) {
+        let Ok(files) = std::fs::read_dir(self.dir.join(SPOOL_DIR)) else {
+            return;
+        };
+        for file in files.flatten().map(|f| f.path()) {
+            let id = file.file_stem().and_then(|x| x.to_str()).unwrap_or("");
+            let old = std::fs::metadata(&file)
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| {
+                    chrono::Utc::now() - chrono::DateTime::<chrono::Utc>::from(t) > SPOOL_MAX_AGE
+                });
+            if old
+                && !state.retires.get(id).is_some_and(|r| r.open())
+                && matches!(read_spool(&file), Ok(SpoolEntry::Running { .. }))
+            {
+                self.clear(id);
+            }
+        }
+    }
+
+    fn clear(&self, id: &str) {
+        let file = spool_file(&self.dir, id);
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!(
+                "agent-fleet host: retire {id}: could not remove {}: {e:#}",
+                file.display()
+            ),
+        }
+    }
 }
 
 /// The host's side: run each retire asked of this host and answer it. Runs on the spawn loop's
 /// tick, one at a time, so a retire never overlaps another on this host.
 pub async fn serve(host: &crate::host::Host, served: &mut Served) {
     let Ok(view) = host.view() else { return };
-    // An answer the hub did not take is sent again, never worked out again: the retire ran.
-    for (id, answer) in std::mem::take(&mut served.unsent) {
-        if view.state.retires.get(&id).is_some_and(|r| r.answerable())
-            && !host.publish(answer.clone()).await
-        {
-            served.unsent.push((id, answer));
+    served.prune(&view.state);
+    // What the hub did not take is sent again, never worked out again: the retire ran.
+    for (id, mut send) in std::mem::take(&mut served.unsent) {
+        // An answer to a request that no longer takes one is dropped; the follow-ups are not.
+        if !view.state.retires.get(&id).is_some_and(|r| r.answerable()) {
+            send.retain(|e| !matches!(e.body, crate::event::Known::RetireResult(_)));
         }
+        served.deliver(host, id, send).await;
     }
     let ids = due(
         &view.state,
@@ -2447,23 +2713,120 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
             served.seen.remove(&id);
             continue;
         };
-        let refusal = if expired(req, chrono::Utc::now()) {
+        // Nothing irreversible runs before the journal can say this host took the request:
+        // without even that local write it is refused rather than run untracked.
+        let interrupted = served.interrupted(&id);
+        let journaled = interrupted.clone().flatten();
+        let found = match crate::spawn::find_spawn(state, &req.request.agent) {
+            Some(_) => None,
+            None => unrecorded(state, &req.request.agent, &host.cfg.host)
+                .ok()
+                .flatten()
+                .map(|u| u.tree),
+        };
+        let tree = found.or_else(|| journaled.clone());
+        let unjournaled = served
+            .write(&id, &SpoolEntry::Running { tree: tree.clone() })
+            .err();
+        let refusal = if let Some(e) = unjournaled {
             Some(done(
-                RetireOutcome::Expired,
-                "not run: older than a retire request may be; ask again",
+                RetireOutcome::Refused,
+                format!("not run: this host cannot journal the retire ({e:#})"),
             ))
+        } else if expired(req, chrono::Utc::now()) {
+            let why = "older than a retire request may be; ask again";
+            let text = match interrupted {
+                None => format!("not run: {why}"),
+                Some(_) => {
+                    let next = tree
+                        .clone()
+                        .or_else(|| {
+                            crate::spawn::find_spawn(state, &req.request.agent)?
+                                .result()?
+                                .worktree
+                                .clone()
+                        })
+                        .filter(|t| Path::new(t).exists())
+                        .map(|t| {
+                            format!(
+                                ", or run `agent-fleet retire --worktree {t}` on {}",
+                                host.cfg.host
+                            )
+                        })
+                        .unwrap_or_default();
+                    format!(
+                        "a host restart interrupted it, so it may have run in part: {why}{next}"
+                    )
+                }
+            };
+            Some(done(RetireOutcome::Expired, text))
         } else {
             stale(state, req).map(|why| done(RetireOutcome::Refused, format!("not retired: {why}")))
         };
         let (done, project) = match crate::spawn::find_spawn(state, &req.request.agent) {
             _ if refusal.is_some() => (refusal.expect("checked"), req.project.clone()),
-            None => (
-                done(
-                    RetireOutcome::Refused,
-                    format!("{} has no spawn record", req.request.agent),
-                ),
-                req.project.clone(),
-            ),
+            None => {
+                let decide = req
+                    .request
+                    .decide
+                    .as_deref()
+                    .and_then(|d| d.parse::<Decide>().ok());
+                match unrecorded(state, &req.request.agent, &host.cfg.host) {
+                    Ok(Some(u)) => {
+                        let recheck = || match host.view() {
+                            Ok(v) => void(&v.state, &id),
+                            Err(e) => Some(format!("the fleet state cannot be read: {e:#}")),
+                        };
+                        let args = PathArgs {
+                            state,
+                            wt: &u.tree,
+                            host: &host.cfg.host,
+                            decide,
+                            machine: host.cfg.config_dir.clone(),
+                            data_dir: &host.cfg.data_dir,
+                        };
+                        (
+                            run_unrecorded_rechecked(
+                                &u,
+                                &args,
+                                Some(&host.cfg.herdr_socket),
+                                Some(&recheck),
+                            )
+                            .await,
+                            req.project.clone(),
+                        )
+                    }
+                    Ok(None) if journaled.is_some() => {
+                        let tree = journaled.expect("checked");
+                        let done = if Path::new(&tree).exists() {
+                            done(
+                                RetireOutcome::Refused,
+                                format!(
+                                    "a host restart interrupted this retire after its pane closed: run `agent-fleet retire --worktree {tree}` on {}",
+                                    host.cfg.host
+                                ),
+                            )
+                        } else {
+                            done(
+                                RetireOutcome::Gone,
+                                format!("{tree} was retired before a host restart"),
+                            )
+                        };
+                        (done, req.project.clone())
+                    }
+                    Ok(None) => (
+                        done(
+                            RetireOutcome::Refused,
+                            format!("{} has no spawn record", req.request.agent),
+                        ),
+                        req.project.clone(),
+                    ),
+                    Err(why) => (
+                        done(RetireOutcome::Refused, format!("not retired: {why}")),
+                        req.project.clone(),
+                    ),
+                }
+            }
             Some(sp) => {
                 let decide = req
                     .request
@@ -2494,33 +2857,33 @@ pub async fn serve(host: &crate::host::Host, served: &mut Served) {
                 (run_here(&here).await, req.project.clone())
             }
         };
+        let mut send = Vec::new();
         if let Some(body) = done.blocked {
-            host.publish(Envelope::new(
+            send.push(Envelope::new(
                 host.actor(),
                 &project,
                 crate::event::Known::MsgSent(body),
-            ))
-            .await;
+            ));
         }
-        for r in sweep_requests(
-            state,
-            &req.request.agent,
-            &crate::spawn::find_spawn(state, &req.request.agent)
-                .map(|sp| sp.request.repo.clone())
-                .unwrap_or_default(),
-            &host.cfg.host,
-            chrono::Utc::now(),
-            done.outcome,
-        ) {
-            host.publish(host.presence(crate::event::Known::TreesRequested(r)))
-                .await;
+        // Without a spawn record there is no repository to look for on other hosts.
+        if let Some(sp) = crate::spawn::find_spawn(state, &req.request.agent) {
+            for r in sweep_requests(
+                state,
+                &req.request.agent,
+                &sp.request.repo,
+                &host.cfg.host,
+                chrono::Utc::now(),
+                done.outcome,
+            ) {
+                send.push(host.presence(crate::event::Known::TreesRequested(r)));
+            }
         }
         let answer = RetireResult::new(req.request.agent.clone(), done.outcome, done.text);
-        let answer = host.presence(crate::event::Known::RetireResult(answer));
-        let answer = answer.re(&id);
-        if !host.publish(answer.clone()).await {
-            served.unsent.push((id, answer));
-        }
+        send.push(
+            host.presence(crate::event::Known::RetireResult(answer))
+                .re(&id),
+        );
+        served.deliver(host, id, send).await;
     }
 }
 
@@ -3262,7 +3625,7 @@ profile = "p"
                 let again = crate::event::Known::SpawnRequested(Box::new(sp.request.clone()));
                 wrote(&store, again, 0);
             }
-            serve(&host, &mut Served::default()).await;
+            serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
             let view = host.view().unwrap();
             let closed = view.state.retires[&id].closed();
             assert_eq!(closed.map(|c| c.0), Some(want), "{closed:?}");
@@ -3290,7 +3653,7 @@ profile = "p"
             wrote_spawn(&store, &sp);
             wrote_peer(&store);
             wrote(&store, asked(decide), 1);
-            serve(&host, &mut Served::default()).await;
+            serve(&host, &mut Served::load(f.co.parent().unwrap())).await;
             let view = host.view().unwrap();
             let hosts: Vec<_> = view
                 .state
@@ -3302,14 +3665,19 @@ profile = "p"
         }
     }
 
-    /// A hub that refuses the first write and accepts every later one.
     async fn hub_refusing_once() -> String {
+        hub_refusing(1).await
+    }
+
+    /// A hub that refuses the first `n` writes and accepts every later one.
+    async fn hub_refusing(mut n: u32) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(async move {
-            let mut status = "400 Bad Request";
             while let Ok((mut c, _)) = l.accept().await {
+                let status = if n > 0 { "400 Bad Request" } else { "200 OK" };
+                n = n.saturating_sub(1);
                 let mut req = Vec::new();
                 let mut buf = [0; 4096];
                 // A retire answer fits one request: read until its JSON body closes.
@@ -3325,16 +3693,16 @@ profile = "p"
                     body.len()
                 );
                 let _ = c.write_all(res.as_bytes()).await;
-                status = "200 OK";
             }
         });
         url
     }
 
     #[tokio::test]
-    async fn an_answer_the_hub_refused_is_sent_again_without_running_again() {
+    async fn an_answer_the_hub_refused_survives_a_host_restart_without_running_again() {
         let f = fx();
-        let (sock, calls) = herdr(f.co.parent().unwrap());
+        let data = f.co.parent().unwrap().to_path_buf();
+        let (sock, calls) = herdr(&data);
         let (host, store) = serving_host_of(&f, sock, hub_refusing_once().await);
         let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
         wrote_spawn(&store, &sp);
@@ -3345,14 +3713,310 @@ profile = "p"
         wrote(&store, crate::event::Known::AgentUp(up), 2);
         let id = wrote(&store, asked(None), 1);
         sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
-        let mut served = Served::default();
-        serve(&host, &mut served).await;
+        serve(&host, &mut Served::load(&data)).await;
         assert!(host.view().unwrap().state.retires[&id].open());
-        serve(&host, &mut served).await;
+        let journal = data.join(SPOOL_DIR).join(format!("{id}.json"));
+        let journaled: SpoolEntry =
+            serde_json::from_slice(&std::fs::read(&journal).unwrap()).unwrap();
+        let SpoolEntry::Answer { send, .. } = journaled else {
+            panic!("the completed answer is journaled before its publish is tried");
+        };
+        // A new host process has none of the first one's memory: the spooled answer is what
+        // keeps the retire from running a second time.
+        serve(&host, &mut Served::load(&data)).await;
         let view = host.view().unwrap();
         let closed = view.state.retires[&id].closed().map(|c| c.0);
         assert_eq!(closed, Some(RetireOutcome::Gone));
+        let results: Vec<_> = store
+            .all()
+            .unwrap()
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.body,
+                    crate::event::Body::Known(crate::event::Known::RetireResult(_))
+                )
+            })
+            .map(|e| e.id)
+            .collect();
+        let answer = &send.last().unwrap().id;
+        assert_eq!(
+            results,
+            std::slice::from_ref(answer),
+            "the same answer, not a second run's"
+        );
         assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+    }
+
+    #[tokio::test]
+    async fn a_restart_with_the_hub_still_down_keeps_the_journaled_answer() {
+        let f = fx();
+        let data = f.co.parent().unwrap().to_path_buf();
+        let (sock, calls) = herdr(&data);
+        let (host, store) = serving_host_of(&f, sock, hub_refusing(100).await);
+        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+        wrote_spawn(&store, &sp);
+        let id = wrote(&store, asked(None), 1);
+        sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
+        let journal = data.join(SPOOL_DIR).join(format!("{id}.json"));
+        serve(&host, &mut Served::load(&data)).await;
+        let first = std::fs::read(&journal).unwrap();
+        serve(&host, &mut Served::load(&data)).await;
+        assert_eq!(std::fs::read(&journal).unwrap(), first, "ran again");
+        assert!(calls.lock().unwrap().len() <= 1);
+    }
+
+    #[tokio::test]
+    async fn a_running_journal_is_retaken_after_a_crash_before_the_answer() {
+        let f = fx();
+        configure(&f);
+        let data = f.co.parent().unwrap().to_path_buf();
+        let (sock, calls) = herdr(&data);
+        let (host, store) = serving_host(&f, sock);
+        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+        wrote_spawn(&store, &sp);
+        let up = crate::event::AgentUp {
+            agent: "agent:h/s/t-1".into(),
+            host: "h".into(),
+            kind: None,
+            state: crate::event::AgentState::Idle,
+            pane: Some("p1".into()),
+        };
+        wrote(&store, crate::event::Known::AgentUp(up), 2);
+        let id = wrote(&store, asked(None), 1);
+        write_spool(&data, &id, &SpoolEntry::Running { tree: None }).unwrap();
+        serve(&host, &mut Served::load(&data)).await;
+        let view = host.view().unwrap();
+        let closed = view.state.retires[&id].closed().map(|c| c.0);
+        assert_eq!(
+            closed,
+            Some(RetireOutcome::Retired),
+            "{:?}",
+            view.state.retires[&id]
+        );
+        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+    }
+
+    #[tokio::test]
+    async fn an_unrecorded_retire_interrupted_after_its_pane_closed_is_still_answered() {
+        for (removed, want) in [(true, RetireOutcome::Gone), (false, RetireOutcome::Refused)] {
+            let f = fx();
+            let data = f.co.parent().unwrap().to_path_buf();
+            let (sock, _) = herdr(&data);
+            let (host, store) = serving_host(&f, sock);
+            let id = wrote(&store, asked(None), 1);
+            let tree = Some(f.wt().to_string());
+            write_spool(&data, &id, &SpoolEntry::Running { tree }).unwrap();
+            if removed {
+                sh(&f.co, &["worktree", "remove", "--force", f.wt()]);
+            }
+            serve(&host, &mut Served::load(&data)).await;
+            let view = host.view().unwrap();
+            let closed = view.state.retires[&id].closed().unwrap();
+            assert_eq!(closed.0, want);
+            assert!(closed.1.contains(f.wt()), "{}", closed.1);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_expired_interrupted_retire_names_the_worktree_command() {
+        let f = fx();
+        let data = f.co.parent().unwrap().to_path_buf();
+        let (sock, _) = herdr(&data);
+        let (host, store) = serving_host(&f, sock);
+        let id = wrote(&store, asked(None), 20);
+        let tree = Some(f.wt().to_string());
+        write_spool(&data, &id, &SpoolEntry::Running { tree }).unwrap();
+        serve(&host, &mut Served::load(&data)).await;
+        let view = host.view().unwrap();
+        let closed = view.state.retires[&id].closed().unwrap();
+        assert_eq!(closed.0, RetireOutcome::Expired);
+        let want = format!("agent-fleet retire --worktree {}", f.wt());
+        assert!(closed.1.contains(&want), "{}", closed.1);
+    }
+
+    #[tokio::test]
+    async fn the_spool_drops_what_is_too_old_to_matter() {
+        let f = fx();
+        let data = f.co.parent().unwrap().to_path_buf();
+        let (sock, _) = herdr(&data);
+        let (host, _) = serving_host_of(&f, sock, hub_refusing(100).await);
+        let old = chrono::Utc::now() - SPOOL_MAX_AGE - chrono::Duration::hours(1);
+        let running = |id: &str| write_spool(&data, id, &SpoolEntry::Running { tree: None });
+        running("stale").unwrap();
+        running("fresh").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(spool_file(&data, "stale"))
+            .unwrap()
+            .set_modified(old.into())
+            .unwrap();
+        let mut follow = host.presence(crate::event::Known::TreesRequested(
+            crate::event::TreesRequested {
+                agent: "agent:h/s/t-1".into(),
+                host: "h2".into(),
+                repo: "o/r".into(),
+            },
+        ));
+        follow.ts = old;
+        let entry = SpoolEntry::Answer {
+            id: "refused".into(),
+            send: vec![follow],
+        };
+        write_spool(&data, "refused", &entry).unwrap();
+        serve(&host, &mut Served::load(&data)).await;
+        assert!(!spool_file(&data, "stale").exists());
+        assert!(spool_file(&data, "fresh").exists());
+        assert!(!spool_file(&data, "refused").exists());
+    }
+
+    #[tokio::test]
+    async fn a_restart_sends_the_journaled_follow_ups_too() {
+        let f = fx();
+        let data = f.co.parent().unwrap().to_path_buf();
+        let (sock, _) = herdr(&data);
+        let (host, store) = serving_host(&f, sock);
+        let id = wrote(&store, asked(None), 1);
+        let sweep = host.presence(crate::event::Known::TreesRequested(
+            crate::event::TreesRequested {
+                agent: "agent:h/s/t-1".into(),
+                host: "h2".into(),
+                repo: "o/r".into(),
+            },
+        ));
+        let answer = RetireResult::new("agent:h/s/t-1".into(), RetireOutcome::Gone, "gone".into());
+        let answer = host
+            .presence(crate::event::Known::RetireResult(answer))
+            .re(&id);
+        let entry = SpoolEntry::Answer {
+            id: id.clone(),
+            send: vec![sweep, answer],
+        };
+        write_spool(&data, &id, &entry).unwrap();
+        serve(&host, &mut Served::load(&data)).await;
+        let view = host.view().unwrap();
+        assert_eq!(view.state.sweeps.len(), 1);
+        assert_eq!(
+            view.state.retires[&id].closed().unwrap().0,
+            RetireOutcome::Gone
+        );
+        assert!(!spool_file(&data, &id).exists());
+    }
+
+    #[tokio::test]
+    async fn a_host_that_cannot_journal_refuses_the_retire_and_runs_nothing() {
+        let f = fx();
+        let data = f.co.parent().unwrap().to_path_buf();
+        std::fs::write(data.join(SPOOL_DIR), "not a directory").unwrap();
+        let (sock, calls) = herdr(&data);
+        let (host, store) = serving_host(&f, sock);
+        let (_, sp) = spawned_in(&f, "agent:h/s/t-1");
+        wrote_spawn(&store, &sp);
+        let id = wrote(&store, asked(None), 1);
+        serve(&host, &mut Served::load(&data)).await;
+        let view = host.view().unwrap();
+        let closed = view.state.retires[&id].closed().unwrap();
+        assert_eq!(closed.0, RetireOutcome::Refused);
+        assert!(closed.1.contains("cannot journal"), "{}", closed.1);
+        assert!(calls.lock().unwrap().is_empty());
+        assert!(f.wt.exists());
+    }
+
+    #[test]
+    fn a_local_recorded_retire_is_a_host_request_not_a_local_run() {
+        let f = fx();
+        let (s, _) = spawned_in(&f, "agent:h/s/t-1");
+        let (project, req) = request(&s, "t-1", "h", None, None, "fallback").unwrap();
+        assert_eq!(project, "p");
+        assert_eq!(req.agent, "agent:h/s/t-1");
+        assert_eq!(req.host, "h");
+    }
+
+    #[test]
+    fn an_unrecorded_local_retire_is_a_host_request_too() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        f.mark(id);
+        let s = up_in(id, f.wt());
+        let (project, req) = request(&s, "t-1", "h", None, None, "fallback").unwrap();
+        assert_eq!(project, "fallback");
+        assert_eq!(req.agent, id);
+        assert_eq!(req.host, "h");
+    }
+
+    #[test]
+    fn an_unrecorded_agent_in_this_session_is_due_now() {
+        let now = chrono::Utc::now();
+        let mut s = crate::state::State::default();
+        let r = Retire::requested(
+            crate::event::RetireRequested {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                decide: None,
+                rule: None,
+                replace_lead: None,
+            },
+            "agent:h/s/me".into(),
+            "p".into(),
+            now,
+            None,
+        );
+        s.retires.insert("r".into(), r);
+        assert_eq!(due(&s, "h", "s", &mut Default::default(), now), ["r"]);
+        assert!(due(&s, "h", "other", &mut Default::default(), now).is_empty());
+    }
+
+    #[tokio::test]
+    async fn serve_runs_an_unrecorded_retire_and_answers_it() {
+        let f = fx();
+        let id = "agent:h/s/t-1";
+        f.mark(id);
+        let data = f.co.parent().unwrap().to_path_buf();
+        let (sock, calls) = herdr(&data);
+        let (host, store) = serving_host(&f, sock);
+        let actor = crate::event::Actor {
+            kind: crate::event::ActorKind::Host,
+            id: "host:h".into(),
+        };
+        let up = Envelope::new(
+            actor.clone(),
+            "s",
+            crate::event::Known::AgentUp(crate::event::AgentUp {
+                agent: id.into(),
+                host: "h".into(),
+                kind: None,
+                state: crate::event::AgentState::Idle,
+                pane: Some("p1".into()),
+            }),
+        )
+        .into_event();
+        store.append(&up).unwrap();
+        let usage = Envelope::new(
+            actor,
+            "s",
+            crate::event::Known::AgentUsage(crate::event::AgentUsage {
+                agent: id.into(),
+                session: None,
+                rss_kb: None,
+                cpu_pct: None,
+                procs: None,
+                cwd: Some(f.wt().into()),
+            }),
+        )
+        .into_event();
+        store.append(&usage).unwrap();
+        wrote_peer(&store);
+        let rid = wrote(&store, asked(None), 1);
+        serve(&host, &mut Served::load(&data)).await;
+        assert!(
+            host.view().unwrap().state.sweeps.is_empty(),
+            "no repo to sweep"
+        );
+        let view = host.view().unwrap();
+        let closed = view.state.retires[&rid].closed().map(|c| c.0);
+        assert_eq!(closed, Some(RetireOutcome::Retired));
+        assert_eq!(*calls.lock().unwrap(), ["pane.close"]);
+        assert!(!f.wt.exists());
     }
 
     #[tokio::test]
@@ -3365,7 +4029,7 @@ profile = "p"
         wrote_spawn(&store, &sp);
         let id = wrote(&store, asked(None), 1);
         let held = locks(&f.co, &f.wt, WAIT).await.unwrap();
-        let mut served = Served::default();
+        let mut served = Served::load(f.co.parent().unwrap());
         tokio::join!(serve(&host, &mut served), async {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let again = crate::event::Known::SpawnRequested(Box::new(sp.request.clone()));

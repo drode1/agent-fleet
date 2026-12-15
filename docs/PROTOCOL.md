@@ -207,10 +207,17 @@ asked: a newer life, or for `idle.auto_retire` new work since, is refused by the
 answer releases nothing of a newer life. The host answers a request older than 15 min `expired`; a session that does not run the agent does so only after 30 min. If the retire ran all the same, its `retired`, `stashed` or `gone` replaces that `expired` and releases as above. This release is part of the
 fold, not a synthetic event appended behind anyone's back. A domain-lead or root-coordinator is a
 standing lead: `agent-fleet retire` refuses one (`standing lead; leads are not retired`) wherever
-the command runs, unless `--replace-lead <reason>` says why the lead is being replaced. A standing
-lead's retire always goes through the hub, even on the agent's own host, because only the host may
-write a retire's result: the refused `retire.result` is the logged refusal, and the request carries
-the replacement's reason as `replace_lead`.
+the command runs, unless `--replace-lead <reason>` says why the lead is being replaced. Every retire
+by agent name goes through the hub, even on the agent's own host: the hub's append order is the
+order whose fold pins the agent's life, and only the host may write a retire's result. For a
+standing lead the refused `retire.result` is the logged refusal, and the request carries the
+replacement's reason as `replace_lead`. The host journals a taken request before running it and
+the exact answer and its follow-up events before publishing them (`retire-spool` in the instance
+data dir): after a restart it sends them again rather than run the retire again, while a crash
+before the answer was complete takes the request up again. The CLI asks nothing of a host that
+has sent no health for 3 min and says to restart it. The journal gives up after 24 h on an event
+the hub keeps refusing and on an unfinished entry whose request is closed. A host that cannot write that journal
+refuses the request.
 
 `agent-fleet task rm --orphaned` is the coded backlog sweep for logs written before that rule:
 for every open task whose owner is gone, and every ownerless open task past `submitted`, it
@@ -997,9 +1004,10 @@ spawn in flight claims still refuse, and so does any tree the fleet cannot prove
 spawn record names it and the spawn's marker is not in its git admin dir); a pane the hub has
 no agent for must be closed by hand first.
 `agent-fleet retire <name>` for an up agent on this host whose spawn record aged out (or no
-longer proves the tree it was made: `no worktree to retire`) falls back to the worktree its first
-cwd is in, when that is a linked worktree whose spawn marker names this agent, or one that the
-agent's latest ok spawn received by handoff and no later spawn took on: the tree is read
+longer proves the tree it was made: `no worktree to retire`) asks the host as every retire by name
+does; the host falls back to the worktree its first cwd is in, when that is a linked worktree whose
+spawn marker names this agent, or one that the agent's latest ok spawn received by handoff and no
+later spawn took on: the tree is read
 under the same locks and refusals (the agent's own claim on it aside), then the agent's pane
 closes and the tree retires; a refusal leaves the pane up and, for a request a host runs, sends
 the lead the BLOCKED. A short name that names two up agents here wants the full id. A standing
