@@ -20,15 +20,15 @@ pub fn encode(path: &str) -> String {
         .collect()
 }
 
-/// The claude config dir the agent ran with: `CLAUDE_CONFIG_DIR` from the pane's environment
-/// unless the profile unsets it, else the default `~/.claude`.
+/// The claude config dir the agent ran with: the profile's own `env`, else the inherited
+/// `CLAUDE_CONFIG_DIR` unless the profile unsets it, else the default `~/.claude`.
 pub fn config_dir(
     unset_env: &[String],
+    profile_env: &std::collections::BTreeMap<String, String>,
     home: &Path,
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> PathBuf {
-    env("CLAUDE_CONFIG_DIR")
-        .filter(|v| !v.is_empty() && !unset_env.iter().any(|u| u == "CLAUDE_CONFIG_DIR"))
+    crate::spawn::profile_env_value(profile_env, unset_env, home, "CLAUDE_CONFIG_DIR", env)
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".claude"))
 }
@@ -137,7 +137,7 @@ pub fn for_agent(
     }
     let name = encode(&crate::scan::real(wt));
     vec![
-        config_dir(&prof.unset_env, home, env)
+        config_dir(&prof.unset_env, &prof.env, home, env)
             .join("projects")
             .join(&name),
         scratch.join(&name),
@@ -189,7 +189,7 @@ pub fn project_dirs<'a>(
             continue;
         };
         for p in cfg.profiles.values().filter(|p| p.kind == "claude") {
-            dirs.insert(config_dir(&p.unset_env, home, &env));
+            dirs.insert(config_dir(&p.unset_env, &p.env, home, &env));
         }
     }
     dirs.into_iter().map(|d| d.join("projects")).collect()
@@ -310,28 +310,11 @@ profile = "sonnet"
         let wt = canon(&t.path().join("w")).to_string_lossy().into_owned();
         for c in [&keep, &del] {
             // None and a codex-profile agent have no claude leftovers to take.
-            assert!(
-                for_agent(c, None, &wt, t.path(), t.path(), |v| {
-                    std::env::var_os(v)
-                })
-                .is_empty()
-            );
-            assert!(
-                for_agent(c, Some("x"), &wt, t.path(), t.path(), |v| {
-                    std::env::var_os(v)
-                })
-                .is_empty()
-            );
+            assert!(for_agent(c, None, &wt, t.path(), t.path(), |_| None).is_empty());
+            assert!(for_agent(c, Some("x"), &wt, t.path(), t.path(), |_| None).is_empty());
         }
-        assert!(
-            for_agent(&keep, Some("sonnet"), &wt, t.path(), t.path(), |v| {
-                std::env::var_os(v)
-            })
-            .is_empty()
-        );
-        let got = for_agent(&del, Some("sonnet"), &wt, t.path(), t.path(), |v| {
-            std::env::var_os(v)
-        });
+        assert!(for_agent(&keep, Some("sonnet"), &wt, t.path(), t.path(), |_| None).is_empty());
+        let got = for_agent(&del, Some("sonnet"), &wt, t.path(), t.path(), |_| None);
         let name = encode(&wt);
         assert_eq!(
             got,
@@ -357,18 +340,29 @@ profile = "sonnet"
     }
 
     #[test]
-    fn the_config_dir_is_the_env_unless_the_profile_unsets_it() {
+    fn the_config_dir_is_the_profile_env_then_the_inherited_env_unless_unset() {
         let home = Path::new("/home/x");
         let env = |v: &str| (v == "CLAUDE_CONFIG_DIR").then(|| "/cc".into());
-        assert_eq!(config_dir(&[], home, env), PathBuf::from("/cc"));
+        assert_eq!(
+            config_dir(&[], &Default::default(), home, env),
+            PathBuf::from("/cc")
+        );
         let unset = vec!["CLAUDE_CONFIG_DIR".to_string()];
         assert_eq!(
-            config_dir(&unset, home, env),
+            config_dir(&unset, &Default::default(), home, env),
             PathBuf::from("/home/x/.claude")
         );
         assert_eq!(
-            config_dir(&[], home, |_| None),
+            config_dir(&[], &Default::default(), home, |_| None),
             PathBuf::from("/home/x/.claude")
+        );
+        let profile = [("CLAUDE_CONFIG_DIR".to_string(), "~/claude-work".to_string())]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            config_dir(&[], &profile, home, env),
+            PathBuf::from("/home/x/claude-work"),
+            "the profile's own value wins over the inherited one"
         );
     }
 

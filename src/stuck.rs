@@ -1341,10 +1341,28 @@ fn minute(t: Option<DateTime<Utc>>) -> Option<i64> {
     t.map(|t| t.timestamp() / 60)
 }
 
+/// The quota-account key an agent is read under. Only claude splits accounts today, and only a
+/// spawned agent's profile says which one; anything else is its program's stock account. A
+/// fleet.toml that changed under the agent cannot rewrite history, so a missing or mismatched
+/// profile falls back.
+fn agent_quota_kind(host: &Host, s: &State, id: &str, program: &str) -> String {
+    if program != "claude" {
+        return program.to_string();
+    }
+    let account = (|| {
+        let sp = s.spawn_of(id)?;
+        let checkout = host.cfg.checkouts_now().ok()?.remove(&sp.request.repo)?;
+        let (cfg, _) = crate::spawn::load_in(&checkout, host.cfg.config_dir.as_deref()).ok()?;
+        let prof = cfg.profiles.get(&sp.request.profile)?;
+        (prof.kind == program).then(|| crate::spawn::quota_kind(prof))
+    })();
+    account.unwrap_or_else(|| program.to_string())
+}
+
 /// The `on_quota` profile `id` may be handed to, when this host can use it: never a profile
-/// whose kind is the agent's own — a haiku shares the claude account, so a claude agent is
-/// never handed to it here — one pinned to another host (the worktree cannot move), or one
-/// spawn routing refuses for quota or login. `None` while a replacement is open.
+/// whose quota account is the agent's own — a haiku shares the stock claude account, so a
+/// claude agent is never handed to it here — one pinned to another host (the worktree cannot
+/// move), or one spawn routing refuses for quota or login. `None` while a replacement is open.
 pub fn on_quota(host: &Host, s: &State, id: &str, now: DateTime<Utc>) -> Option<String> {
     if crate::spawn::replacement_open(s, id) {
         return None;
@@ -1355,17 +1373,18 @@ pub fn on_quota(host: &Host, s: &State, id: &str, now: DateTime<Utc>) -> Option<
     let prof = cfg.profiles.get(&sp.request.profile)?;
     let to = prof.on_quota.as_deref()?;
     let target = cfg.profiles.get(to)?;
-    let mine = s
-        .agents
-        .get(id)
-        .and_then(|a| a.kind.as_deref())
-        .unwrap_or(&prof.kind);
-    if target.kind == mine
+    if crate::spawn::quota_kind(target) == crate::spawn::quota_kind(prof)
         || target
             .host
             .as_ref()
             .is_some_and(|pin| pin != &host.cfg.host)
-        || crate::spawn::quota_block_reason(s, &host.cfg.host, &target.kind, now).is_some()
+        || crate::spawn::quota_block_reason(
+            s,
+            &host.cfg.host,
+            &crate::spawn::quota_kind(target),
+            now,
+        )
+        .is_some()
     {
         return None;
     }
@@ -1431,8 +1450,8 @@ pub async fn check(
         not_stuck(host, s, eps, id).await;
         return None;
     }
-    let quota = a
-        .kind
+    let quota_key = a.kind.as_deref().map(|k| agent_quota_kind(host, s, id, k));
+    let quota = quota_key
         .as_deref()
         .and_then(|k| s.quotas.get(&format!("{}:{k}", host.cfg.host)));
     // The screen read is a hint only: it may ride along in the message to the lead, never
@@ -1890,6 +1909,93 @@ mod tests {
             },
         );
         assert!(eligible(&s, "agent:h/s/a", &a, false, now));
+    }
+
+    #[test]
+    fn a_spawned_claude_agent_reads_its_profiles_quota_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let machine = dir.path().join("machine");
+        std::fs::create_dir(&machine).unwrap();
+        std::fs::write(
+            machine.join("fleet.toml"),
+            r#"session = "s"
+brief = "b.md"
+[profiles.work]
+kind = "claude"
+env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
+[[rules]]
+profile = "work"
+"#,
+        )
+        .unwrap();
+        let checkout = dir.path().join("co");
+        std::fs::create_dir(&checkout).unwrap();
+        let cfg = crate::host::Config {
+            host: "h".into(),
+            session: "s".into(),
+            herdr_socket: dir.path().join("none.sock"),
+            replica: dir.path().join("replica.db"),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: [("o/r".to_string(), checkout)].into_iter().collect(),
+            config_dir: Some(machine),
+            locks: Vec::new(),
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+        };
+        let host = Host::new(
+            cfg,
+            crate::client::Client::new(
+                "http://127.0.0.1:1",
+                "t".into(),
+                dir.path().join("spool.jsonl"),
+            ),
+            crate::store::Store::open(&dir.path().join("replica.db")).unwrap(),
+        );
+        let mut s = State::default();
+        s.spawns.insert(
+            "req1".into(),
+            crate::state::Spawn {
+                request: crate::event::SpawnRequested {
+                    name: "w-7".into(),
+                    agent: "agent:h/s/w-7".into(),
+                    host: "h".into(),
+                    session: "s".into(),
+                    repo: "o/r".into(),
+                    issue: Some(7),
+                    branch: "w-7".into(),
+                    profile: "work".into(),
+                    brief: String::new(),
+                    level: None,
+                    lead: None,
+                    worktree: None,
+                    in_place: false,
+                    replaces: None,
+                    expect: None,
+                    why: String::new(),
+                },
+                by: "agent:h/s/lead".into(),
+                project: String::new(),
+                result: None,
+                since: Utc::now(),
+                answered: None,
+            },
+        );
+        assert_eq!(
+            agent_quota_kind(&host, &s, "agent:h/s/w-7", "claude"),
+            "claude@~/.claude-work"
+        );
+        assert_eq!(
+            agent_quota_kind(&host, &s, "agent:h/s/w-7", "codex"),
+            "codex",
+            "only claude splits accounts"
+        );
+        assert_eq!(
+            agent_quota_kind(&host, &s, "agent:h/s/hand-started", "claude"),
+            "claude",
+            "without a spawn profile there is only the stock account"
+        );
     }
 
     /// #457: an implementer whose context was compacted 3 times this incarnation is worn out

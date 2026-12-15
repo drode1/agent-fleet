@@ -81,17 +81,26 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # ORG = "example"
 
 # Profiles: how to start one agent program. Keys:
-#   kind        the program: claude, codex, devin or agy (agent.start's kind and agent.quota's kind)
+#   kind        the program: claude, codex, devin or agy (agent.start's kind)
 #   args        extra arguments for the program, e.g. ["--model", "opus"]; an agy profile may
 #               not choose --log-file, because the host assigns one it can watch
 #               (a codex spawn always gets -c projects=... trusting its worktree)
 #   unset_env   variables cleared in the pane's shell before the agent starts
+#   env         variables exported there after unset_env, before the agent starts. A `~` exactly or a
+#               leading ~/ in a value expands to the host user's home. Names are shell variable
+#               names; one variable may not appear in both env and unset_env. Values are typed
+#               into the pane and stay visible there, so use env for paths and options, never secrets.
+#               A claude profile with env = { CLAUDE_CONFIG_DIR = "~/.claude-work" } is a separate
+#               account: its quota is read and routed apart from the stock one. A pane herdr restores
+#               after a restart is a fresh shell without these exports. Upgrade every host and CLI
+#               before adding env: an older binary refuses the whole file. TMPDIR, TMP and
+#               TEMP are overridden afterwards by the agent's scratch isolation
 #   prefix      the default agent name is prefix + issue number; profiles never share a prefix
 #   cap         live agents of this profile per repository; absent = no cap
 #   fallback    the profile used when this one's quota is out, and `agent-fleet handoff`'s default
-#   on_quota    the ONLY automatic handoff (host --stuck-act required): a stuck agent whose kind
-#               is out of quota with a KNOWN reset >30m away moves to this profile, if its kind
-#               still has quota on this host
+#   on_quota    the ONLY automatic handoff (host --stuck-act required): a stuck agent whose
+#               quota account is out with a KNOWN reset >30m away moves to this profile, if its
+#               own quota account still has quota on this host
 #   handoff_min minutes a spawned agent has to reach `working` before its lead is told (default 5)
 #   review      a reviewer profile spawned at the agent's READY, only for a program that cannot
 #               run review subagents (devin, codex): it opens in the author's own worktree on the

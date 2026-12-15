@@ -225,7 +225,7 @@ pub fn disk_floor_bytes(gb: f64) -> u64 {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
-    /// The agent program: `agent.start`'s kind and `agent.quota`'s kind.
+    /// The agent program: `agent.start`'s kind; a claude `env` can give `agent.quota` a separate account key.
     pub kind: String,
     /// Extra arguments for `agent.start`.
     #[serde(default)]
@@ -233,6 +233,10 @@ pub struct Profile {
     /// Variables unset in the pane's shell before the agent starts.
     #[serde(default)]
     pub unset_env: Vec<String>,
+    /// Variables exported in the pane's shell before the agent starts. A `~` exactly or a leading `~/`
+    /// in a value expands to the host user's home directory.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
     /// The default agent name is prefix + issue number.
     #[serde(default)]
     pub prefix: String,
@@ -314,6 +318,104 @@ fn is_env_name(s: &str) -> bool {
         && s.bytes()
             .enumerate()
             .all(|(i, b)| b.is_ascii_alphabetic() || b == b'_' || (i > 0 && b.is_ascii_digit()))
+}
+
+/// `value` with `~` exactly or a leading `~/` expanded against `home`. Shell-style `~user` forms are
+/// literal here: a profile values reproducibility over the host's user database.
+pub(crate) fn expand_tilde(value: &str, home: &Path) -> String {
+    if value == "~" {
+        return home.to_string_lossy().into_owned();
+    }
+    value
+        .strip_prefix("~/")
+        .map(|rest| {
+            home.join(rest.trim_start_matches('/'))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .unwrap_or_else(|| value.to_string())
+}
+
+/// One POSIX-shell export line for a profile's `env`, values quoted after tilde expansion.
+pub(crate) fn env_export_line(env: &BTreeMap<String, String>, home: &Path) -> String {
+    env.iter()
+        .map(|(name, value)| {
+            format!(
+                "{name}={}",
+                crate::rotate::sh_quote(&expand_tilde(value, home))
+            )
+        })
+        .fold("export".to_string(), |line, assignment| {
+            format!("{line} {assignment}")
+        })
+}
+
+/// Arithmetic guards proving each exported variable is visible to a child process at its exact
+/// value. `printenv` is that child process: it sees only exported variables, without a shell
+/// rewriting shell-special names first. Its output is wrapped in `x:` and `y` sentinels (the final
+/// `y` keeps every newline of the value intact, and the prefix makes a corrupted one-operand
+/// `expr` unparseable arithmetic); `expr` prints `1` only when the wrapped output is exact
+/// and `0` otherwise. The comparison runs inside the arithmetic expansion itself: a terminal
+/// reply can split the print off the export, but cannot make the print skip it.
+fn env_arithmetic_guard(env: &BTreeMap<String, String>, home: &Path) -> String {
+    #[cfg(target_os = "macos")]
+    let expr = "/bin/expr";
+    #[cfg(not(target_os = "macos"))]
+    let expr = "/usr/bin/expr";
+    env.iter()
+        .flat_map(|(name, value)| {
+            let expected = crate::rotate::sh_quote(&format!("x:{}\ny", expand_tilde(value, home)));
+            let probe = format!("printf x:; /usr/bin/printenv {name}; printf y");
+            let g = format!(" + 0/$({expr} \"$({probe})\" = {expected})");
+            [g.clone(), g]
+        })
+        .collect()
+}
+
+/// The effective value `var` has in the pane: the profile's own `env` first, else the inherited
+/// environment unless the profile unsets it. Empty values name no directory or account override.
+pub(crate) fn profile_env_value(
+    profile_env: &BTreeMap<String, String>,
+    unset_env: &[String],
+    home: &Path,
+    var: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<std::ffi::OsString> {
+    if let Some(value) = profile_env.get(var) {
+        return (!value.is_empty()).then(|| expand_tilde(value, home).into());
+    }
+    env(var).filter(|v| !v.is_empty() && !unset_env.iter().any(|u| u == var))
+}
+
+/// `raw` as a reversible-ish quota-account label: printable path characters stay readable,
+/// everything else percent-encodes so whitespace or separators cannot corrupt views.
+fn quota_account_label(raw: &str) -> String {
+    let mut out = String::new();
+    for b in raw.as_bytes() {
+        let c = *b as char;
+        if c.is_ascii_alphanumeric() || "._-~/".contains(c) {
+            out.push(c);
+        } else {
+            out += &format!("%{b:02X}");
+        }
+    }
+    out
+}
+
+/// The quota key a profile uses. Most profiles share their program's one account; a claude
+/// profile that explicitly exports `CLAUDE_CONFIG_DIR` names a separate account by that raw
+/// configured value, so the key needs no knowledge of the target host's home directory.
+pub(crate) fn quota_kind(profile: &Profile) -> String {
+    if profile.kind == "claude"
+        && let Some(dir) = profile.env.get("CLAUDE_CONFIG_DIR")
+        && !dir.is_empty()
+        // `Path` equality ignores a trailing slash. Only the tilde spelling: every machine
+        // must compute the same key, and an absolute home path means something on one of them.
+        && Path::new(dir) != Path::new("~/.claude")
+    {
+        return format!("claude@{}", quota_account_label(dir));
+    }
+    profile.kind.clone()
 }
 
 /// A `ready` path is relative and made only of normal components — no `..`, no root.
@@ -446,6 +548,28 @@ impl FleetConfig {
                 if !is_env_name(v) {
                     bail!(
                         "fleet.toml: profile {name:?} unset_env {v:?} is not a valid name{}",
+                        line_of(src, &format!("\"{v}\""))
+                    );
+                }
+            }
+            for (v, value) in &p.env {
+                if !is_env_name(v) {
+                    bail!(
+                        "fleet.toml: profile {name:?} env {v:?} is not a valid name{}",
+                        line_of(src, &format!("\"{v}\""))
+                    );
+                }
+                // A value is typed into a terminal: the line editor acts on a control character
+                // before the quoting does.
+                if value.chars().any(char::is_control) {
+                    bail!(
+                        "fleet.toml: profile {name:?} env {v:?} contains a control character{}",
+                        line_of(src, &format!("\"{v}\""))
+                    );
+                }
+                if p.unset_env.iter().any(|u| u == v) {
+                    bail!(
+                        "fleet.toml: profile {name:?} names {v:?} in both env and unset_env{}",
                         line_of(src, &format!("\"{v}\""))
                     );
                 }
@@ -981,8 +1105,8 @@ fn host_pressure(cfg: &FleetConfig, state: &State, host: &str) -> Vec<String> {
 }
 
 /// The host a spawn may use after machine pressure is applied. A strict host refuses; an open
-/// one reroutes to a fresh-reporting allowed host under the limits where this profile's kind is
-/// not out of quota. Missing measurements never condemn the preferred host (the fleet may be
+/// one reroutes to a fresh-reporting allowed host under the limits where this profile's quota
+/// account is not out. Missing measurements never condemn the preferred host (the fleet may be
 /// mid-upgrade), but an alternate must have machine stats to be provably under the limit.
 fn choose_host(
     cfg: &FleetConfig,
@@ -1154,7 +1278,12 @@ pub fn decide(
     };
     let no_quota = |profile: &str| {
         let host = rule_for(profile).preferred().to_string();
-        quota_block_reason(state, &host, &cfg.profiles[profile].kind, Utc::now())
+        quota_block_reason(
+            state,
+            &host,
+            &quota_kind(&cfg.profiles[profile]),
+            Utc::now(),
+        )
     };
     // A rule that lists several profiles: the least-loaded one with a seat and quota; the list
     // order breaks ties. Load counts this repo's agents and pending requests on every host,
@@ -1191,7 +1320,7 @@ pub fn decide(
                 cfg,
                 state,
                 &issue.repo,
-                &cfg.profiles[&profile].kind,
+                &quota_kind(&cfg.profiles[&profile]),
                 &rule_for(&profile),
                 &mut why,
             )?;
@@ -1244,7 +1373,7 @@ pub fn decide(
         cfg,
         state,
         &issue.repo,
-        &cfg.profiles[&profile].kind,
+        &quota_kind(&cfg.profiles[&profile]),
         &rule_for(&profile),
         &mut why,
     )?;
@@ -2156,7 +2285,8 @@ async fn pane_ready(sock: &Path, pane: &str, agent: &str) -> Result<()> {
 /// Run one shell setup line and require its own arithmetic confirmation before believing it.
 /// `unset_env` is security-relevant: herdr accepting the bytes is not enough, because a late
 /// terminal-control reply can still corrupt or consume the line after readiness. On a timeout the
-/// whole line is cleared and retried. The caller's operations are idempotent, so a partial or
+/// whole line is cleared and retried. `env` is correctness-relevant the same way. The caller's
+/// operations are idempotent, so a partial or
 /// corrupted attempt is corrected by a later one; the confirmation defines what must be true.
 async fn pane_run_confirmed(
     sock: &Path,
@@ -2489,14 +2619,12 @@ fn is_browser_server(name: &str, spec: &Value) -> bool {
 fn agent_config(
     kind: &str,
     unset_env: &[String],
+    profile_env: &BTreeMap<String, String>,
     home: &Path,
     env: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
-    let dir = |var: &str| {
-        env(var)
-            .filter(|v| !v.is_empty() && !unset_env.iter().any(|u| u == var))
-            .map(PathBuf::from)
-    };
+    let dir =
+        |var: &str| profile_env_value(profile_env, unset_env, home, var, &env).map(PathBuf::from);
     match kind {
         "claude" => Some(
             dir("CLAUDE_CONFIG_DIR")
@@ -2550,7 +2678,7 @@ pub(crate) fn claude_untrusted(
                     .values()
                     .filter(|p| p.kind == "claude")
                     .any(|p| {
-                        agent_config("claude", &p.unset_env, home, &env)
+                        agent_config("claude", &p.unset_env, &p.env, home, &env)
                             .is_some_and(|c| !claude_trusts(&c, dir))
                     })
             })
@@ -2808,7 +2936,7 @@ async fn check_wire_fields(checkout: &Path, r: &SpawnRequested) -> Result<()> {
 }
 
 /// The profile the request names, read from the host's checkout's fleet.toml, or the machine's
-/// when it has none: the host decides `kind`, `args`, `unset_env` and `ready` itself — a request
+/// when it has none: the host decides `kind`, `args`, `unset_env`, `env` and `ready` itself — a request
 /// never carries them. Errors name the file that was used.
 fn host_profile(
     checkout: &Path,
@@ -3002,6 +3130,34 @@ async fn run_spawn(
         .await
         .context("env scrub")?;
     }
+    if !prof.env.is_empty() {
+        let home = if cfg!(test) {
+            crate::tmpdir::base()
+        } else {
+            directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
+        };
+        let needs_home = prof.env.values().any(|v| v == "~" || v.starts_with("~/"));
+        if needs_home && home.is_none() {
+            bail!(
+                "profile {:?} env uses ~ but the host has no home directory",
+                r.profile
+            );
+        }
+        let home = home.unwrap_or_else(|| PathBuf::from("/"));
+        // Repeat each guard, as the scrub does: one corrupted copy still leaves the other.
+        let setup = env_export_line(&prof.env, &home);
+        let arithmetic_guard = env_arithmetic_guard(&prof.env, &home);
+        pane_run_confirmed(
+            &host.cfg.herdr_socket,
+            made.pane.as_deref().unwrap_or_default(),
+            &r.name,
+            "env export",
+            &setup,
+            &arithmetic_guard,
+        )
+        .await
+        .context("env export")?;
+    }
     // Scratch outside any checkout, so nothing that walks the repo meets it; the pane close
     // (`Host::agent_down`) or a failed spawn removes it.
     // Best effort: a pane that refuses the line costs the isolation, not the spawn.
@@ -3066,7 +3222,7 @@ async fn run_spawn(
         directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf())
     };
     let config = home.and_then(|h| {
-        agent_config(&prof.kind, &prof.unset_env, &h, |v| {
+        agent_config(&prof.kind, &prof.unset_env, &prof.env, &h, |v| {
             std::env::var_os(v).filter(|_| !cfg!(test))
         })
     });
@@ -3574,7 +3730,7 @@ fn never_started(
     // did not stop for quota — it is the plain never-started case below.
     if let Some(q) = state
         .quotas
-        .get(&format!("{host}:{}", prof.kind))
+        .get(&format!("{host}:{}", quota_kind(prof)))
         .filter(|q| q.exhausted_at(now) && q.exhausted_since.is_none_or(|t| a.since >= t))
     {
         let until = q
@@ -3587,7 +3743,7 @@ fn never_started(
         return Some((
             StuckCause::Quota,
             until,
-            format!("{} quota on {host} is exhausted", prof.kind),
+            format!("{} quota on {host} is exhausted", quota_kind(prof)),
         ));
     }
     let min = chrono::Duration::minutes(prof.handoff_min.unwrap_or(5) as i64);
@@ -5082,6 +5238,35 @@ min_disk_free_gb = 0.5
         );
         let e = e.to_string();
         assert!(e.contains("no allowed host can take it"), "{e}");
+
+        // A claude profile with its own config dir keeps its own quota account on a reroute:
+        // the stock account being out on the alternate does not condemn it.
+        s.hosts.get_mut("backup").unwrap().repos = vec!["o/r".into()];
+        let work = cfg(r#"session = "s"
+brief = "b.md"
+[profiles.work]
+kind = "claude"
+env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
+prefix = "w-"
+[[rules]]
+profile = "work"
+host = ["laptop", "backup"]
+"#)
+        .unwrap();
+        let now = Utc::now();
+        s.quotas.insert(
+            "backup:claude".into(),
+            crate::state::Quota {
+                windows: vec![],
+                plan: None,
+                exhausted: true,
+                read_at: now,
+                ts: now,
+                exhausted_since: Some(now),
+            },
+        );
+        let d = decide(&work, &issue("x", &[]), &Overrides::default(), &s, "laptop").unwrap();
+        assert_eq!(d.host, "backup");
     }
 
     #[test]
@@ -5254,6 +5439,42 @@ host = ["rule-a", "rule-b"]
         sig.detail = None;
         s.signals.insert("agent:h/s/c-1".into(), sig);
         assert_eq!(quota_block_reason(&s, "h", "claude", now), None);
+    }
+
+    #[test]
+    fn a_claude_profile_envs_quota_is_separate_from_the_stock_accounts() {
+        let src = r#"
+session = "s"
+brief = "b.md"
+[profiles.work]
+kind = "claude"
+env = { CLAUDE_CONFIG_DIR = "~/.claude-work" }
+prefix = "w-"
+[[rules]]
+profile = "work"
+"#;
+        let c = cfg(src).unwrap();
+        let now = Utc::now();
+        let quota = |exhausted| crate::state::Quota {
+            windows: vec![],
+            plan: None,
+            exhausted,
+            read_at: now,
+            ts: now,
+            exhausted_since: exhausted.then_some(now),
+        };
+        let mut s = State::default();
+        s.quotas.insert("h:claude".into(), quota(true));
+        s.quotas
+            .insert("h:claude@~/.claude-work".into(), quota(false));
+        let d = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "h").unwrap();
+        assert_eq!(d.profile, "work");
+        s.quotas
+            .insert("h:claude@~/.claude-work".into(), quota(true));
+        let e = decide(&c, &issue("x", &[]), &Overrides::default(), &s, "h")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("claude@~/.claude-work quota exhausted"), "{e}");
     }
 
     #[test]
@@ -5850,11 +6071,11 @@ profile = ["devin", "codex", "agy"]
     }
 
     fn claude_cfg(home: &tempfile::TempDir) -> PathBuf {
-        agent_config("claude", &[], home.path(), |_| None).unwrap()
+        agent_config("claude", &[], &BTreeMap::new(), home.path(), |_| None).unwrap()
     }
 
     fn codex_cfg(home: &tempfile::TempDir) -> PathBuf {
-        agent_config("codex", &[], home.path(), |_| None).unwrap()
+        agent_config("codex", &[], &BTreeMap::new(), home.path(), |_| None).unwrap()
     }
 
     #[test]
@@ -6004,24 +6225,32 @@ profile = ["devin", "codex", "agy"]
             _ => None,
         };
         assert_eq!(
-            agent_config("claude", &[], home, env),
+            agent_config("claude", &[], &BTreeMap::new(), home, env),
             Some(PathBuf::from("/cc/.claude.json"))
         );
         assert_eq!(
-            agent_config("codex", &[], home, env),
+            agent_config("codex", &[], &BTreeMap::new(), home, env),
             Some(PathBuf::from("/cx/config.toml"))
         );
         let unset = ["CLAUDE_CONFIG_DIR".to_string(), "CODEX_HOME".to_string()];
         assert_eq!(
-            agent_config("claude", &unset, home, env),
+            agent_config("claude", &unset, &BTreeMap::new(), home, env),
             Some(PathBuf::from("/h/.claude.json")),
             "a profile that unsets the variable starts from the stock config"
         );
         assert_eq!(
-            agent_config("codex", &unset, home, env),
+            agent_config("codex", &unset, &BTreeMap::new(), home, env),
             Some(PathBuf::from("/h/.codex/config.toml"))
         );
-        assert_eq!(agent_config("agy", &[], home, env), None);
+        assert_eq!(agent_config("agy", &[], &BTreeMap::new(), home, env), None);
+        let profile = [("CLAUDE_CONFIG_DIR".to_string(), "~/work-claude".to_string())]
+            .into_iter()
+            .collect();
+        assert_eq!(
+            agent_config("claude", &[], &profile, home, env),
+            Some(PathBuf::from("/h/work-claude/.claude.json")),
+            "the profile's exported config dir is the one the pane reads"
+        );
     }
 
     #[test]
@@ -6063,6 +6292,7 @@ profile = ["devin", "codex", "agy"]
             kind: "agy".into(),
             args: Vec::new(),
             unset_env: Vec::new(),
+            env: BTreeMap::new(),
             prefix: String::new(),
             cap: None,
             fallback: None,
@@ -6082,6 +6312,7 @@ profile = ["devin", "codex", "agy"]
             kind: "agy".into(),
             args: Vec::new(),
             unset_env: Vec::new(),
+            env: BTreeMap::new(),
             prefix: String::new(),
             cap: None,
             fallback: None,
@@ -7437,6 +7668,130 @@ profile = "devin"
         assert_eq!(String::from_utf8(unset.stdout).unwrap().trim(), marker);
         let set = run(true);
         assert_ne!(String::from_utf8(set.stdout).unwrap().trim(), marker);
+    }
+
+    #[test]
+    fn a_profile_env_line_quotes_values_expands_home_and_confirms_the_names_set() {
+        let vars = [
+            ("PLAIN".to_string(), "one".to_string()),
+            ("SPACED".to_string(), "two words' worth".to_string()),
+            ("CONFIG".to_string(), "~/cfg-root".to_string()),
+            ("GLOB".to_string(), "a*?[x]".to_string()),
+            ("INJECT".to_string(), "a;b$(x)`y`".to_string()),
+            ("EMPTY".to_string(), String::new()),
+        ]
+        .into_iter()
+        .collect();
+        let home = Path::new("/home/x");
+        let line = env_export_line(&vars, home);
+        assert!(line.starts_with("export "), "{line}");
+        assert!(line.contains("CONFIG=/home/x/cfg-root"), "{line}");
+        assert!(line.contains("PLAIN=one"), "{line}");
+        assert!(line.contains("SPACED='two words'\\'' worth'"), "{line}");
+        assert_eq!(
+            crate::rotate::sh_quote("=printf"),
+            "'=printf'",
+            "zsh expands an unquoted leading equals as a command path"
+        );
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!(
+                "{line}; printf '%s|%s|%s|%s|%s|%s' \"$CONFIG\" \"$PLAIN\" \"$SPACED\" \"$GLOB\" \"$INJECT\" \"$EMPTY\""
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "/home/x/cfg-root|one|two words' worth|a*?[x]|a;b$(x)`y`|"
+        );
+
+        let guard = env_arithmetic_guard(&vars, home);
+        for var in ["CONFIG", "EMPTY", "GLOB", "INJECT", "PLAIN", "SPACED"] {
+            assert_eq!(
+                guard.matches(&format!("/usr/bin/printenv {var}")).count(),
+                2,
+                "{guard}"
+            );
+        }
+        assert!(guard.contains("x:two words"), "{guard}");
+        let (marker, print) = arithmetic_confirmation("s-7", "env export", 0, &guard);
+        let run = |setup: &str| {
+            std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{setup}; {print}"))
+                .output()
+                .unwrap()
+        };
+        assert_eq!(String::from_utf8(run(&line).stdout).unwrap().trim(), marker);
+        let quoted = crate::rotate::sh_quote("two words' worth");
+        let wrong = line.replacen(&format!("SPACED={quoted}"), "SPACED=wrong", 1);
+        assert_ne!(wrong, line, "the export assignment alone was corrupted");
+        assert_ne!(
+            String::from_utf8(run(&wrong).stdout).unwrap().trim(),
+            marker,
+            "an inherited or corrupted value cannot satisfy the exact-value confirmation"
+        );
+        let missing_empty = line.replacen(" EMPTY=''", "", 1);
+        assert_ne!(missing_empty, line);
+        assert_ne!(
+            String::from_utf8(run(&missing_empty).stdout)
+                .unwrap()
+                .trim(),
+            marker,
+            "an unset variable is not an exported empty value"
+        );
+        let unexported = line.replacen("export ", "", 1);
+        assert_ne!(
+            unexported, line,
+            "the export command itself was not corrupted"
+        );
+        assert_ne!(
+            String::from_utf8(run(&unexported).stdout).unwrap().trim(),
+            marker,
+            "a shell variable without the export attribute cannot satisfy the confirmation"
+        );
+        let no_rhs = print.replace(" = ", " ");
+        assert_ne!(no_rhs, print, "the comparison itself was not corrupted");
+        let corrupted_print = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("{line}; {no_rhs}"))
+            .output()
+            .unwrap();
+        assert_ne!(
+            String::from_utf8(corrupted_print.stdout).unwrap().trim(),
+            marker,
+            "a corrupted comparison cannot confirm the export"
+        );
+    }
+
+    #[test]
+    fn a_profile_env_value_expands_only_a_leading_tilde() {
+        assert_eq!(expand_tilde("~", Path::new("/h")), "/h");
+        assert_eq!(expand_tilde("~/x y", Path::new("/h")), "/h/x y");
+        assert_eq!(
+            expand_tilde("~//tmp/x", Path::new("/h")),
+            "/h/tmp/x",
+            "slashes after ~/ cannot make the join escape home"
+        );
+        assert_eq!(expand_tilde("/~/x", Path::new("/h")), "/~/x");
+        assert_eq!(expand_tilde("x~", Path::new("/h")), "x~");
+    }
+
+    #[test]
+    fn a_claude_profile_env_names_its_own_quota_account() {
+        let src = CFG.replacen(
+            "unset_env = [\"X\"]",
+            "env = { CLAUDE_CONFIG_DIR = \"~/.claude-work\" }",
+            1,
+        );
+        let c = cfg(&src).unwrap();
+        assert_eq!(quota_kind(&c.profiles["sonnet"]), "claude@~/.claude-work");
+        assert_eq!(quota_kind(&c.profiles["devin"]), "devin");
+
+        for stock in ["~/.claude", "~/.claude/"] {
+            let c = cfg(&src.replacen("~/.claude-work", stock, 1)).unwrap();
+            assert_eq!(quota_kind(&c.profiles["sonnet"]), "claude", "{stock}");
+        }
     }
 
     #[tokio::test]
@@ -8878,6 +9233,31 @@ profile = "devin"
             let e = cfg(&src).unwrap_err().to_string();
             assert!(e.contains("unset_env"), "{bad}: {e}");
         }
+        for bad in ["1BAD", "A-B", "A B"] {
+            let src = CFG.replacen(
+                "unset_env = [\"X\"]",
+                &format!("unset_env = [\"X\"]\nenv = {{ \"{bad}\" = \"x\" }}"),
+                1,
+            );
+            let e = cfg(&src).unwrap_err().to_string();
+            assert!(e.contains("env"), "{bad}: {e}");
+        }
+        for bad in ["\\u0000", "\\u0003", "\\u001b", "\\r", "\\n", "\\u007f"] {
+            let src = CFG.replacen(
+                "unset_env = [\"X\"]",
+                &format!("unset_env = [\"X\"]\nenv = {{ X = \"a{bad}\" }}"),
+                1,
+            );
+            let e = cfg(&src).unwrap_err().to_string();
+            assert!(e.contains("control character"), "{bad}: {e}");
+        }
+        let overlap = CFG.replacen(
+            "unset_env = [\"X\"]",
+            "unset_env = [\"X\"]\nenv = { X = \"x\" }",
+            1,
+        );
+        let e = cfg(&overlap).unwrap_err().to_string();
+        assert!(e.contains("both env and unset_env"), "{e}");
         for bad in ["../x.sh", "/tmp/x.sh", "a/../../b"] {
             let src = CFG.replacen(
                 "brief = \"b.md\"",
@@ -8893,13 +9273,22 @@ profile = "devin"
 
     #[test]
     fn a_request_carries_no_executable_fields() {
-        let v = serde_json::to_value(req(None)).unwrap();
-        for k in ["kind", "args", "unset_env", "ready"] {
-            assert!(v.get(k).is_none(), "{k} leaked into spawn.requested");
+        let clean = serde_json::to_value(req(None)).unwrap();
+        for (k, v) in [
+            ("kind", json!("claude")),
+            ("args", json!([])),
+            ("unset_env", json!(["A"])),
+            ("env", json!({"A": "1"})),
+            ("ready", json!("ready.sh")),
+        ] {
+            assert!(clean.get(k).is_none(), "{k} leaked into spawn.requested");
+            let mut forged = clean.clone();
+            forged[k] = v;
+            assert!(
+                serde_json::from_value::<SpawnRequested>(forged).is_err(),
+                "{k} was accepted on the wire"
+            );
         }
-        let mut v = serde_json::to_value(req(None)).unwrap();
-        v["unset_env"] = json!(["A=1"]);
-        assert!(serde_json::from_value::<SpawnRequested>(v).is_err());
     }
 
     #[test]
@@ -9926,6 +10315,129 @@ profile = "devin"
             "{text}"
         );
         assert!(result(&host).unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn a_spawn_exports_the_profiles_env_before_the_agent_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let fleet = HOST_CFG.replace(
+            "unset_env = [\"SCRUB_ME\"]",
+            "unset_env = [\"SCRUB_ME\"]\nenv = { CLAUDE_CONFIG_DIR = \"~/claude-work\", GREETING = \"two words\" }",
+        );
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), fleet).unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[("worktree.create", vec![created(wt.to_str().unwrap())])],
+        )
+        .await;
+        let mut r = req(None);
+        r.profile = "sonnet".into();
+        r.name = "s-7".into();
+        r.agent = "agent:h/s/s-7".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let lines: Vec<String> = stub
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(m, _)| m == "pane.send_input")
+            .map(|(_, p)| p["text"].as_str().unwrap().to_string())
+            .collect();
+        let export = lines
+            .iter()
+            .find(|l| l.starts_with("export CLAUDE_CONFIG_DIR="))
+            .unwrap();
+        let home = crate::tmpdir::base().unwrap();
+        assert!(
+            export.contains(&format!(
+                "CLAUDE_CONFIG_DIR={}",
+                crate::rotate::sh_quote(&home.join("claude-work").to_string_lossy())
+            )),
+            "{export}"
+        );
+        assert!(export.contains("GREETING='two words'"), "{export}");
+        let env = [
+            ("CLAUDE_CONFIG_DIR".to_string(), "~/claude-work".to_string()),
+            ("GREETING".to_string(), "two words".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let guard = env_arithmetic_guard(&env, &home);
+        assert!(export.contains(&guard), "{export}");
+        for var in ["CLAUDE_CONFIG_DIR", "GREETING"] {
+            assert_eq!(
+                export.matches(&format!("/usr/bin/printenv {var}")).count(),
+                2,
+                "{export}"
+            );
+        }
+        let pos = |prefix: &str| {
+            lines
+                .iter()
+                .position(|l| l.starts_with(prefix))
+                .unwrap_or(usize::MAX)
+        };
+        assert!(
+            pos("unset SCRUB_ME") < pos("export CLAUDE_CONFIG_DIR=")
+                && pos("export CLAUDE_CONFIG_DIR=") < pos("mkdir -p "),
+            "{lines:?}"
+        );
+        assert!(result(&host).unwrap().ok);
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_profile_env_export_never_starts_the_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let fleet = HOST_CFG.replace(
+            "unset_env = [\"SCRUB_ME\"]",
+            "unset_env = [\"SCRUB_ME\"]\nenv = { CLAUDE_CONFIG_DIR = \"~/claude-work\" }",
+        );
+        std::fs::write(co.join(".agent-fleet/fleet.toml"), fleet).unwrap();
+        let wt = co.join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let (host, stub) = run(
+            dir.path(),
+            &[
+                ("worktree.create", vec![created(wt.to_str().unwrap())]),
+                (
+                    "pane.wait_for_output",
+                    vec![json!({"result": {}}), json!({"result": {}}), err("timeout")],
+                ),
+            ],
+        )
+        .await;
+        let mut r = req(None);
+        r.profile = "sonnet".into();
+        r.name = "s-7".into();
+        r.agent = "agent:h/s/s-7".into();
+        execute(&host, "req1", &spawn_of(r), &State::default(), busy(&host)).await;
+        let got = stub.calls.lock().unwrap().clone();
+        let exports = got
+            .iter()
+            .filter(|(m, p)| {
+                m == "pane.send_input"
+                    && p["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .starts_with("export CLAUDE_CONFIG_DIR=")
+            })
+            .count();
+        assert_eq!(exports, 5, "{got:?}");
+        assert!(!stub.calls().contains(&"agent.start".to_string()));
+        let result = result(&host).unwrap();
+        assert!(!result.ok);
+        assert!(
+            result
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("env export"),
+            "{result:?}"
+        );
     }
 
     // ---------- the stall report ----------

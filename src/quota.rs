@@ -24,11 +24,73 @@ pub fn devin_cache() -> Option<PathBuf> {
     directories::BaseDirs::new().map(|b| b.cache_dir().join("devin").join("cli"))
 }
 
-/// The machine-wide file `hook statusline` writes, in the platform data dir root.
+/// The machine-wide file `hook statusline` writes for the stock account, in the platform data
+/// dir root.
 pub fn claude_file() -> Option<PathBuf> {
     Paths::base()
         .ok()
         .map(|d| d.join("claude-rate-limits.json"))
+}
+
+/// A small stable digest for one config dir's quota file name. The path itself stays out of
+/// the file name; the host and the hook use the same resolved string, so equality is exact.
+fn config_digest(dir: &Path) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in dir.as_os_str().to_string_lossy().as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+/// The quota file for the claude account reading `config` as its config dir. The stock account
+/// keeps the original file name; every other config dir gets its own, so concurrent accounts do
+/// not overwrite each other's rate limits.
+pub fn claude_file_for(config: &Path, home: &Path) -> Option<PathBuf> {
+    if config == home.join(".claude") {
+        return claude_file();
+    }
+    Paths::base().ok().map(|d| {
+        d.join(format!(
+            "claude-rate-limits-{:016x}.json",
+            config_digest(config)
+        ))
+    })
+}
+
+/// The file this hook process writes: account-specific when it inherited `CLAUDE_CONFIG_DIR`,
+/// otherwise the stock account's file.
+pub fn claude_file_from_env() -> Option<PathBuf> {
+    claude_file_for_env(std::env::var_os("CLAUDE_CONFIG_DIR"), &home()?)
+}
+
+fn claude_file_for_env(config: Option<std::ffi::OsString>, home: &Path) -> Option<PathBuf> {
+    match config.filter(|v| !v.is_empty()) {
+        Some(dir) => claude_file_for(Path::new(&dir), home),
+        None => claude_file(),
+    }
+}
+
+/// The file the stock `claude` key reads: the newest one in the data dir `dir` that no profile's
+/// account owns. A `CLAUDE_CONFIG_DIR` a pane merely inherits gets its own file from the hook,
+/// and still counts for `claude`. The stock file is never claimed. `claimed` is `None` when the
+/// profiles could not all be read: then only the stock file is safe to read.
+pub fn newest_unclaimed_claude(dir: &Path, claimed: Option<&[PathBuf]>) -> Option<PathBuf> {
+    let stock = dir.join("claude-rate-limits.json");
+    let Some(claimed) = claimed else {
+        return Some(stock);
+    };
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("claude-rate-limits") && name.ends_with(".json")
+        })
+        .map(|e| e.path())
+        .filter(|p| *p == stock || !claimed.contains(p))
+        .max_by_key(|p| p.metadata().and_then(|m| m.modified()).ok())
 }
 
 fn home() -> Option<PathBuf> {
@@ -159,10 +221,16 @@ fn codex_tail(host: &str, tail: &str) -> Option<AgentQuota> {
 
 /// claude's quota, from the file `agent-fleet hook statusline` keeps current.
 pub fn claude(host: &str, file: &Path) -> Option<AgentQuota> {
-    claude_quota(host, &std::fs::read_to_string(file).ok()?)
+    claude_account(host, "claude", file)
 }
 
-fn claude_quota(host: &str, stored: &str) -> Option<AgentQuota> {
+/// One claude account's quota under the key spawn routing uses for it. A profile with its own
+/// `CLAUDE_CONFIG_DIR` is a separate account even though the program is the same.
+pub fn claude_account(host: &str, kind: &str, file: &Path) -> Option<AgentQuota> {
+    claude_account_quota(host, kind, &std::fs::read_to_string(file).ok()?)
+}
+
+fn claude_account_quota(host: &str, kind: &str, stored: &str) -> Option<AgentQuota> {
     let v: Value = serde_json::from_str(stored).ok()?;
     let read_at = ts(&v["read_at"])?;
     let windows: Vec<QuotaWindow> = [("five_hour", "5h"), ("seven_day", "week")]
@@ -182,7 +250,7 @@ fn claude_quota(host: &str, stored: &str) -> Option<AgentQuota> {
     let exhausted = windows.iter().any(|w| w.used_pct >= 100.0);
     Some(AgentQuota {
         host: host.into(),
-        kind: "claude".into(),
+        kind: kind.into(),
         windows,
         plan: None,
         exhausted,
@@ -462,7 +530,7 @@ async fn statusline_input(
     project: &str,
     host: &str,
 ) {
-    if let Some(file) = claude_file() {
+    if let Some(file) = claude_file_from_env() {
         store_limits(input, &file);
     }
     if let (Ok(v), Some(paths)) = (serde_json::from_slice::<Value>(input), paths) {
@@ -616,7 +684,7 @@ mod tests {
             "five_hour": { "used_percentage": 45.0, "resets_at": "2026-10-17T22:10:00Z" },
             "seven_day": { "used_percentage": 8, "resets_at": 1_800_500_000 } } })
         .to_string();
-        let q = claude_quota("h", &stored).unwrap();
+        let q = claude_account_quota("h", "claude", &stored).unwrap();
         assert_eq!(q.kind, "claude");
         assert!(!q.exhausted);
         assert_eq!(
@@ -631,9 +699,20 @@ mod tests {
             "2026-10-17T22:10:00+00:00"
         );
         let full = stored.replace("45.0", "100");
-        assert!(claude_quota("h", &full).unwrap().exhausted);
+        assert!(
+            claude_account_quota("h", "claude", &full)
+                .unwrap()
+                .exhausted
+        );
         // No rate_limits key: an API-key user has no quota to report.
-        assert!(claude_quota("h", "{\"read_at\":1}").is_none());
+        assert!(claude_account_quota("h", "claude", "{\"read_at\":1}").is_none());
+    }
+
+    #[test]
+    fn a_separate_claude_accounts_quota_event_names_that_account() {
+        let stored = r#"{"read_at":"2026-10-17T10:00:00Z","rate_limits":{"five_hour":{"used_percentage":45.0}}}"#;
+        let q = claude_account_quota("h", "claude@~/.claude-work", stored).unwrap();
+        assert_eq!(q.kind, "claude@~/.claude-work");
     }
 
     #[test]
@@ -818,6 +897,73 @@ mod tests {
         assert!(!changed(&q, &later));
         later.exhausted = true;
         assert!(changed(&q, &later));
+    }
+
+    #[test]
+    fn the_stock_claude_read_takes_unclaimed_account_files_and_never_a_claimed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, age: u64| {
+            let p = dir.path().join(name);
+            let f = std::fs::File::create(&p).unwrap();
+            f.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(age))
+                .unwrap();
+            p
+        };
+        let stock = file("claude-rate-limits.json", 30);
+        let claimed = file("claude-rate-limits-00000000000000aa.json", 0);
+        file("claude-rate-limits.json.tmp", 0);
+        assert_eq!(
+            newest_unclaimed_claude(dir.path(), Some(&[claimed.clone(), stock.clone()])),
+            Some(stock.clone()),
+            "a profile naming the stock dir does not take the stock file away"
+        );
+        let inherited = file("claude-rate-limits-00000000000000bb.json", 10);
+        assert_eq!(
+            newest_unclaimed_claude(dir.path(), Some(&[claimed])),
+            Some(inherited),
+            "a dir no profile names still counts for the stock key"
+        );
+        assert_eq!(
+            newest_unclaimed_claude(dir.path(), None),
+            Some(stock),
+            "unreadable profiles: no account file may pass for stock"
+        );
+    }
+
+    #[test]
+    fn the_hooks_file_follows_the_config_dir_it_inherited() {
+        let home = Path::new("/home/x");
+        let stock = claude_file();
+        for unset in [None, Some("".into()), Some("/home/x/.claude".into())] {
+            assert_eq!(claude_file_for_env(unset, home), stock);
+        }
+        assert_eq!(
+            claude_file_for_env(Some("/home/x/.claude-work".into()), home),
+            claude_file_for(Path::new("/home/x/.claude-work"), home)
+        );
+    }
+
+    #[test]
+    fn each_claude_config_dir_gets_its_own_statusline_store() {
+        let home = Path::new("/home/x");
+        let stock = claude_file().unwrap();
+        let work = claude_file_for(Path::new("/home/x/.claude-work"), home).unwrap();
+        assert_ne!(stock, work);
+        assert_eq!(
+            claude_file_for(Path::new("/home/x/.claude"), home).unwrap(),
+            stock,
+            "the stock config dir keeps the original file"
+        );
+        assert_eq!(
+            work,
+            claude_file_for(Path::new("/home/x/.claude-work"), home).unwrap(),
+            "one account one file"
+        );
+        assert_ne!(
+            work,
+            claude_file_for(Path::new("/home/x/.claude-other"), home).unwrap(),
+            "another account another file"
+        );
     }
 
     #[test]

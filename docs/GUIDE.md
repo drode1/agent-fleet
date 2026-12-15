@@ -693,8 +693,9 @@ branch, so a PR cannot change the rules that route it).
   (useful when only one machine has the program or login); the pin is strict unless an explicit
   `--host` overrides it.
 - A profile is one agent program with its arguments, prefix and `cap` (live agents per
-  repository). Two profiles can run the same program with different models, such as `claude`
-  with `--model opus`.
+  repository), plus the shell variables it unsets or exports before the program starts. Two
+  profiles can run the same program with different models, such as `claude` with `--model opus`,
+  or with different accounts, such as one exporting `CLAUDE_CONFIG_DIR`.
 - `profile` may be a list: the spawn takes the least-loaded profile that has a seat and quota,
   and list order breaks ties.
 - A profile that no rule names is only started by hand: `agent-fleet spawn … --profile codex`.

@@ -71,7 +71,7 @@
         },
         "AgentQuota": {
           "additionalProperties": false,
-          "description": "The usage quota one agent program reports on a host, e.g. claude's `5h` and `week` windows.\nEach machine is logged in to its own account, so the quota is per host. Sent when anything\nbut `read_at` changes, and once at host start; agy's probe is the exception, republished so\nits `read_at` keeps proving freshness.",
+          "description": "The usage quota one agent program account reports on a host, e.g. claude's `5h` and `week`\nwindows. Each machine is logged in to its own accounts, so the quota is per host. Sent when anything\nbut `read_at` changes, and once at host start; agy's probe is the exception, republished so\nits `read_at` keeps proving freshness.",
           "properties": {
             "exhausted": {
               "description": "The program reports it is out of quota.",
@@ -81,7 +81,7 @@
               "type": "string"
             },
             "kind": {
-              "description": "The agent program, e.g. `claude`; a plain string, so a new program needs no schema change.",
+              "description": "The quota account key: usually the agent program (`claude`); a claude profile with its own\n`CLAUDE_CONFIG_DIR` reports as `claude@<configured value, with non-path characters percent-encoded>`. A plain string, so a new program needs no schema change.",
               "type": "string"
             },
             "plan": {
@@ -2029,7 +2029,7 @@
               "type": "string"
             },
             "profile": {
-              "description": "The routing profile that was picked. The host resolves its `kind`, `args`, `unset_env`\nand the `ready` script from its checkout's `.agent-fleet/fleet.toml`, else the machine's\n— a request never carries executable configuration.",
+              "description": "The routing profile that was picked. The host resolves its `kind`, `args`, `unset_env`,\n`env` and the `ready` script from its checkout's `.agent-fleet/fleet.toml`, else the machine's\n— a request never carries executable configuration.",
               "type": "string"
             },
             "replaces": {
@@ -6711,7 +6711,7 @@
               "type": "string"
             },
             "profile": {
-              "description": "The routing profile that was picked. The host resolves its `kind`, `args`, `unset_env`\nand the `ready` script from its checkout's `.agent-fleet/fleet.toml`, else the machine's\n— a request never carries executable configuration.",
+              "description": "The routing profile that was picked. The host resolves its `kind`, `args`, `unset_env`,\n`env` and the `ready` script from its checkout's `.agent-fleet/fleet.toml`, else the machine's\n— a request never carries executable configuration.",
               "type": "string"
             },
             "replaces": {
@@ -7982,7 +7982,7 @@
             "$ref": "#/$defs/Quota"
           },
           "default": {},
-          "description": "Usage quotas of the agent programs by `<host>:<kind>`.",
+          "description": "Usage quotas of the agent program accounts by `<host>:<kind>`.",
           "type": "object"
         },
         "recent_tells": {

@@ -34,7 +34,7 @@ pub struct State {
     /// Declared roles by agent id; kept apart from `agents`, so a role survives `agent.down`.
     #[serde(default)]
     pub roles: BTreeMap<String, Role>,
-    /// Usage quotas of the agent programs by `<host>:<kind>`.
+    /// Usage quotas of the agent program accounts by `<host>:<kind>`.
     #[serde(default)]
     pub quotas: BTreeMap<String, Quota>,
     pub tasks: BTreeMap<String, Task>,

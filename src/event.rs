@@ -587,15 +587,16 @@ pub struct AgentRole {
     pub domain: Option<String>,
 }
 
-/// The usage quota one agent program reports on a host, e.g. claude's `5h` and `week` windows.
-/// Each machine is logged in to its own account, so the quota is per host. Sent when anything
+/// The usage quota one agent program account reports on a host, e.g. claude's `5h` and `week`
+/// windows. Each machine is logged in to its own accounts, so the quota is per host. Sent when anything
 /// but `read_at` changes, and once at host start; agy's probe is the exception, republished so
 /// its `read_at` keeps proving freshness.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AgentQuota {
     pub host: String,
-    /// The agent program, e.g. `claude`; a plain string, so a new program needs no schema change.
+    /// The quota account key: usually the agent program (`claude`); a claude profile with its own
+    /// `CLAUDE_CONFIG_DIR` reports as `claude@<configured value, with non-path characters percent-encoded>`. A plain string, so a new program needs no schema change.
     pub kind: String,
     pub windows: Vec<QuotaWindow>,
     /// The account's plan, when the program reports it, e.g. `plus`, `Pro`.
@@ -1190,8 +1191,8 @@ pub struct SpawnRequested {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<u64>,
     pub branch: String,
-    /// The routing profile that was picked. The host resolves its `kind`, `args`, `unset_env`
-    /// and the `ready` script from its checkout's `.agent-fleet/fleet.toml`, else the machine's
+    /// The routing profile that was picked. The host resolves its `kind`, `args`, `unset_env`,
+    /// `env` and the `ready` script from its checkout's `.agent-fleet/fleet.toml`, else the machine's
     /// — a request never carries executable configuration.
     pub profile: String,
     /// The rendered brief.

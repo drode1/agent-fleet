@@ -1451,7 +1451,7 @@ async fn named(sock: &Path, pane: &str, name: &str) -> Result<()> {
 
 /// `a` as one shell word.
 pub(crate) fn sh_quote(a: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:=@%+,".contains(c);
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_-./:@%+,".contains(c);
     if !a.is_empty() && a.chars().all(plain) {
         return a.to_string();
     }
