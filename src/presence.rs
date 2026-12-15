@@ -23,6 +23,8 @@ pub enum Presence {
         /// When it left its pane, if it did and may return: its spawn record is kept. The fold
         /// writes `since` here; an older hub's `/state` may hold a later time.
         left: Option<DateTime<Utc>>,
+        /// The session that ended: an older `agent.up` is refused. Empty when unknown.
+        last_session: String,
     },
     /// Only read from an older hub's `/state` (before #513): left its pane, never seen up. The
     /// fold never makes it.
@@ -49,6 +51,7 @@ pub enum Move<'a> {
         at: DateTime<Utc>,
     },
     Usage {
+        session: Option<&'a str>,
         usage: Usage,
     },
     Down {
@@ -67,6 +70,14 @@ fn same(a: &Agent, session: Option<&str>) -> bool {
     session.is_none_or(|s| s == a.session)
 }
 
+/// Whether `session` was opened before `last`. Ids are ULIDs (either case) from the one host
+/// that opens an agent's sessions, issued in order (`event::new_id`). An id that is no ULID is
+/// never older.
+pub(crate) fn older(session: &str, last: &str) -> bool {
+    let id = ulid::Ulid::from_string;
+    matches!((id(session), id(last)), (Ok(s), Ok(l)) if s < l)
+}
+
 /// The transition table: `None` refuses the move, `Some(None)` forgets the agent.
 pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
     use Presence::{Away, Up};
@@ -82,10 +93,14 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
                 at,
             },
         ) => {
-            let old = match now {
-                Some(Up(a)) => Some(a),
-                _ => None,
+            let (old, last) = match now {
+                Some(Up(a)) => (Some(a), a.session.as_str()),
+                Some(Away { last_session, .. }) => (None, last_session.as_str()),
+                _ => (None, ""),
             };
+            if older(session, last) {
+                return None;
+            }
             // A re-up (host or herdr restart) keeps what the entry already knows.
             let working = *state == AgentState::Working;
             // One life: the same program in the same pane. A retire is asked of a life (#507).
@@ -136,13 +151,14 @@ pub fn next(now: Option<&Presence>, m: &Move) -> Option<Option<Presence>> {
             }
             Some(Up(a))
         }
-        (Some(Up(a)), Move::Usage { usage }) => Some(Up(Agent {
+        (Some(Up(a)), Move::Usage { session, usage }) if same(a, *session) => Some(Up(Agent {
             usage: Some(usage.clone()),
             ..a.clone()
         })),
         (Some(Up(a)), Move::Down { session, left, at }) if same(a, *session) => Some(Away {
             since: *at,
             left: left.then_some(*at),
+            last_session: a.session.clone(),
         }),
         (Some(Away { since: at, .. } | Presence::LeftUnseen { at }), Move::Expire { now })
             if *now - *at > AWAY_KEPT =>
@@ -180,6 +196,8 @@ impl From<Wire> for Agents {
             let away = Presence::Away {
                 since,
                 left: w.left_pane.get(&id).copied(),
+                // An older `/state` names no ended session: nothing is refused against it.
+                last_session: String::new(),
             };
             map.insert(id, away);
         }
@@ -199,7 +217,7 @@ impl From<Agents> for Wire {
                 Presence::Up(a) => {
                     w.agents.insert(id, a);
                 }
-                Presence::Away { since, left } => {
+                Presence::Away { since, left, .. } => {
                     if let Some(at) = left {
                         w.left_pane.insert(id.clone(), at);
                     }
@@ -324,6 +342,17 @@ impl<'a> IntoIterator for &'a Agents {
     }
 }
 
+impl Agents {
+    /// The session `agent` is up in, or was last in before its down.
+    pub(crate) fn last_session(&self, agent: &str) -> Option<&str> {
+        match self.0.get(agent)? {
+            Presence::Up(a) => Some(&a.session),
+            Presence::Away { last_session, .. } => Some(last_session),
+            Presence::LeftUnseen { .. } => None,
+        }
+    }
+}
+
 /// Fixtures only: the product writes through `apply`.
 #[cfg(test)]
 impl Agents {
@@ -332,7 +361,14 @@ impl Agents {
     }
 
     pub(crate) fn insert_away(&mut self, id: String, since: DateTime<Utc>) {
-        self.0.insert(id, Presence::Away { since, left: None });
+        self.0.insert(
+            id,
+            Presence::Away {
+                since,
+                left: None,
+                last_session: String::new(),
+            },
+        );
     }
 
     pub(crate) fn get_mut(&mut self, id: &str) -> Option<&mut Agent> {
@@ -439,6 +475,7 @@ mod tests {
             all.push((
                 "usage".into(),
                 Move::Usage {
+                    session: None,
                     usage: usage.clone(),
                 },
             ));
@@ -474,6 +511,34 @@ mod tests {
     }
 
     #[test]
+    fn an_older_up_is_refused_while_up_and_after_a_down() {
+        let older = ulid::Ulid::from_parts(2_000, 1).to_string();
+        let current = ulid::Ulid::from_parts(3_000, 1).to_string();
+        let newer = ulid::Ulid::from_parts(4_000, 1).to_string();
+        let is_up = after(None, up(&current));
+        assert!(next(is_up.as_ref(), &up(&older)).is_none());
+        assert!(next(is_up.as_ref(), &up(&newer)).is_some());
+        let away = after(
+            is_up.as_ref(),
+            Move::Down {
+                session: None,
+                left: false,
+                at: t(1),
+            },
+        );
+        assert!(next(away.as_ref(), &up(&older)).is_none());
+        assert!(next(away.as_ref(), &up(&newer)).is_some());
+    }
+
+    #[test]
+    fn session_order_reads_decoded_ulids_not_their_text() {
+        let current = ulid::Ulid::from_parts(2_000, 2).to_string();
+        let older_same_ms = ulid::Ulid::from_parts(2_000, 1).to_string().to_lowercase();
+        let is_up = after(None, up(&current));
+        assert!(next(is_up.as_ref(), &up(&older_same_ms)).is_none());
+    }
+
+    #[test]
     fn a_re_up_keeps_the_kind_and_the_usage() {
         let up = |kind, session| Move::Up {
             host: "h",
@@ -491,7 +556,13 @@ mod tests {
             cwd: Some("/w".into()),
             ts: t(1),
         };
-        let a = after(a.as_ref(), Move::Usage { usage });
+        let a = after(
+            a.as_ref(),
+            Move::Usage {
+                session: None,
+                usage,
+            },
+        );
         let Some(Presence::Up(a)) = after(a.as_ref(), up(None, "B")) else {
             panic!("up");
         };

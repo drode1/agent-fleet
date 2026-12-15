@@ -2021,6 +2021,7 @@ mod tests {
                 cpu_pct: None,
                 procs: None,
                 cwd: Some(cwd.into()),
+                session: None,
             })
         };
         // First seen elsewhere: the tree is not its home.
@@ -2033,6 +2034,7 @@ mod tests {
                 cpu_pct: None,
                 procs: None,
                 cwd: Some("/w/gone/src".into()),
+                session: None,
             }),
         ));
         assert_eq!(
@@ -2049,6 +2051,7 @@ mod tests {
                 cpu_pct: None,
                 procs: None,
                 cwd: Some("/w/other".into()),
+                session: None,
             }),
         ));
         assert_eq!(

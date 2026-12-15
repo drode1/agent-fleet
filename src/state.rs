@@ -3708,7 +3708,8 @@ impl State {
                     at: ts,
                 });
             }
-            Known::AgentUp(d) => {
+            // Not a refused up: the agent table holds, or last held, another session.
+            Known::AgentUp(d) if self.agents.last_session(&d.agent) == Some(e.id.as_str()) => {
                 all.push(PrEvent::ReviewerUp {
                     agent: d.agent.clone(),
                 });
@@ -4202,6 +4203,7 @@ impl State {
             }
             Known::AgentUsage(d) => {
                 let usage = Move::Usage {
+                    session: d.session.as_deref(),
                     usage: Usage {
                         rss_kb: d.rss_kb,
                         cpu_pct: d.cpu_pct,
@@ -7091,6 +7093,7 @@ mod tests {
                     cpu_pct: None,
                     procs: None,
                     cwd: Some(cwd.into()),
+                    session: None,
                 }),
             )
         };
@@ -9025,6 +9028,115 @@ mod tests {
         );
         let s = State::fold(events.iter().chain([&down.into_event()]));
         assert!(s.agents.is_empty());
+    }
+
+    #[test]
+    fn an_older_agent_up_does_not_take_the_session_the_agent_is_in() {
+        let a = "agent:h/s/a".to_string();
+        let up = |id: &str, state, pane: &str| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.clone(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state,
+                    pane: Some(pane.into()),
+                }),
+            )
+            .into_event();
+            e.id = id.into();
+            e
+        };
+        let older = ulid::Ulid::from_parts(2_000, 1).to_string();
+        let newer = ulid::Ulid::from_parts(3_000, 1).to_string();
+        let older_up = up(&older, AgentState::Idle, "w:1");
+        let newer_up = up(&newer, AgentState::Working, "w:2");
+        let s = State::fold([&newer_up, &older_up]);
+        assert_eq!(s.agents[&a].session, newer);
+        assert_eq!(s.agents[&a].state, AgentState::Working);
+        assert_eq!(s.agents[&a].pane.as_deref(), Some("w:2"));
+    }
+
+    #[test]
+    fn an_older_agent_up_does_not_revive_the_agents_last_session() {
+        let a = "agent:h/s/a".to_string();
+        let up = |id: &str| {
+            let mut e = ev(
+                ActorKind::Host,
+                Known::AgentUp(AgentUp {
+                    agent: a.clone(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    state: AgentState::Idle,
+                    pane: Some("w:1".into()),
+                }),
+            )
+            .into_event();
+            e.id = id.into();
+            e
+        };
+        let older = ulid::Ulid::from_parts(2_000, 1).to_string();
+        let newer = ulid::Ulid::from_parts(3_000, 1).to_string();
+        let down = ev(
+            ActorKind::Host,
+            Known::AgentDown(AgentDown {
+                agent: a.clone(),
+                reason: None,
+                session: Some(newer.clone()),
+            }),
+        )
+        .into_event();
+        let (newer_up, older_up) = (up(&newer), up(&older));
+        let s = State::fold([&newer_up, &down, &older_up]);
+        assert!(!s.agents.contains_key(&a));
+    }
+
+    #[test]
+    fn a_usage_sample_of_an_older_session_changes_nothing() {
+        let a = "agent:h/s/a".to_string();
+        let older = ulid::Ulid::from_parts(2_000, 1).to_string();
+        let newer = ulid::Ulid::from_parts(3_000, 1).to_string();
+        let mut up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: a.clone(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some("w:1".into()),
+            }),
+        )
+        .into_event();
+        up.id = newer.clone();
+        let usage = |session: Option<&str>, cwd: &str, random: u128| {
+            let mut data = serde_json::json!({ "agent": a, "cwd": cwd });
+            if let Some(session) = session {
+                data["session"] = session.into();
+            }
+            serde_json::from_value(serde_json::json!({
+                "id": ulid::Ulid::from_parts(4_000, random).to_string(),
+                "v": 1,
+                "ts": "2026-01-01T00:00:00Z",
+                "actor": { "kind": "host", "id": "host:h" },
+                "project": "p",
+                "type": "agent.usage",
+                "data": data,
+            }))
+            .unwrap()
+        };
+        let mut s = State::fold([&up]);
+        s.apply(&usage(Some(&newer), "/w/new", 1));
+        assert_eq!(
+            s.agents[&a].usage.as_ref().and_then(|u| u.cwd.as_deref()),
+            Some("/w/new")
+        );
+        s.apply(&usage(Some(&older), "/w/old", 2));
+        assert_eq!(
+            s.agents[&a].usage.as_ref().and_then(|u| u.cwd.as_deref()),
+            Some("/w/new")
+        );
+        assert_eq!(s.first_cwd.get(&a).map(String::as_str), Some("/w/new"));
     }
 
     /// #455 part 3: `agent.down` and `agent.state` that name an older session change nothing;
@@ -16726,6 +16838,92 @@ mod tests {
             panic!("not running")
         };
         assert_eq!(*down_since, None, "the up did not clear the clock");
+    }
+
+    /// #533: a refused older `agent.up` is refused for the PR lifecycle too.
+    #[test]
+    fn a_stale_reviewer_up_does_not_clear_the_down_clock() {
+        use crate::pr_lifecycle::ReviewState;
+        let (mut s, reviewer, _) = running_review();
+        let up = || {
+            from(
+                "host:h",
+                Known::AgentUp(AgentUp {
+                    agent: reviewer.clone(),
+                    host: "h".into(),
+                    kind: None,
+                    pane: None,
+                    state: AgentState::Working,
+                }),
+            )
+            .into_event()
+        };
+        let mut late = up();
+        late.id = ulid::Ulid::from_parts(1, 1).to_string();
+        s.apply(&up());
+        s.apply(
+            &from(
+                "host:h",
+                Known::AgentDown(AgentDown {
+                    agent: reviewer.clone(),
+                    reason: None,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(&late);
+        let ReviewState::Running { down_since, .. } = &s.open_pr("o/r", 7).unwrap().review else {
+            panic!("not running")
+        };
+        assert!(
+            down_since.is_some(),
+            "a refused up stopped the review clock"
+        );
+    }
+
+    /// An older host's sample names no session, a newer one does, and a later one may carry more:
+    /// each parses and folds.
+    #[test]
+    fn old_and_new_shape_usage_samples_both_fold() {
+        let a = "agent:h/s/a";
+        let up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: a.into(),
+                host: "h".into(),
+                kind: None,
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        )
+        .into_event();
+        let mut s = State::fold([&up]);
+        for (cwd, extra) in [
+            ("/w/old", serde_json::json!({})),
+            ("/w/new", serde_json::json!({ "session": up.id })),
+            (
+                "/w/next",
+                serde_json::json!({ "session": up.id, "later": 1 }),
+            ),
+        ] {
+            let mut data = extra;
+            data["agent"] = a.into();
+            data["cwd"] = cwd.into();
+            let e = crate::event::parse_strict(&serde_json::json!({
+                "id": ulid::Ulid::new().to_string(),
+                "v": 1,
+                "ts": "2026-01-01T00:00:00Z",
+                "actor": { "kind": "host", "id": "host:h" },
+                "project": "p",
+                "type": "agent.usage",
+                "data": data,
+            }))
+            .unwrap_or_else(|_| panic!("{cwd} is refused"));
+            s.apply(&e.into_event());
+            let got = s.agents[a].usage.as_ref().and_then(|u| u.cwd.as_deref());
+            assert_eq!(got, Some(cwd));
+        }
     }
 
     #[test]

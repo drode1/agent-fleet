@@ -1,6 +1,7 @@
 //! `agent-fleet host`: one per machine and herdr session. Presence from herdr, disk health, a local replica of the log,
 //! and doorbell delivery into herdr agents.
 
+use crate::presence::older;
 use crate::tell::{Delivery, Key, Mail, Move, next_delivery};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1674,7 +1675,10 @@ impl Host {
             }),
         };
         let born = matches!(body, Known::AgentUp(_));
-        let event = self.presence(body);
+        let event = match body {
+            Known::AgentUp(up) => self.birth(up),
+            seen => self.presence(seen),
+        };
         let id = event.id.clone();
         let written = self.publish(event).await;
         // A session the hub never got would have it refuse every later report of this pane.
@@ -1777,8 +1781,8 @@ impl Host {
             state: l.state,
             pane: Some(pane.to_string()),
         };
-        let event = self.presence(Known::AgentUp(up));
         self.publish_cleared(&l.agent).await;
+        let event = self.birth(up);
         if !self.publish(event.clone()).await {
             return;
         }
@@ -1791,6 +1795,26 @@ impl Host {
                 seen: report,
             },
         );
+    }
+
+    /// An `agent.up` the fold takes: a clock stepped back since the agent's last session (#502)
+    /// would mint it older, and refused, so it is numbered just after that session instead.
+    fn birth(&self, up: AgentUp) -> Envelope<Known> {
+        let agent = up.agent.clone();
+        let mut event = self.presence(Known::AgentUp(up));
+        let next = self.view().ok().and_then(|v| {
+            let last = v.state.agents.last_session(&agent)?;
+            older(&event.id, last)
+                .then(|| ulid::Ulid::from_string(last).ok()?.increment())
+                .flatten()
+        });
+        if let Some(next) = next {
+            eprintln!(
+                "agent-fleet host: the clock is behind the last session of {agent}: its agent.up is numbered after it"
+            );
+            event.id = next.to_string();
+        }
+        event
     }
 
     async fn publish_cleared(&self, agent: &str) {
@@ -4622,6 +4646,14 @@ impl Host {
         clones: &mut CloneScan,
         sweeps: &mut Sweeps,
     ) -> Result<()> {
+        // The pane records before the list answers: a replacement meanwhile gets none of a
+        // sample taken across it.
+        let panes: HashMap<String, Local> = self
+            .panes
+            .read()
+            .agents()
+            .map(|(p, l)| (p.clone(), l.clone()))
+            .collect();
         let list = herdr_call(&self.cfg.herdr_socket, "agent.list", json!({})).await?;
         // Two snapshots a second apart, so CPU is known from the first scan on. Both reads run
         // off the runtime (a /proc walk or lsof blocks); the second needs cwds — `table` fills
@@ -4673,9 +4705,15 @@ impl Host {
             let tree = procs.tree(shell as u32);
             // Every pane herdr reports is managed, whether or not the fleet knows its agent yet.
             agent_pids.extend(&tree);
-            let Some(agent) = self.panes.read().running(pane).map(|l| l.agent.clone()) else {
+            let Some(local) = panes.get(pane) else {
                 continue;
             };
+            if !self.panes.read().running(pane).is_some_and(|l| {
+                l.epoch == local.epoch && l.agent == local.agent && l.session == local.session
+            }) {
+                continue;
+            }
+            let agent = local.agent.clone();
             for dir in tree
                 .iter()
                 .filter_map(|p| procs.0.get(p))
@@ -4702,6 +4740,7 @@ impl Host {
                         cpu_pct: None,
                         procs: None,
                         cwd,
+                        session: None,
                     })))
                     .await;
                 }
@@ -4725,6 +4764,7 @@ impl Host {
                 cpu_pct: Some(cpu_pct),
                 procs: Some(tree.len() as u32),
                 cwd,
+                session: None,
             })))
             .await;
         }
@@ -9910,6 +9950,176 @@ pub(crate) mod tests {
         assert_eq!(types(&host).last().unwrap(), "agent.up");
     }
 
+    /// An `agent.up` of `a` this host did not write, newer than any it will.
+    fn replacement(host: &Host, pane: &str) -> Event {
+        let mut e = host
+            .presence(Known::AgentUp(AgentUp {
+                agent: "agent:h/s/a".into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: Some(pane.into()),
+            }))
+            .into_event();
+        e.id = "7ZZZZZZZZZZZZZZZZZZZZZZZZZ".into();
+        e
+    }
+
+    fn up_session(host: &Host) -> Option<String> {
+        host.view()
+            .unwrap()
+            .state
+            .agents
+            .get("agent:h/s/a")
+            .map(|a| a.session.clone())
+    }
+
+    /// #502: a clock stepped back would mint an `agent.up` older than the session the id has. The
+    /// birth is numbered after it, so the fold takes it and the pane speaks for it.
+    #[tokio::test]
+    async fn a_birth_under_a_stepped_back_clock_still_takes_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let mut ahead = replacement(&host, "w:1");
+        ahead.id = ulid::Ulid::from_parts((1 << 48) - 1, 1).to_string();
+        host.replica.lock().unwrap().append(&ahead).unwrap();
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.born_again("w:1", &info).await;
+        let session = up_session(&host).unwrap();
+        assert!(older(&ahead.id, &session), "{session}");
+        assert_eq!(host.panes.read().running("w:1").unwrap().session, session);
+    }
+
+    /// A pane that vanishes is taken down for its own incarnation only:
+    /// never for the replacement the fold has up elsewhere.
+    #[tokio::test]
+    async fn a_gone_pane_does_not_take_the_replacement_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        let newer = replacement(&host, "w:8");
+        host.replica.lock().unwrap().append(&newer).unwrap();
+        fake.list.lock().unwrap().clear();
+        host.inventory().await.unwrap();
+        assert_eq!(up_session(&host).as_deref(), Some(newer.id.as_str()));
+    }
+
+    /// A birth that could not be written leaves the pane speaking for the session it had.
+    #[tokio::test]
+    async fn an_unwritten_birth_keeps_the_panes_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let before = up_session(&host).unwrap();
+        host.panes.lock().unwrap().remove("w:1");
+        let spool = dir.path().join("spool.jsonl");
+        let _ = std::fs::remove_file(&spool);
+        std::fs::create_dir(&spool).unwrap();
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up("w:1", &info).await;
+        assert_eq!(host.panes.read().running("w:1").unwrap().session, before);
+    }
+
+    /// A hub rolled back to before `session` refuses the field, so no host writes it yet.
+    #[tokio::test]
+    async fn a_usage_sample_is_written_in_the_old_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
+            "agent_status": "idle", "cwd": "/w/old" })];
+        fake.shell_pids
+            .lock()
+            .unwrap()
+            .insert("w:1".into(), u64::from(u32::MAX));
+        host.scan_once(
+            &mut HashMap::new(),
+            &mut Default::default(),
+            &mut Default::default(),
+            &mut Sweeps::load(dir.path()),
+        )
+        .await
+        .unwrap();
+        let events = host.replica.lock().unwrap().all().unwrap();
+        let usage = events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.body {
+                Body::Known(Known::AgentUsage(u)) => Some(u),
+                _ => None,
+            })
+            .expect("a usage sample");
+        assert!(
+            serde_json::to_value(usage)
+                .unwrap()
+                .get("session")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replacement_during_a_scan_gets_none_of_the_old_sample() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
+        *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
+            "agent_status": "idle", "cwd": "/w/old" })];
+        fake.shell_pids
+            .lock()
+            .unwrap()
+            .insert("w:1".into(), u64::from(u32::MAX));
+        let h = host.clone();
+        let path = dir.path().to_path_buf();
+        let scan = tokio::spawn(async move {
+            h.scan_once(
+                &mut HashMap::new(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Sweeps::load(&path),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        host.agent_up("w:1", &info).await;
+        scan.await.unwrap().unwrap();
+        let events = host.replica.lock().unwrap().all().unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(&e.body, Body::Known(Known::AgentUsage(_)))),
+            "a sample across the replacement is nobody's"
+        );
+    }
+
+    /// What the pane reports after a sighting is of the hub's session, so the fold takes it.
+    #[tokio::test]
+    async fn a_relisted_panes_reports_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let hub = host.view().unwrap().state.clone();
+        let info = json!({ "name": "a", "agent": "claude", "agent_status": "idle" });
+        let epoch = host
+            .agent_listed("w:1", &info, Some(&hub), Instant::now())
+            .await;
+        host.observe("w:1", epoch, AgentState::Working).await;
+        let state = host.view().unwrap().state.agents["agent:h/s/a"].state;
+        assert_eq!(state, AgentState::Working);
+        host.agent_down("w:1", "pane closed").await;
+        assert_eq!(up_session(&host), None);
+    }
+
+    /// A rename in one pane takes down that pane's incarnation of the old name, not a newer one.
+    #[tokio::test]
+    async fn a_rename_does_not_down_a_newer_incarnation_of_the_old_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "idle").await;
+        let newer = replacement(&host, "w:8");
+        host.replica.lock().unwrap().append(&newer).unwrap();
+        let info = json!({ "name": "b", "agent": "claude", "agent_status": "idle" });
+        host.adopted("w:1", &info).await;
+        assert_eq!(up_session(&host).as_deref(), Some(newer.id.as_str()));
+    }
+
+    /// #455: a re-listing is the heartbeat of the session the hub itself has for the agent in
+    /// that pane. The hub lacking the agent (its log replaced, an `agent.up` refused) or its
+    /// session, an unknown hub, another program, another pane, or a detection: a birth.
     #[tokio::test]
     async fn closing_an_old_pane_does_not_down_the_agent_alive_in_a_new_one() {
         let dir = tempfile::tempdir().unwrap();

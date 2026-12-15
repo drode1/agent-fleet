@@ -146,6 +146,18 @@ impl std::fmt::Display for Level {
     }
 }
 
+/// A new event id. Ids of one process sort in the order they were issued, also within one
+/// millisecond: an `agent.up` is refused when it is older than the session it would replace.
+pub fn new_id() -> String {
+    static IDS: std::sync::Mutex<Option<ulid::Generator>> = std::sync::Mutex::new(None);
+    let mut ids = IDS.lock().unwrap_or_else(|p| p.into_inner());
+    ids.get_or_insert_with(ulid::Generator::new)
+        .generate()
+        // 2^80 ids in one millisecond.
+        .unwrap_or_else(|_| ulid::Ulid::new())
+        .to_string()
+}
+
 /// Every event: the envelope fields plus a `type` tag and its `data`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[schemars(rename = "Event")]
@@ -555,7 +567,6 @@ pub struct HostStats {
 
 /// What an agent's processes cost: the pane's whole process tree, sampled by its host.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
 pub struct AgentUsage {
     pub agent: String,
     /// Memory, CPU and process count are measured on Linux only; elsewhere just `cwd` is sent.
@@ -569,6 +580,10 @@ pub struct AgentUsage {
     /// Where the agent works.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// The session (`agent.up` id) the sample is of; the fold refuses another one's (#502).
+    /// Read only: hosts write it once every hub they may roll back to reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// An agent's declared level and the lead it reports to. Without `level` the agent's role is
@@ -1745,7 +1760,7 @@ impl Known {
 impl Envelope<Known> {
     pub fn new(actor: Actor, project: impl Into<String>, body: Known) -> Self {
         Self {
-            id: ulid::Ulid::new().to_string(),
+            id: new_id(),
             v: TYPE_VERSION,
             ts: Utc::now(),
             actor,
@@ -2029,6 +2044,28 @@ mod tests {
         assert_eq!(v["data"]["title"], "t");
         assert_eq!(v["v"], 1);
         assert!(parse_strict(&v).is_ok());
+    }
+
+    #[test]
+    fn event_ids_are_issued_in_the_order_they_are_made() {
+        let ids: Vec<String> = (0..50)
+            .map(|_| {
+                Envelope::new(
+                    agent(),
+                    "p",
+                    Known::TaskCreated(TaskCreated {
+                        title: "t".into(),
+                        url: None,
+                    }),
+                )
+                .id
+            })
+            .collect();
+        assert!(ids.is_sorted(), "ids issued in one process sort in order");
+        assert!(
+            ids.iter().collect::<std::collections::BTreeSet<_>>().len() == ids.len(),
+            "no id repeats"
+        );
     }
 
     #[test]
