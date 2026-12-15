@@ -1448,8 +1448,7 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
     // A pane agent no `spawn` made (started by hand): nothing retires or caps it. Listed once
     // its host rang the lead (`UNMANAGED`), like `unanswered`.
     for (id, a) in &s.agents {
-        if s.idle_rung
-            .contains_key(&format!("{id}{}", crate::state::UNMANAGED_KEY))
+        if s.idle.get(id).is_some_and(|e| e.unmanaged.is_some())
             && crate::spawn::find_spawn(s, id).is_none()
         {
             let wt = worktree_of(s, a)
@@ -3922,10 +3921,7 @@ mod tests {
                 .iter()
                 .all(|f| f.kind != "unmanaged")
         );
-        s.idle_rung.insert(
-            format!("agent:h/s/a{}", crate::state::UNMANAGED_KEY),
-            Utc::now(),
-        );
+        s.idle.entry("agent:h/s/a".into()).or_default().unmanaged = Some(Utc::now());
         let f = findings(&s, Utc::now());
         let u = f.iter().find(|f| f.kind == "unmanaged").unwrap();
         assert_eq!(u.subject, "agent:h/s/a");

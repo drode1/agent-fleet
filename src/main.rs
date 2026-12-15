@@ -11,6 +11,7 @@ mod hog;
 mod host;
 mod hub;
 mod idle;
+mod idle_state;
 mod kill;
 mod merge;
 mod orphanpr;

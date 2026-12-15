@@ -4338,6 +4338,31 @@
           ],
           "type": "object"
         },
+        "Episode": {
+          "description": "One incarnation of an agent: gone with `agent.down` or a new one.",
+          "properties": {
+            "asked_once": {
+              "default": false,
+              "description": "Rung `IDLE` since it came up: a standing lead is asked once.",
+              "type": "boolean"
+            },
+            "ring": {
+              "$ref": "#/$defs/Ring",
+              "default": {
+                "ring": "quiet"
+              }
+            },
+            "unmanaged": {
+              "description": "When the host said it runs with no spawn record; said once.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
         "Expect": {
           "additionalProperties": false,
           "description": "How long a task is expected to stay open, fixed when it is spawned.",
@@ -6352,6 +6377,67 @@
             }
           ]
         },
+        "Ring": {
+          "oneOf": [
+            {
+              "properties": {
+                "ring": {
+                  "const": "quiet",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ring"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "ring": {
+                  "const": "idle",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ring",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The same `HELD` text rung `n` times in a row: the host backs off.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "n": {
+                  "format": "uint32",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "ring": {
+                  "const": "held",
+                  "type": "string"
+                },
+                "text": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "ring",
+                "text",
+                "n",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "Role": {
           "description": "An agent's declared level and the lead it reports to; `by` and `since` record the\n`agent.role` event that set it.",
           "properties": {
@@ -7863,7 +7949,7 @@
             "type": "array"
           },
           "default": {},
-          "description": "The last `HELD` text rung per agent and how many times in a row: the host backs off an\nunchanged one. Gone once the agent works, changes state, goes down or is rung `IDLE`.",
+          "description": "The last `HELD` text rung per agent and how many times in a row.",
           "type": "object"
         },
         "hogs": {
@@ -7888,13 +7974,23 @@
           "description": "Hung processes by `<host>:<pid>` of the topmost one, `since` always set.",
           "type": "object"
         },
+        "idle": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Episode"
+          },
+          "type": [
+            "object",
+            "null"
+          ],
+          "writeOnly": true
+        },
         "idle_rung": {
           "additionalProperties": {
             "format": "date-time",
             "type": "string"
           },
           "default": {},
-          "description": "When the host last rang an agent's lead `IDLE`/`HELD` (key: the agent id) or `UNMANAGED`\n(key: the id + `UNMANAGED_KEY`); gone once the agent works or goes down.",
+          "description": "When the host last rang an agent's lead `IDLE`/`HELD` (key: the agent id) or `UNMANAGED`\n(key: the id + `#unmanaged`).",
           "type": "object"
         },
         "job_sessions": {
@@ -7914,7 +8010,7 @@
         },
         "lead_idled": {
           "default": [],
-          "description": "Agents the host has rung `IDLE` since they came up. A standing lead is asked once: this\noutlives a state change, unlike `idle_rung`. Gone on `agent.down`.",
+          "description": "Agents rung `IDLE` since they came up.",
           "items": {
             "type": "string"
           },
@@ -8118,7 +8214,7 @@
             "type": "string"
           },
           "default": {},
-          "description": "When each agent's lead last told it anything: new work after a `MERGED`, so `auto_retire`\nwaits for a fresh one. Gone when the agent goes down.",
+          "description": "When anyone but a host last told each agent anything: new work after a `MERGED`, so\n`auto_retire` waits for a fresh report. Gone when the agent goes down.",
           "type": "object"
         },
         "turns": {

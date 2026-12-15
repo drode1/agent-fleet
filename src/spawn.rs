@@ -4169,23 +4169,27 @@ async fn idle(host: &Host, state: &State) {
         if waiting {
             continue;
         }
+        // What the decision saw: the reducer drops it if the agent worked since.
+        let Some(stretch) = state.agents.get(&agent).map(|a| a.stretch().to_rfc3339()) else {
+            continue;
+        };
         match act {
             crate::idle::Act::Ring { to, kind, text } => {
-                host.publish(host.presence(Known::MsgSent(MsgSent {
+                let ring = host.presence(Known::MsgSent(MsgSent {
                     to,
                     kind: kind.into(),
                     reference: agent.clone(),
                     text,
                     closes: Vec::new(),
                     group: None,
-                })))
-                .await;
+                }));
+                host.publish(ring.re(stretch)).await;
             }
             crate::idle::Act::Retire => {
                 let Some(sp) = find_spawn(state, &agent) else {
                     continue;
                 };
-                host.publish(Envelope::new(
+                let ask = Envelope::new(
                     host.actor(),
                     &sp.project,
                     Known::RetireRequested(crate::event::RetireRequested {
@@ -4195,8 +4199,8 @@ async fn idle(host: &Host, state: &State) {
                         rule: Some(crate::idle::AUTO_RETIRE_RULE.into()),
                         replace_lead: None,
                     }),
-                ))
-                .await;
+                );
+                host.publish(ask.re(stretch)).await;
             }
         }
     }

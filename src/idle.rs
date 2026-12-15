@@ -9,8 +9,9 @@ use serde::Deserialize;
 
 use crate::doctor::{escalate, held, worktree_of};
 use crate::event::{AgentState, Level};
+use crate::idle_state::Ring;
 use crate::spawn::short;
-use crate::state::{State, UNMANAGED_KEY};
+use crate::state::State;
 use crate::ui::ago;
 
 /// `[idle]` in fleet.toml.
@@ -91,7 +92,7 @@ pub fn due(
         let sp = crate::spawn::find_spawn(s, id);
         if sp.is_none()
             && let Some(to) = &lead
-            && !s.idle_rung.contains_key(&format!("{id}{UNMANAGED_KEY}"))
+            && s.idle.get(id).is_none_or(|e| e.unmanaged.is_none())
         {
             let wt = wt.clone().unwrap_or_else(|| "?".into());
             out.push((
@@ -173,19 +174,20 @@ pub fn due(
             continue;
         }
         // A standing lead idles on purpose: asked once since it came up, and never "retire?".
-        if is_lead && held.is_none() && s.lead_idled.contains(id) {
+        if is_lead && held.is_none() && s.idle.get(id).is_some_and(|e| e.asked_once) {
             continue;
         }
         // A wait that does not change is not news: the same HELD text backs off, 2x, 4x, 8x the
         // base gap, up to `HELD_CAP`. New text, or the agent working, starts over.
-        let gap = match (&held, s.held_streak.get(id)) {
-            (Some(h), Some((t, n))) if *t == format!("{name}: {h}") => {
+        let ring = s.idle.get(id).map(|e| e.ring());
+        let gap = match (&held, ring) {
+            (Some(h), Some(Ring::Held { text, n, .. })) if *text == format!("{name}: {h}") => {
                 (stale * 2 * 2i32.saturating_pow(n.saturating_sub(1).min(16)))
                     .min(HELD_CAP.max(stale * 2))
             }
             _ => stale * 2,
         };
-        if s.idle_rung.get(id).is_some_and(|t| now - *t < gap) {
+        if ring.and_then(Ring::at).is_some_and(|t| now - t < gap) {
             continue;
         }
         let (kind, text) = match held {
@@ -233,7 +235,21 @@ pub fn due(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::idle_state::RingEvent;
     use crate::state::{Agent, Report};
+
+    fn rung(s: &mut State, id: &str, at: DateTime<Utc>) {
+        let e = s.idle.entry(id.into()).or_default();
+        e.apply(RingEvent::HostIdle { at }, false);
+    }
+
+    fn held_rung(s: &mut State, id: &str, at: DateTime<Utc>, text: &str, n: u32) {
+        let e = s.idle.entry(id.into()).or_default();
+        e.apply(RingEvent::Reset, false);
+        for _ in 0..n {
+            e.apply(RingEvent::HostHeld { at, text }, false);
+        }
+    }
 
     fn t0() -> DateTime<Utc> {
         "2026-11-22T10:00:00Z".parse().unwrap()
@@ -302,8 +318,7 @@ mod tests {
         assert_eq!((to.as_str(), *kind), ("agent:h/s/lead", "IDLE"));
         assert!(text.contains("retire?") && text.starts_with("a "), "{text}");
         // rung at +20: not again until +60
-        s.idle_rung
-            .insert("agent:h/s/a".into(), t0() + Duration::minutes(20));
+        rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(20));
         assert!(acts(&s, 59, Config::default()).is_empty());
         assert_eq!(acts(&s, 60, Config::default()).len(), 1);
     }
@@ -338,8 +353,7 @@ mod tests {
     fn an_idle_still_queued_is_not_rung_again() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
-        s.idle_rung
-            .insert("agent:h/s/a".into(), t0() + Duration::minutes(20));
+        rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(20));
         s.mail.insert(
             "m1".into(),
             crate::tell::Mail::sent(crate::state::Msg {
@@ -510,10 +524,13 @@ mod tests {
         // Ring n at `at`; the next is due `gap` later, not a minute before.
         let mut at = 20;
         for (n, gap) in [(1, 40), (2, 80), (3, 160), (4, 320), (5, 480), (6, 480)] {
-            s.idle_rung
-                .insert("agent:h/s/a".into(), t0() + Duration::minutes(at));
-            s.held_streak
-                .insert("agent:h/s/a".into(), (held_text.into(), n));
+            held_rung(
+                &mut s,
+                "agent:h/s/a",
+                t0() + Duration::minutes(at),
+                held_text,
+                n,
+            );
             assert!(
                 acts(&s, at + gap - 1, Config::default()).is_empty(),
                 "n={n}"
@@ -523,8 +540,7 @@ mod tests {
         }
         // The blocker text changes: back to the base gap.
         s.blockers.insert("b1".into(), blocker("waits for the key"));
-        s.idle_rung
-            .insert("agent:h/s/a".into(), t0() + Duration::minutes(at));
+        rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(at));
         assert_eq!(acts(&s, at + 40, Config::default()).len(), 1);
     }
 
@@ -560,10 +576,13 @@ mod tests {
             stale_min: 300,
             ..Config::default()
         };
-        s.idle_rung
-            .insert("agent:h/s/a".into(), t0() + Duration::minutes(300));
-        s.held_streak
-            .insert("agent:h/s/a".into(), ("a: held: x".into(), 5));
+        held_rung(
+            &mut s,
+            "agent:h/s/a",
+            t0() + Duration::minutes(300),
+            "a: held: x",
+            5,
+        );
         assert!(acts(&s, 300 + 599, c.clone()).is_empty());
         assert_eq!(acts(&s, 300 + 600, c).len(), 1);
     }
@@ -994,8 +1013,7 @@ mod tests {
             panic!("{got:?}")
         };
         assert_eq!(*kind, "UNMANAGED");
-        s.idle_rung
-            .insert(format!("agent:h/s/a{UNMANAGED_KEY}"), t0());
+        s.idle.entry("agent:h/s/a".into()).or_default().unmanaged = Some(t0());
         assert!(acts(&s, 90, Config::default()).is_empty());
         // hand-started but given a role: it joined the fleet, and is rung IDLE
         s.roles.insert(
@@ -1027,7 +1045,7 @@ mod tests {
         assert_eq!(*kind, "IDLE");
         assert!(!text.contains("retire?"), "{text}");
         // however long it idles, or flips state in between, never again
-        s.lead_idled.insert("agent:h/s/a".into());
+        s.idle.entry("agent:h/s/a".into()).or_default().asked_once = true;
         assert!(acts(&s, 5000, Config::default()).is_empty());
     }
 
@@ -1095,8 +1113,7 @@ mod tests {
     fn stale_min_zero_is_one_minute_not_a_ring_per_tick() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
-        s.idle_rung
-            .insert("agent:h/s/a".into(), t0() + Duration::minutes(5));
+        rung(&mut s, "agent:h/s/a", t0() + Duration::minutes(5));
         let zero = Config {
             stale_min: 0,
             ..Config::default()
@@ -1225,8 +1242,7 @@ mod tests {
         };
         assert_eq!(*kind, "UNMANAGED");
         assert!(text.contains("/w/x"), "{text}");
-        s.idle_rung
-            .insert(format!("agent:h/s/a{UNMANAGED_KEY}"), t0());
+        s.idle.entry("agent:h/s/a".into()).or_default().unmanaged = Some(t0());
         assert!(acts(&s, 12, on).is_empty());
     }
 }
