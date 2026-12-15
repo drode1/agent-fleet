@@ -23,7 +23,7 @@ use crate::event::*;
 use crate::pane::{Local, Pane, PaneMove, PaneStore, PaneWrite};
 use crate::scan;
 use crate::state::State;
-use crate::store::{Store, UnknownCursor};
+use crate::store::{Standing, Store, UnknownCursor};
 
 /// herdr socket protocol this build understands.
 pub const HERDR_PROTOCOL: u64 = 22;
@@ -1452,9 +1452,18 @@ impl Host {
     /// later call reads only the rows that arrived since — the loops never scan the table again.
     pub(crate) fn view(&self) -> Result<Arc<View>> {
         let mut cur = self.view.lock().unwrap();
-        let last = cur.state.last.clone();
         let new = {
             let replica = self.replica.lock().unwrap();
+            // A refused row may already be folded: start over without it.
+            // ponytail: reads every verdict each call; the file only grows on a refusal.
+            for v in self.client.apply_verdicts(&replica)? {
+                eprintln!(
+                    "agent-fleet host: the hub refused {} ({} {}); dropped from this host's state",
+                    v.id, v.status, v.why
+                );
+                *cur = Arc::new(View::default());
+            }
+            let last = cur.state.last.clone();
             match replica.after(last.as_deref(), usize::MAX >> 1) {
                 Ok(new) => new,
                 // The replica was replaced under this connection: fold its new log from scratch.
@@ -1529,19 +1538,29 @@ impl Host {
                 .map(|duplicate| Sent::Accepted { duplicate }),
             _ => self.client.write(&e).await,
         };
-        match sent {
+        let spooled = match sent {
             Ok(Sent::Spooled(why)) => {
                 bump(&self.n.spooled);
                 eprintln!("agent-fleet host: {ty} spooled ({why})");
+                true
             }
-            Ok(Sent::Accepted { .. }) => {}
+            Ok(Sent::Accepted { .. }) => false,
             Err(err) => {
                 bump(&self.n.write_failures);
                 eprintln!("agent-fleet host: {ty} NOT written: {err:#}");
                 return false;
             }
-        }
-        if let Err(err) = self.replica.lock().unwrap().append(&e.into_event()) {
+        };
+        let e = e.into_event();
+        let appended = {
+            let replica = self.replica.lock().unwrap();
+            if spooled {
+                replica.append_local(&e)
+            } else {
+                replica.append(&e)
+            }
+        };
+        if let Err(err) = appended {
             eprintln!("agent-fleet host: replica append: {err}");
         }
         true
@@ -5665,7 +5684,10 @@ impl Host {
     fn ingest(&self, events: &[Event], cursor: Option<&str>) -> Result<()> {
         let replica = self.replica.lock().unwrap();
         for e in events {
-            replica.append(e)?;
+            // Already here: an own write the hub echoes back, so it has it.
+            if !replica.append(e)? {
+                replica.advance(&e.id, Standing::Accepted)?;
+            }
         }
         if let Some(c) = cursor {
             replica.set_meta("cursor", c)?;
@@ -12173,6 +12195,93 @@ pub(crate) mod tests {
                 .any(|e| matches!(e.body, Body::Known(Known::MsgSent(m)) if m.kind == crate::state::TELL_DIGEST)),
             "no digest written"
         );
+    }
+
+    /// A hub that is down (503) until `verdict` is set, then refuses every event with a 409.
+    async fn refusing_hub(verdict: Arc<std::sync::atomic::AtomicBool>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = axum::Router::new().route(
+            "/events",
+            axum::routing::post(move || async move {
+                let status = if verdict.load(Ordering::Relaxed) {
+                    axum::http::StatusCode::CONFLICT
+                } else {
+                    axum::http::StatusCode::SERVICE_UNAVAILABLE
+                };
+                (status, axum::Json(json!({ "error": "a tightened rule" })))
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    /// A spooled write the hub later refuses leaves the host's State, whoever drained the spool,
+    /// and stays out after a restart.
+    #[tokio::test]
+    async fn a_refused_replay_is_folded_out_of_the_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let verdict = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let base = refusing_hub(verdict.clone()).await;
+        let spool = dir.path().join("spool.jsonl");
+        let replica = dir.path().join("replica.db");
+        let cfg = Config {
+            host: "h".into(),
+            session: "s".into(),
+            herdr_socket: dir.path().join("none.sock"),
+            replica: replica.clone(),
+            data_dir: dir.path().to_path_buf(),
+            repos: Vec::new(),
+            checkouts: Default::default(),
+            config_dir: None,
+            locks: Vec::new(),
+            stall_min: 15,
+            waiting_min: 10,
+            stuck_act: false,
+        };
+        let client = Client::new(&base, "t".into(), spool.clone());
+        let host = Host::new(cfg, client, Store::open(&replica).unwrap());
+        let tell = host.presence(Known::MsgSent(MsgSent {
+            to: "agent:h/s/b".into(),
+            kind: "FYI".into(),
+            reference: "task:p/1".into(),
+            text: "hi".into(),
+            closes: Vec::new(),
+            group: None,
+        }));
+        let id = tell.id.clone();
+        assert!(host.publish(tell).await);
+        let seen = host.view().unwrap();
+        assert!(seen.state.msgs().contains_key(&id), "local: folded");
+        // A second write the hub got after all (its answer was lost): the stream echoes it.
+        let echoed = host.presence(Known::MsgSent(MsgSent {
+            to: "agent:h/s/b".into(),
+            kind: "FYI".into(),
+            reference: "task:p/2".into(),
+            text: "landed".into(),
+            closes: Vec::new(),
+            group: None,
+        }));
+        let landed = echoed.id.clone();
+        assert!(host.publish(echoed.clone()).await);
+        host.ingest(&[echoed.into_event()], None).unwrap();
+
+        verdict.store(true, Ordering::Relaxed);
+        // Another process on the machine drains the shared spool.
+        let other = Client::new(&base, "t".into(), spool);
+        assert_eq!(other.flush_spool().await.unwrap().rejected, 2);
+        let after = host.view().unwrap();
+        assert!(!after.state.msgs().contains_key(&id), "refused: unfolded");
+        assert!(after.events.iter().all(|e| e.id != id));
+        assert!(after.state.msgs().contains_key(&landed), "the hub has it");
+        let kept: Vec<String> = Store::open(&replica)
+            .unwrap()
+            .all()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(kept, vec![landed], "a restart folds the same");
     }
 
     #[test]

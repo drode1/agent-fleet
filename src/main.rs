@@ -1112,7 +1112,7 @@ impl Ctx {
             Ok(s) => Ok((s, None)),
             // Only an unreachable hub falls back; a 401 or a 500 is a problem to see, not hide.
             Err(err) if unreachable(&err) && self.paths.replica().exists() => {
-                let s = State::fold(&Store::open(&self.paths.replica())?.all()?);
+                let s = State::fold(&self.replica_events()?);
                 let age = s
                     .last
                     .as_deref()
@@ -1126,6 +1126,13 @@ impl Ctx {
         }
     }
 
+    /// The local replica's log, without what the hub has refused since the host last ran.
+    fn replica_events(&self) -> Result<Vec<Event>> {
+        let replica = Store::open(&self.paths.replica())?;
+        self.client()?.apply_verdicts(&replica)?;
+        replica.all()
+    }
+
     /// The hub's event log, or the local replica's when the hub is unreachable.
     async fn events(&self) -> Result<Vec<Event>> {
         let unreachable = |err: &anyhow::Error| {
@@ -1134,9 +1141,7 @@ impl Ctx {
         };
         match self.client()?.all_events().await {
             Ok(events) => Ok(events),
-            Err(err) if unreachable(&err) && self.paths.replica().exists() => {
-                Ok(Store::open(&self.paths.replica())?.all()?)
-            }
+            Err(err) if unreachable(&err) && self.paths.replica().exists() => self.replica_events(),
             Err(err) => Err(err),
         }
     }

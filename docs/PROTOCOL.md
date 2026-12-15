@@ -728,11 +728,14 @@ low.
   rewritten by write-then-rename, and replay is idempotent, so a crash mid-replay is harmless.
   Only a verdict (400, 403, 409, 413, 415, 422 with the hub's error body) or an unreadable line
   moves an event to `spool.rejected.jsonl`. While events wait, every later write says why.
+  A refusal also goes to `spool.verdicts.jsonl` (id, status, reason), for the host's replica.
 - **Exclusive writes never spool.** `agent-fleet task add` with the hub unreachable fails: two
   partitioned copies cannot both grant the same task. It also waits for the spool to drain, so
   it never overtakes a spooled release.
 - **Replica.** The host agent pulls `GET /events?after=<cursor>` and then follows the SSE feed
-  into its own SQLite copy. Its own writes go into the replica at once, unless they could not
+  into its own SQLite copy. Each row of the host's own writes has a standing: `local` (spooled,
+  folded), accepted (the hub echoed it) or refused (a verdict on its replay: no longer folded).
+  A local row moves to accepted or refused; both are final. Its own writes go into the replica at once, unless they could not
   be written. Copies merge by event id, with no conflicts. If the hub answers `410` (its log was
   replaced), the host re-reads the whole log. Read commands (`ps`, `task ls/show`, `state`,
   `ui`) ask the hub and fall back to the replica only when the hub is unreachable, saying how
@@ -2561,7 +2564,7 @@ hub, with nothing set in their environment.
 
 Everything of an instance lives in one data directory: `AGENT_FLEET_HOME`, or the platform data
 directory (`directories` crate) for the default instance and `instances/<name>` under it for
-the others: `hub.db`, `replica.db`, `spool.jsonl`, `spool.rejected.jsonl`, `token`,
+the others: `hub.db`, `replica.db`, `spool.jsonl`, `spool.rejected.jsonl`, `spool.verdicts.jsonl`, `token`,
 `hub-tokens` (the hub's scoped tokens), `hub` (the
 hub's URL), and the lock files `spool.lock` and `spool.flush`. `AGENT_FLEET_TOKEN_FILE` and `agent-fleet hub --db` move
 the token and the hub database elsewhere.

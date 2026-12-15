@@ -10,10 +10,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use reqwest::StatusCode;
 use rustix::fs::{FlockOperation, flock};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::event::{Envelope, Event, Known};
 use crate::state::State;
+use crate::store::{Standing, Store};
 
 /// Where this machine keeps one instance's files. `AGENT_FLEET_HOME` names the directory outright;
 /// otherwise the platform data directory holds the default instance, and `instances/<name>`
@@ -202,6 +204,30 @@ impl Drop for Held {
     }
 }
 
+/// Appends `line` and syncs it. A writer killed mid-line leaves a tail with no newline; start
+/// on a fresh line so this one is not glued onto it.
+fn append_line(path: &Path, line: &str) -> Result<()> {
+    let mut f = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(path)?;
+    let mut out = String::new();
+    let len = f.metadata()?.len();
+    if len > 0 {
+        let mut last = [0u8; 1];
+        f.read_exact_at(&mut last, len - 1)?;
+        if last[0] != b'\n' {
+            out.push('\n');
+        }
+    }
+    out.push_str(line);
+    out.push('\n');
+    f.write_all(out.as_bytes())?;
+    f.sync_data()?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct Client {
     base: String,
@@ -226,6 +252,14 @@ pub struct Flushed {
     pub left: usize,
     /// Why replay stopped with events left, so callers can say it instead of guessing.
     pub stuck: Option<String>,
+}
+
+/// The hub's verdict on one replayed event, as `spool.verdicts.jsonl` keeps it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Verdict {
+    pub id: String,
+    pub status: u16,
+    pub why: String,
 }
 
 /// A non-success answer from the hub. On POST it is a verdict on the event (400, 403, 409, 413,
@@ -450,28 +484,8 @@ impl Client {
     }
 
     fn spool_append(&self, raw: &Value) -> Result<()> {
-        self.locked(|| {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .read(true)
-                .append(true)
-                .open(&self.spool)?;
-            // A writer killed mid-line leaves a tail with no newline; start on a fresh line so
-            // this event is not glued onto it.
-            let mut line = String::new();
-            let len = f.metadata()?.len();
-            if len > 0 {
-                let mut last = [0u8; 1];
-                f.read_exact_at(&mut last, len - 1)?;
-                if last[0] != b'\n' {
-                    line.push('\n');
-                }
-            }
-            line.push_str(&serde_json::to_string(raw)?);
-            line.push('\n');
-            f.write_all(line.as_bytes())?;
-            Ok(())
-        })
+        let line = serde_json::to_string(raw)?;
+        self.locked(|| append_line(&self.spool, &line))
     }
 
     fn reject(&self, line: &str, why: &str) -> Result<()> {
@@ -482,6 +496,36 @@ impl Client {
             .open(self.spool.with_extension("rejected.jsonl"))?;
         writeln!(rej, "{line}")?;
         Ok(())
+    }
+
+    /// Every refusal recorded so far. A line torn by a full disk or a kill is skipped: its event
+    /// was still spooled, so a later replay recorded it again on a fresh line.
+    pub fn verdicts(&self) -> Result<Vec<Verdict>> {
+        let path = self.spool.with_extension("verdicts.jsonl");
+        match std::fs::read(&path) {
+            Ok(t) => Ok(t
+                .split(|&b| b == b'\n')
+                .filter_map(|l| serde_json::from_slice(l).ok())
+                .collect()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
+        }
+    }
+
+    /// Marks every refused event in `replica`, whichever process replayed it. Returns the ones
+    /// that changed.
+    pub fn apply_verdicts(&self, replica: &Store) -> Result<Vec<Verdict>> {
+        let mut changed = Vec::new();
+        for v in self.verdicts()? {
+            let to = Standing::Refused {
+                status: v.status,
+                why: v.why.clone(),
+            };
+            if replica.advance(&v.id, to)? {
+                changed.push(v);
+            }
+        }
+        Ok(changed)
     }
 
     /// Replays the spool in order. Stops at the first transient failure and keeps the rest.
@@ -511,6 +555,8 @@ impl Client {
         let lines = self.locked(|| self.spool_lines())?;
         let mut out = Flushed::default();
         let mut done = 0;
+        // Recorded only as the lines leave the spool: a replay cut short judges them again.
+        let mut refused = Vec::new();
         for line in &lines {
             match serde_json::from_str::<Value>(line) {
                 Err(e) => {
@@ -520,6 +566,13 @@ impl Client {
                 Ok(raw) => match self.post(&raw).await {
                     Post::Ok { .. } => out.sent += 1,
                     Post::Refused(r) => {
+                        if let Some(id) = raw["id"].as_str() {
+                            refused.push(serde_json::to_string(&Verdict {
+                                id: id.into(),
+                                status: r.status.as_u16(),
+                                why: r.message.clone(),
+                            })?);
+                        }
                         self.reject(line, &format!("{} {r}", raw["id"]))?;
                         out.rejected += 1;
                     }
@@ -534,6 +587,11 @@ impl Client {
         // Drop the replayed head and keep whatever was appended meanwhile. Write, then rename:
         // a crash at any point leaves a whole spool, and replaying it again is harmless.
         out.left = self.locked(|| {
+            let verdicts = self.spool.with_extension("verdicts.jsonl");
+            for v in &refused {
+                append_line(&verdicts, v)
+                    .with_context(|| format!("write {}", verdicts.display()))?;
+            }
             let now = self.spool_lines()?;
             let tmp = self.spool.with_extension("tmp");
             let mut f = File::create(&tmp)?;
@@ -702,7 +760,6 @@ mod tests {
         assert_eq!(session_instance(base, "../instances/web"), None);
         assert_eq!(session_instance(base, ""), None);
     }
-    use crate::store::Store;
 
     async fn start_hub(
         listener: tokio::net::TcpListener,
@@ -983,6 +1040,63 @@ mod tests {
             "no flush may find the lock still held by a child"
         );
         hub.abort();
+    }
+
+    /// A hub that answers the first post with a 409, then hangs once, then accepts.
+    async fn flaky_judge() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let posts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/events",
+            axum::routing::post(move || async move {
+                let n = posts.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n == 1 {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                }
+                let status = if n == 0 { 409 } else { 200 };
+                (
+                    StatusCode::from_u16(status).unwrap(),
+                    axum::Json(serde_json::json!({ "error": "not yet" })),
+                )
+            }),
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        base
+    }
+
+    /// A refusal counts only once its line leaves the spool: a replay cut short judges the
+    /// line again, and that answer may differ.
+    #[tokio::test]
+    async fn a_replay_cut_short_records_no_verdict() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        let c = Client::new(&flaky_judge().await, "tok".into(), spool);
+        c.queue(&block(1)).unwrap();
+        c.queue(&block(2)).unwrap();
+        let cut = tokio::time::timeout(Duration::from_secs(1), c.flush_spool()).await;
+        assert!(cut.is_err(), "cancelled mid-replay");
+        assert!(c.verdicts().unwrap().is_empty());
+        assert_eq!(c.flush_spool().await.unwrap().sent, 2);
+        assert!(c.verdicts().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_torn_verdict_line_does_not_swallow_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = dir.path().join("spool.jsonl");
+        // Torn inside a multi-byte character, as a full disk would leave it.
+        std::fs::write(
+            spool.with_extension("verdicts.jsonl"),
+            b"{\"id\":\"x\",\"why\":\"\xd0",
+        )
+        .unwrap();
+        let c = Client::new(&flaky_judge().await, "tok".into(), spool);
+        let e = block(1);
+        c.queue(&e).unwrap();
+        assert_eq!(c.flush_spool().await.unwrap().rejected, 1);
+        let ids: Vec<_> = c.verdicts().unwrap().into_iter().map(|v| v.id).collect();
+        assert_eq!(ids, vec![e.id]);
     }
 
     #[tokio::test]
