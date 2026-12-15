@@ -4815,7 +4815,7 @@ impl Host {
                         cpu_pct: None,
                         procs: None,
                         cwd,
-                        session: None,
+                        session: Some(local.session.clone()),
                     })))
                     .await;
                 }
@@ -4839,7 +4839,7 @@ impl Host {
                 cpu_pct: Some(cpu_pct),
                 procs: Some(tree.len() as u32),
                 cwd,
-                session: None,
+                session: Some(local.session.clone()),
             })))
             .await;
         }
@@ -10127,9 +10127,10 @@ pub(crate) mod tests {
         assert_eq!(host.panes.read().running("w:1").unwrap().session, before);
     }
 
-    /// A hub rolled back to before `session` refuses the field, so no host writes it yet.
+    /// The sample names the pane's session: the hub folds it, and a late sample of an older
+    /// session is refused (#502).
     #[tokio::test]
-    async fn a_usage_sample_is_written_in_the_old_shape() {
+    async fn a_usage_sample_names_the_panes_session() {
         let dir = tempfile::tempdir().unwrap();
         let (host, fake, _) = host_on_fake(dir.path(), "idle").await;
         *fake.list.lock().unwrap() = vec![json!({ "pane_id": "w:1", "agent": "claude",
@@ -10138,6 +10139,7 @@ pub(crate) mod tests {
             .lock()
             .unwrap()
             .insert("w:1".into(), u64::from(u32::MAX));
+        let session = host.panes.read().running("w:1").unwrap().session.clone();
         host.scan_once(
             &mut HashMap::new(),
             &mut Default::default(),
@@ -10155,12 +10157,7 @@ pub(crate) mod tests {
                 _ => None,
             })
             .expect("a usage sample");
-        assert!(
-            serde_json::to_value(usage)
-                .unwrap()
-                .get("session")
-                .is_none()
-        );
+        assert_eq!(usage.session.as_deref(), Some(session.as_str()));
     }
 
     #[tokio::test]

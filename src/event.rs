@@ -581,7 +581,7 @@ pub struct AgentUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     /// The session (`agent.up` id) the sample is of; the fold refuses another one's (#502).
-    /// Read only: hosts write it once every hub they may roll back to reads it.
+    /// Absent from older writers: then whichever session is up takes it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
 }
