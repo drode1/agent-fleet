@@ -1259,11 +1259,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_clients_at_head_claim_is_replaced_by_the_hubs_observation() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let gh = dir.path().join("gh");
-        std::fs::write(&gh, "#!/bin/sh\necho abc123\n").unwrap();
-        std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_script(&gh, "#!/bin/sh\necho abc123\n");
         let gh = gh.to_str().unwrap();
         let claim = |sha: &str| {
             json!({"type": "review.verdict",

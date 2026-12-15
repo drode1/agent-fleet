@@ -186,18 +186,15 @@ fn hub_check_reads_a_log_from_a_build_before_the_at_column_and_refuses_garbage()
 
 #[test]
 fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_other_programs() {
-    use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
     let bin = home.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
     let fake = bin.join("claude");
     let dump = home.path().join("argv");
-    std::fs::write(
+    write_script(
         &fake,
-        format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n", dump.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > {}\n", dump.display()),
+    );
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let go = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
@@ -419,4 +416,22 @@ fn local_retire(host_heard: bool) {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("retired by h"));
+}
+
+/// Writes an executable script from a child process: a write descriptor held here would be
+/// inherited by a child another test thread forks, and running the script then fails with
+/// "Text file busy".
+fn write_script(path: &std::path::Path, body: &str) {
+    let ok = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+            body,
+        ])
+        .arg(path)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "write {}", path.display());
 }

@@ -173,11 +173,7 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
         pr("closed", "CLOSED", &closed, 9)
     );
     let gh_path = t.join("gh");
-    std::fs::write(&gh_path, gh).unwrap();
-    Command::new("chmod")
-        .args(["+x", gh_path.to_str().unwrap()])
-        .status()
-        .unwrap();
+    write_script(&gh_path, &gh);
 
     let config = t.join("config");
     std::fs::create_dir_all(&config).unwrap();
@@ -264,4 +260,22 @@ fn clean_retires_finished_work_in_every_connected_repo_and_keeps_the_rest() {
     }
     assert!(!t.join("merged").exists() && !t.join("closed").exists());
     assert!(t.join("open").exists() && t.join("dirty").exists() && t.join("locked").exists());
+}
+
+/// Writes an executable script from a child process: a write descriptor held here would be
+/// inherited by a child another test thread forks, and running the script then fails with
+/// "Text file busy".
+fn write_script(path: &std::path::Path, body: &str) {
+    let ok = std::process::Command::new("sh")
+        .args([
+            "-c",
+            "printf %s \"$1\" > \"$2\" && chmod 755 \"$2\"",
+            "sh",
+            body,
+        ])
+        .arg(path)
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "write {}", path.display());
 }

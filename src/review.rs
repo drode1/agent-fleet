@@ -1194,16 +1194,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (state, open) in [("OPEN", true), ("MERGED", false), ("CLOSED", false)] {
             let gh = dir.path().join(format!("gh-{state}"));
-            std::fs::write(
+            crate::write_script(
                 &gh,
-                format!("#!/bin/sh\nprintf '{{\"state\":\"{state}\"}}\\n'\n"),
-            )
-            .unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+                &format!("#!/bin/sh\nprintf '{{\"state\":\"{state}\"}}\\n'\n"),
+            );
             assert_eq!(
                 pr_open_with(gh.to_str().unwrap(), "o/r", 7).await.unwrap(),
                 open,

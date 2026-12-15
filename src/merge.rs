@@ -2536,12 +2536,10 @@ esac
 
     #[tokio::test]
     async fn only_the_live_head_is_the_live_head() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let gh = |name: &str, body: &str| {
             let p = dir.path().join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::write_script(&p, &format!("#!/bin/sh\n{body}\n"));
             p.to_str().unwrap().to_string()
         };
         let answers = gh("ok", "echo abc123");

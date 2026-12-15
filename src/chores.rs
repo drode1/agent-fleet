@@ -1384,10 +1384,8 @@ mod tests {
         std::fs::write(&file, "o/r#1\n").unwrap();
         let ran = dir.path().join("ran");
         let script = |name: &str, body: String| {
-            use std::os::unix::fs::PermissionsExt;
             let p = dir.path().join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::write_script(&p, &format!("#!/bin/sh\n{body}\n"));
             p
         };
         let bins = Bins {

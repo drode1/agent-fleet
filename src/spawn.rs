@@ -12574,16 +12574,11 @@ profile = "devin"
             HOST_CFG.replacen("brief = \"b.md\"", "brief = \"b.md\"\nready = \"r.sh\"", 1),
         )
         .unwrap();
-        std::fs::write(co.join("r.sh"), "#!/bin/sh\ntouch \"$1/ready-ran\"\n").unwrap();
+        crate::write_script(&co.join("r.sh"), "#!/bin/sh\ntouch \"$1/ready-ran\"\n");
         let wt = co.join("wt");
         std::fs::create_dir(&wt).unwrap();
         // A worktree copy that would fail proves the checkout's copy is the one that runs.
         std::fs::write(wt.join("r.sh"), "#!/bin/sh\nexit 1\n").unwrap();
-        let st = std::process::Command::new("chmod")
-            .args(["+x", &co.join("r.sh").to_string_lossy()])
-            .status()
-            .unwrap();
-        assert!(st.success());
         let (host, _stub) = run(
             dir.path(),
             &[("worktree.create", vec![created(wt.to_str().unwrap())])],
@@ -12638,14 +12633,8 @@ profile = "devin"
             ),
         )
         .unwrap();
-        std::fs::write(co.join("x.sh"), script).unwrap();
-        std::fs::write(co.join("r.sh"), "#!/bin/sh\nexit 1\n").unwrap();
-        for f in ["x.sh", "r.sh"] {
-            std::process::Command::new("chmod")
-                .args(["+x", &co.join(f).to_string_lossy()])
-                .status()
-                .unwrap();
-        }
+        crate::write_script(&co.join("x.sh"), script);
+        crate::write_script(&co.join("r.sh"), "#!/bin/sh\nexit 1\n");
     }
     #[tokio::test]
     async fn retire_in_runs_the_host_checkouts_script_and_is_quiet_without_one() {
@@ -14062,13 +14051,11 @@ profile = "devin"
     /// entry; the tell is the next pass's, from the folded state.
     #[tokio::test]
     async fn a_queue_retry_claims_before_its_child_and_closes_on_failure() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let _co = checkout(dir.path());
         let (host, _stub) = run(dir.path(), &[]).await;
         let exe = dir.path().join("fleet");
-        std::fs::write(&exe, "#!/bin/sh\necho boom >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_script(&exe, "#!/bin/sh\necho boom >&2\nexit 1\n");
         let mut s = State::default();
         s.queued.insert(
             "Q1".into(),
