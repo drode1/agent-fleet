@@ -439,18 +439,29 @@ pub struct Usage {
     pub ts: DateTime<Utc>,
 }
 
-/// Whether a retire owns the tree this spawn claims: by its worktree path, or by the agent
-/// the retire marked the tree with. A success for it is refused (#505); a failure launches
-/// nothing and is taken, so the claim can be resolved while the retire runs.
+/// Whether a retire owns the tree this spawn claims: by its worktree path — inside the
+/// retiring tree counts, since removing the outer tree removes it too — or by the agent the
+/// retire marked the tree with. A success for it is refused (#505); a failure launches nothing
+/// and is taken, so the claim can be resolved while the retire runs.
 pub fn retire_owns(retiring: &BTreeMap<String, RetiringTree>, r: &SpawnRequested) -> bool {
     match r.worktree.as_deref() {
-        // A spawn that names its tree is owned by that tree's retire only, never by an
-        // agent-marked retire of another path.
-        Some(w) => retiring.contains_key(&worktree_key(&r.host, w)),
+        // A spawn that names its tree is owned by a retire of that tree or one containing it,
+        // never by an agent-marked retire of another path. Containment is component-wise.
+        Some(w) => retire_owns_path(retiring, &r.host, w),
         None => retiring.iter().any(|(k, t)| {
             k.starts_with(&format!("{}:", r.host)) && t.agent.as_deref() == Some(&r.agent)
         }),
     }
+}
+
+/// Whether a retire on `host` owns `claimed`: exactly, or by owning a tree that contains it.
+fn retire_owns_path(retiring: &BTreeMap<String, RetiringTree>, host: &str, claimed: &str) -> bool {
+    let claimed = std::path::Path::new(claimed);
+    let prefix = format!("{host}:");
+    retiring.keys().any(|k| {
+        k.strip_prefix(&prefix)
+            .is_some_and(|path| claimed.starts_with(std::path::Path::new(path)))
+    })
 }
 
 /// Whether a retire owns the tree an ok answer is for: by the answer's spelling, or by the
@@ -461,8 +472,7 @@ fn retire_owns_landed(
     r: &SpawnRequested,
     landed: Option<&str>,
 ) -> bool {
-    landed.is_some_and(|w| retiring.contains_key(&worktree_key(&r.host, w)))
-        || retire_owns(retiring, r)
+    landed.is_some_and(|w| retire_owns_path(retiring, &r.host, w)) || retire_owns(retiring, r)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -5318,13 +5328,25 @@ impl State {
                 && !s.request.in_place
                 && ok(s).as_deref().is_some_and(|w| spellings.contains(w))
         });
-        let held = self.held_by_another(agent, mine.since, |w| spellings.contains(w));
+        // A borrowed submodule checkout is inside its author's tree (#617): retiring that
+        // tree would remove the reviewer's cwd with it, so containment holds it too. The rule is
+        // deliberately general, since removing an outer tree removes any nested worktree in it.
+        // This is a pure path comparison of what the spawns recorded, not a filesystem lookup;
+        // `held_by_another` also treats a reviewer whose spawn says it borrowed this agent's
+        // tree as inside it, since canonical and recorded path spellings can differ.
+        let held = self.held_by_another(agent, mine.since, |w| {
+            let claimed = std::path::Path::new(w);
+            spellings
+                .iter()
+                .any(|tree| claimed.starts_with(std::path::Path::new(*tree)))
+        });
         (made && !held).then(|| (mine.request.repo.clone(), tree, mine.request.issue))
     }
     /// Whether another agent holds a tree `agent` got by its spawn of `since`: up in it now,
     /// or handed it in a newer spawn that is answered ok or not answered yet (the window before
     /// its pane exists). A reviewer that borrowed it (#569) holds it from its request until it
-    /// goes down: it hands nothing on. `names` says whether a path is that tree.
+    /// goes down: it hands nothing on. `names` says whether a path is that tree; the reviewer
+    /// spawn's author metadata also answers that when canonical and recorded spellings differ.
     pub(crate) fn held_by_another(
         &self,
         agent: &str,
@@ -5341,13 +5363,17 @@ impl State {
                     || s.request.worktree.as_deref().is_some_and(&names));
             let pending = s.result.is_none() && s.request.worktree.as_deref().is_some_and(&names);
             let up = self.agents.contains_key(&s.request.agent);
+            let borrowed_root = crate::review::borrowed_root(self, s);
+            let borrows_agent = borrowed_root
+                .and_then(|sp| crate::review::made_parts(&sp.request.why))
+                .is_some_and(|(worker, ..)| worker == agent);
             s.request.agent != agent
-                && if crate::review::borrowed(self, s) {
+                && if borrowed_root.is_some() {
                     let down = self
                         .agents
                         .away_since(&s.request.agent)
                         .is_some_and(|t| t >= s.answered.unwrap_or(s.since));
-                    pending || in_tree && (up || !down)
+                    pending || (in_tree || borrows_agent) && (up || !down)
                 } else {
                     in_tree && up || s.since > since && (in_tree || pending)
                 }
@@ -16074,6 +16100,30 @@ mod tests {
             answered(vec![retiring("/w/a"), failure(), request.clone()]),
             "an early failure is taken while the retire runs"
         );
+    }
+    /// #617 review: removing an outer tree removes a nested checkout with it, so a retire of
+    /// the outer tree owns a spawn claiming the nested one. Containment is component-wise: a
+    /// sibling whose path only starts with the same characters is not inside it.
+    #[test]
+    fn a_retire_owns_a_spawn_tree_inside_it_but_not_a_sibling_prefix() {
+        let retiring = std::collections::BTreeMap::from([(
+            worktree_key("h", "/w/a"),
+            RetiringTree {
+                by: "h".into(),
+                at: Utc::now(),
+                agent: None,
+            },
+        )]);
+        let req = |path: &str| {
+            serde_json::from_value::<SpawnRequested>(serde_json::json!({
+                "name": "rv", "agent": "agent:h/s/rv", "host": "h", "session": "s", "repo": "r",
+                "branch": "b", "profile": "p", "brief": "x", "why": "t", "worktree": path
+            }))
+            .unwrap()
+        };
+        assert!(retire_owns(&retiring, &req("/w/a")));
+        assert!(retire_owns(&retiring, &req("/w/a/src/platform")));
+        assert!(!retire_owns(&retiring, &req("/w/a2/src/platform")));
     }
 
     #[test]

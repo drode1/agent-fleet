@@ -1851,13 +1851,12 @@ base-branch `review` whose profile the working tree lacks is ignored and logged 
 checkout is pulled. When an agent spawned on this host and session from such a profile sends a `READY` tell naming `<owner/repo>#<pr>`
 (the first one in its `ref`, then in its text; any repository's, so a PR in a submodule's repository counts) and a full commit sha (the text's last word of 40 hex digits), the fold's PR lifecycle keeps that READY as durable review evidence: a later ordinary tell does not overwrite it and it does not age out. Before spawning for one, and before telling the lead why it cannot, the host asks GitHub whether the PR is still open (one fresh positive answer lasts a minute, a negative one an hour; a failed check does nothing this tick): a READY of a PR merged or closed outside `agent-fleet merge` owes no review, so it neither resurrects a reviewer nor tells anyone (#610). While the lifecycle still owes the reviewer, the host
 writes the attempt: `spawn.requested`, then (once the hub took it) `task.created` `task:<repo name>/<name>` titled `review <owner/repo>#<pr> at <sha8>`,
-and `task.assigned` to the reviewer with the worker's lead as lead. The reviewer borrows the author's tree only when that tree can hold the PR (#569): the PR is in the worker's repository and the review profile is not pinned to another host. A claude author reviews its own PR with review subagents in its own session,
+and `task.assigned` to the reviewer with the worker's lead as lead. The reviewer borrows the author's tree only when that tree can hold the PR (#569) and the review profile is not pinned to another host: the PR is in the worker's repository, or its repository is an initialized submodule checkout at the PR commit inside that tree (#617). A claude author reviews its own PR with review subagents in its own session,
 and a reviewer spawn is only for an author that cannot run them. The first attempt's spawn is for
 `<review prefix>rv<pr>-<sha8>` of the review profile (a re-asked one at the same sha appends `-r2`,
 then `-r3` and so on, so a finished attempt's agent and task ids are never reused). In the borrowed form it is in the worker's repository, on the
-worker's host, with `worktree` set to the tree the worker's spawn was answered `ok` with and
-`branch` the worker's: the reviewer opens in the author's tree, as a handoff does, and reuses its
-build. A review profile pinned to another host is honored rather than refused (#616): the reviewer starts there in its own fresh worktree. A PR of another repository than the worker's tree (a submodule's, say) likewise cannot borrow that tree, so the reviewer gets a fresh worktree on the pinned host, else the worker's. A fresh spawn leaves `worktree` unset and makes its own `branch` (the reviewer name); its brief fetches the PR's head and checks it out detached. The fresh worktree is in the PR's repository when the worker's host connects that repository (so its fleet.toml can be read), the host that will run the reviewer connects it too, and that fleet.toml knows the review profile (the spawn reads the profile, and `auto_retire` its `[idle]`, from there), else in the worker's repository, fetching the pull ref from the PR repository; a pinned host that connects the worker's repository but not the PR's therefore uses the worker's. It starts nothing, and the host logs why and tells the worker's lead `BLOCKED` once, when
+worker's host, with `worktree` set to the tree the worker's spawn was answered `ok` with — or, for a submodule PR, the initialized checkout inside it — and
+`branch` the worker's: the reviewer opens there, as a handoff does, and reuses its build. Only an initialized gitlink checkout whose own top level is that path and whose HEAD is the PR commit counts; a checkout at another commit falls back to the fresh form, and a path escaping the worker's tree, one never initialized in the tree's local config, one the parent's index does not register as its gitlink, or one whose URL names another repository, is no checkout. A review profile pinned to another host is honored rather than refused (#616): the reviewer starts there in its own fresh worktree. A PR of another repository than the worker's tree without such a submodule checkout likewise cannot borrow that tree, so the reviewer gets a fresh worktree on the pinned host, else the worker's. A fresh spawn leaves `worktree` unset and makes its own `branch` (the reviewer name); its brief fetches the PR's head and checks it out detached. The fresh worktree is in the PR's repository when the worker's host connects that repository (so its fleet.toml can be read), the host that will run the reviewer connects it too, and that fleet.toml knows the review profile (the spawn reads the profile, and `auto_retire` its `[idle]`, from there), else in the worker's repository, fetching the pull ref from the PR repository; a pinned host that connects the worker's repository but not the PR's therefore uses the worker's. It starts nothing, and the host logs why and tells the worker's lead `BLOCKED` once, when
 the borrowed form is required but the worker has no tree of its own (its spawn unanswered, failed, `in_place` or pruned), when the review profile is pinned to a host that has not reported here or whose last `host.health` does not list the checkout repository (that host could only fail the spawn), or when the review profile is claude and the target host's
 last `host.health` lists the checkout repository in `claude_untrusted` (the fleet never answers Claude's
 trust dialog: the operator trusts the repository once there, by starting claude in a worktree of
@@ -1880,9 +1879,10 @@ author's, never the reviewer's (`review::borrowed`: the host-made reviewer spawn
 `worktree` set, or a handoff of one, followed back through `replaces`): retiring the reviewer
 closes its pane and leaves the tree, as for an in-place agent, and is refused while its spawn is
 unanswered (its pane may still come up); the author's retire treats a reviewer in it as holding
-the tree from its request until an `agent.down` after its answer. A fresh reviewer owns its tree, which retires with it. `doctor` does not report the
+the tree from its request until an `agent.down` after its answer; a submodule checkout inside the
+tree counts as in it, because removing the tree would remove that checkout too (#617). A fresh reviewer owns its tree, which retires with it. `doctor` does not report the
 author and its borrowing reviewer in one tree as `duplicate`. Brief tokens:
-`@@NAME@@ @@SLUG@@` (the PR's repository) `@@REMOTE@@` (`origin` when the reviewer checks out the PR's repository, else the PR repository's HTTPS git URL) `@@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@ @@TREE@@` and `[vars]`. The lead
+`@@NAME@@ @@SLUG@@` (the PR's repository) `@@REMOTE@@` (`origin` when the reviewer borrows a tree or checks out the PR's repository, else the PR repository's HTTPS git URL) `@@PR@@ @@SHA@@ @@SHA8@@ @@WORKER@@ @@LEAD@@ @@TASK@@ @@TREE@@` and `[vars]`. The lead
 still gives the deciding verdict (`agent-fleet verdict`, or the reviewer's own); `merge` reads
 the verdict and the independent-review state from the PR lifecycle, never from comments or the
 last-report projection, and waits for the reviewer's own `review.posted` before merging. No `review` key, nothing
@@ -2197,7 +2197,12 @@ approved PR merges, its author's own included. Any failure refuses with nothing 
    host's `host.health` is silent past the same window, its worker's host has no live
    `host.health` with which it could still write the spawn, or its task is terminal;
    when no reviewer spawn exists yet and no host may take its claude reviewer, merge computes the
-   same refusal ("no reviewer host", see Reviewer at READY). Merge prints `review missing at
+   same refusal ("no reviewer host", see Reviewer at READY). Only the worker's host can inspect
+   the worker's tree for the initialized submodule checkout that makes a different-repository PR
+   borrowed rather than fresh (#617), and only while the worker spawn's answered worktree is
+   still in the log; an unpinned cross-repository merge running on another host, or without that
+   answer, judges the fresh placement instead, so a placement no host can take is still bounded
+   and missing there. Merge prints `review missing at
    <sha8>` with why. Otherwise the merge refuses, naming the reviewer agent and how long it has
    run; while no reviewer spawn is written yet it says so instead, with the time since the READY
    and the worker host that owes the spawn (whose log and the lead's `BLOCKED` say why it cannot). A handoff's task assignee takes the review over only when its spawn names the reviewer it

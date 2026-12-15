@@ -4337,6 +4337,7 @@ async fn main() -> Result<()> {
             };
             let ask = merge::Ask {
                 gh: &gh,
+                host: &host,
                 repo: &repo,
                 pr,
                 sha,

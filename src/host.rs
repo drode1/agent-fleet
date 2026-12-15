@@ -87,9 +87,16 @@ async fn herdr_subscribe(sock: &Path, subscriptions: Value) -> Result<Sub> {
     .1)
 }
 
+/// Whether `w`, canonicalized, is canonical tree `real_t` or inside it. Removing the tree removes either.
+fn inside_tree(w: &str, real_t: &str) -> bool {
+    Path::new(&scan::real(w)).starts_with(Path::new(real_t))
+}
+
 /// The spawns with no result yet that claim tree `t` on this host: by their request's
-/// worktree, or as the `marked` agent. Returns `(spawn id, agent)`.
+/// worktree — inside `t` counts, since removing the outer tree removes it too — or as the
+/// `marked` agent. Returns `(spawn id, agent)`.
 fn claims_on(state: &State, host: &str, t: &str, marked: Option<&str>) -> Vec<(String, String)> {
+    let real_t = scan::real(t);
     state
         .spawns
         .iter()
@@ -98,7 +105,7 @@ fn claims_on(state: &State, host: &str, t: &str, marked: Option<&str>) -> Vec<(S
             s.request
                 .worktree
                 .as_deref()
-                .is_some_and(|w| scan::real(w) == t)
+                .is_some_and(|w| inside_tree(w, &real_t))
                 || marked == Some(s.request.agent.as_str())
         })
         .map(|(id, s)| (id.clone(), s.request.agent.clone()))
@@ -168,6 +175,7 @@ fn came_alive(
     now: DateTime<Utc>,
 ) -> bool {
     let up = |a: &str| state.agents.contains_key(a);
+    let real_t = scan::real(t);
     os.iter().map(String::as_str).chain(marked).any(up)
         || state
             .spawns
@@ -180,7 +188,7 @@ fn came_alive(
                 ]
                 .into_iter()
                 .flatten()
-                .any(|w| scan::real(w) == t)
+                .any(|w| inside_tree(w, &real_t))
             })
             .any(|s| up(&s.request.agent) || live_claim(state, &s.request.agent, now))
 }
@@ -12475,6 +12483,20 @@ pub(crate) mod tests {
                 .contains_key(&crate::state::worktree_key("h", "/w/b"))
         );
         assert!(host.retiring_live.lock().unwrap().is_empty());
+    }
+
+    /// #617 review: a pending spawn in a checkout nested inside the tree is a claim on the
+    /// outer tree too: removing the outer tree would remove its workplace with it.
+    #[tokio::test]
+    async fn a_retire_ends_its_claim_when_a_spawn_claims_a_tree_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) = host_on_fake(dir.path(), "working").await;
+        spawn_of_agent(&host, "agent:h/s/rv", Some("/w/b/src/platform"));
+        let got = host.claim_tree("/w/b", Utc::now(), None, &[], HOUR).await;
+        assert!(got.is_err_and(|why| why.contains("a spawn claims it")));
+        let ends = retire_ends(&host);
+        assert_eq!(ends.len(), 1);
+        assert!(!ends[0].done);
     }
 
     /// #505 review T1: a tree another attempt holds is not taken, and that attempt keeps it.

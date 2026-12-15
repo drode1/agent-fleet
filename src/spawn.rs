@@ -6578,6 +6578,73 @@ profile = "devin"
             "a reviewer that is down holds nothing: still the author's"
         );
     }
+    /// #617: a reviewer borrowing the submodule checkout inside the author's tree still holds
+    /// that tree: retiring the author would remove the checkout from under the reviewer.
+    #[test]
+    fn a_borrowing_reviewer_in_a_submodule_holds_the_author_s_tree() {
+        let mut rv = borrowing_reviewer(10);
+        rv.request.worktree = Some("/w/src/platform".into());
+        rv.result.as_mut().unwrap().worktree = Some("/w/src/platform".into());
+        let mut s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+        let rv = "agent:h/s/s-rv12-01234567";
+        s.agents
+            .insert_away(rv.into(), Utc::now() + chrono::Duration::seconds(20));
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            Some(("o/r".into(), "/w".into(), Some(7))),
+            "once the reviewer is down the author's tree is its own again"
+        );
+    }
+
+    /// Canonical and recorded path spellings can differ across a symlinked component. The
+    /// reviewer spawn's own author metadata still proves which tree it borrowed.
+    #[test]
+    fn a_borrowing_reviewer_holds_the_tree_named_in_its_spawn_even_across_path_spelling() {
+        let mut rv = borrowing_reviewer(10);
+        rv.request.worktree = Some("/private/w/src/platform".into());
+        rv.result.as_mut().unwrap().worktree = Some("/private/w/src/platform".into());
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+    }
+
+    /// #617: containment is by path components, never a string prefix: a nested worktree holds
+    /// its outer tree, while a sibling whose name only starts with the tree's does not.
+    #[test]
+    fn path_containment_holds_a_nested_tree_but_not_a_sibling_prefix() {
+        let nested = answered(
+            req(Some("/w/nested".into())),
+            "agent:h/s/x",
+            "/w/nested",
+            10,
+        );
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), nested]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+
+        let sibling = answered(
+            req(Some("/w2/src/platform".into())),
+            "agent:h/s/x",
+            "/w2/src/platform",
+            10,
+        );
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), sibling]);
+        assert_eq!(
+            s.retire_target("agent:h/s/dv", "h"),
+            Some(("o/r".into(), "/w".into(), Some(7)))
+        );
+    }
+
+    /// #617: the written-not-answered window holds the author's tree for a nested checkout too:
+    /// the reviewer's pane may still be about to open there.
+    #[test]
+    fn an_unanswered_borrowing_reviewer_in_a_submodule_holds_the_author_s_tree() {
+        let mut rv = borrowing_reviewer(10);
+        rv.request.worktree = Some("/w/src/platform".into());
+        rv.result = None;
+        let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
+        assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
+    }
+
     /// #569: written, not answered yet: the reviewer is about to open in the tree.
     #[test]
     fn an_unanswered_borrowing_reviewer_holds_the_author_s_tree() {
