@@ -2791,6 +2791,13 @@ async fn main() -> Result<()> {
             // A live agent's marked process must never read ORPHAN: if one slipped a proof,
             // the finding says "fleet bug" and offers no kill (#449).
             doctor::self_check(&state, &ctx.host_name(), &mut f);
+            if let Some(home) = std::env::var_os("HOME") {
+                f.extend(doctor::devin_hooks(
+                    &state,
+                    &ctx.host_name(),
+                    std::path::Path::new(&home),
+                ));
+            }
             // Only from inside a herdr pane: that session's herdr is the one to compare with.
             if let (Some(sock), Ok(session)) = (
                 std::env::var_os("HERDR_SOCKET_PATH").map(PathBuf::from),

@@ -59,6 +59,10 @@ pub fn map(v: &Value) -> Option<(String, Option<String>)> {
             v["message"].as_str().unwrap_or_default().to_string(),
         ),
         "PreCompact" if v["trigger"].as_str() == Some("auto") => ("compacting", String::new()),
+        // The compaction is done: devin's name for it, then Claude Code's (#651).
+        "PostCompaction" | "PostCompact" if v["trigger"].as_str() != Some("manual") => {
+            ("compacted", String::new())
+        }
         "Stop" => ("turn_end", String::new()),
         "UserPromptSubmit" => ("prompt", String::new()),
         _ => return None,
@@ -502,6 +506,11 @@ mod tests {
             Some("compacting")
         );
         assert_eq!(m("PreCompact", json!({ "trigger": "manual" })), None);
+        // #651: the completed compaction, by devin's name and Claude Code's
+        for event in ["PostCompaction", "PostCompact"] {
+            assert_eq!(m(event, json!({})).as_deref(), Some("compacted"), "{event}");
+            assert_eq!(m(event, json!({ "trigger": "manual" })), None, "{event}");
+        }
         assert_eq!(m("Stop", json!({})).as_deref(), Some("turn_end"));
         assert_eq!(
             m("UserPromptSubmit", json!({ "prompt": "hi" })).as_deref(),

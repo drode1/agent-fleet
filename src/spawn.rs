@@ -4066,7 +4066,7 @@ async fn stuck(
         host.publish(host.presence(Known::MsgSent(m))).await;
     }
     // #457: a fresh session of its profile takes over an implementer worn out by compactions.
-    for id in crate::stuck::worn_out(state, events, &host.cfg.host, &prefix) {
+    for id in crate::stuck::worn_out(state, events, &host.cfg.host, &prefix, chrono::Utc::now()) {
         if !host.cfg.stuck_act {
             let m = crate::stuck::handoff_suggestion(
                 state,
