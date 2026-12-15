@@ -521,16 +521,106 @@ const CONTINUE_EVERY: Duration = Duration::minutes(5);
 const BLOCKED_EVERY: Duration = Duration::minutes(10);
 const HUNG: Duration = Duration::minutes(15);
 
+/// What has been typed at one pane's current sight. `next_nudge` is its transition table.
+#[derive(Debug, Default, Clone, PartialEq)]
+enum Nudge {
+    #[default]
+    Clear,
+    /// One unsent prompt, seen first without acting: a person may still be typing it.
+    Unsent {
+        text: String,
+        enters: u32,
+        last: Option<DateTime<Utc>>,
+        blocked: Option<DateTime<Utc>>,
+    },
+    /// Parked until `due`, then one continue and another park.
+    RateLimited {
+        due: DateTime<Utc>,
+    },
+    Stopped {
+        last: DateTime<Utc>,
+    },
+}
+
+/// Where `sight` moves `from` at `now`, and what to type. The caller keeps `from` when the
+/// typing fails.
+fn next_nudge(from: &Nudge, sight: Option<Sight>, now: DateTime<Utc>) -> (Nudge, Option<Act>) {
+    match sight {
+        None => (Nudge::Clear, None),
+        Some(Sight::Unsent { text, busy }) => match from {
+            Nudge::Unsent {
+                text: seen,
+                enters,
+                last,
+                blocked,
+            } if *seen == text => {
+                if last.is_some_and(|t| now - t < ENTER_EVERY) {
+                    return (from.clone(), None);
+                }
+                let enters = enters + 1;
+                let mut blocked = *blocked;
+                let act = if enters <= ENTER_TRIES {
+                    Some(Act::Enter)
+                // An Escape would interrupt the turn a busy queue waits behind.
+                } else if enters == ENTER_TRIES + 1 && !busy && !text.is_empty() {
+                    Some(Act::EscResend(text.clone()))
+                } else if blocked.is_some_and(|t| now - t < BLOCKED_EVERY) {
+                    None
+                } else {
+                    blocked = Some(now);
+                    Some(Act::Blocked(if text.is_empty() {
+                        format!(
+                            "a prompt is still in the input after {ENTER_TRIES} Enters; its text cannot be read"
+                        )
+                    } else {
+                        format!("a prompt is still in the input after {ENTER_TRIES} Enters: {text}")
+                    }))
+                };
+                let to = Nudge::Unsent {
+                    text,
+                    enters,
+                    last: Some(now),
+                    blocked,
+                };
+                (to, act)
+            }
+            // First sighting of this text: its count starts here.
+            _ => (
+                Nudge::Unsent {
+                    text,
+                    enters: 0,
+                    last: None,
+                    blocked: None,
+                },
+                None,
+            ),
+        },
+        Some(Sight::RateLimit(wait)) => {
+            // The first sighting parks until the announced reset, so a still-limited screen
+            // cannot defer it forever.
+            let due = match from {
+                Nudge::RateLimited { due } => *due,
+                _ => now + wait,
+            };
+            if now < due {
+                (Nudge::RateLimited { due }, None)
+            } else {
+                let due = now + CONTINUE_EVERY;
+                (Nudge::RateLimited { due }, Some(Act::Continue))
+            }
+        }
+        Some(Sight::Stopped) => match from {
+            Nudge::Stopped { last } if now - *last < CONTINUE_EVERY => (from.clone(), None),
+            _ => (Nudge::Stopped { last: now }, Some(Act::Continue)),
+        },
+    }
+}
+
 /// One agent's nudge state across passes.
 #[derive(Debug, Default)]
 pub struct Nudger {
-    enters: u32,
-    last_enter: Option<DateTime<Utc>>,
-    /// The unsent prompt was seen on an earlier pass: a person may still be typing it.
-    waited: bool,
-    last_continue: Option<DateTime<Utc>>,
-    rate_until: Option<DateTime<Utc>>,
-    last_blocked: Option<DateTime<Utc>>,
+    nudge: Nudge,
+    /// Independent of `nudge`: a spinner can freeze over any sight.
     spin: Option<(u64, DateTime<Utc>)>,
     /// The agent is mid-turn: what its output says about limits or errors is not a stop.
     pub working: bool,
@@ -559,18 +649,6 @@ impl Nudger {
         if self.working && matches!(sight, Some(Sight::RateLimit(_) | Sight::Stopped)) {
             sight = None;
         }
-        if !matches!(sight, Some(Sight::Unsent { .. })) {
-            self.enters = 0;
-            self.last_enter = None;
-            self.last_blocked = None;
-            self.waited = false;
-        }
-        if sight != Some(Sight::Stopped) {
-            self.last_continue = None;
-        }
-        if !matches!(sight, Some(Sight::RateLimit(_))) {
-            self.rate_until = None;
-        }
         // A spinner whose screen has not changed for HUNG is a hang, whatever else shows.
         match spinner_hash(screen) {
             None => self.spin = None,
@@ -584,55 +662,9 @@ impl Nudger {
                 _ => self.spin = Some((h, now)),
             },
         }
-        match sight? {
-            Sight::Unsent { text, busy } => {
-                // First sighting is no proof: a person attached to the pane may be mid-sentence.
-                if !self.waited {
-                    self.waited = true;
-                    return None;
-                }
-                if self.last_enter.is_some_and(|t| now - t < ENTER_EVERY) {
-                    return None;
-                }
-                self.last_enter = Some(now);
-                self.enters += 1;
-                if self.enters <= ENTER_TRIES {
-                    return Some(Act::Enter);
-                }
-                // An Escape would interrupt the turn a busy queue waits behind.
-                if self.enters == ENTER_TRIES + 1 && !busy && !text.is_empty() {
-                    return Some(Act::EscResend(text));
-                }
-                if self.last_blocked.is_some_and(|t| now - t < BLOCKED_EVERY) {
-                    return None;
-                }
-                self.last_blocked = Some(now);
-                Some(Act::Blocked(if text.is_empty() {
-                    format!(
-                        "a prompt is still in the input after {ENTER_TRIES} Enters; its text cannot be read"
-                    )
-                } else {
-                    format!("a prompt is still in the input after {ENTER_TRIES} Enters: {text}")
-                }))
-            }
-            Sight::RateLimit(wait) => {
-                // First sighting parks the nudge until the announced reset; then it fires once
-                // and parks 5 min, so a still-limited screen cannot defer it forever.
-                let due = *self.rate_until.get_or_insert(now + wait);
-                if now < due {
-                    return None;
-                }
-                self.rate_until = Some(now + CONTINUE_EVERY);
-                Some(Act::Continue)
-            }
-            Sight::Stopped => {
-                if self.last_continue.is_some_and(|t| now - t < CONTINUE_EVERY) {
-                    return None;
-                }
-                self.last_continue = Some(now);
-                Some(Act::Continue)
-            }
-        }
+        let (nudge, act) = next_nudge(&self.nudge, sight, now);
+        self.nudge = nudge;
+        act
     }
 }
 
@@ -648,7 +680,8 @@ const EVERY: Duration = Duration::seconds(60);
 
 #[derive(Default)]
 pub struct Seen {
-    nudgers: HashMap<String, Nudger>,
+    /// Keyed by agent and session: a new incarnation inherits no counts.
+    nudgers: HashMap<(String, String), Nudger>,
     last: Option<DateTime<Utc>>,
     swept: HashMap<String, DateTime<Utc>>,
     warned: HashSet<String>,
@@ -696,7 +729,8 @@ async fn nudge(
     now: DateTime<Utc>,
 ) {
     let prefix = crate::spawn::agent_prefix(&host.cfg.host, &host.cfg.session);
-    seen.nudgers.retain(|id, _| s.agents.contains_key(id));
+    seen.nudgers
+        .retain(|(id, session), _| s.agents.get(id).is_some_and(|a| a.session == *session));
     for (id, a) in &s.agents {
         if !id.starts_with(&prefix)
             || s.spawn_of(id).is_none_or(|sp| sp.request.repo != repo)
@@ -718,8 +752,12 @@ async fn nudge(
         if crate::stuck::dialog_open(&screen) {
             continue;
         }
-        let n = seen.nudgers.entry(id.clone()).or_default();
+        let n = seen
+            .nudgers
+            .entry((id.clone(), a.session.clone()))
+            .or_default();
         n.working = a.state == AgentState::Working;
+        let before = n.nudge.clone();
         let Some(act) = n.step(&screen, &cfg.unsent_hints, now) else {
             continue;
         };
@@ -755,6 +793,10 @@ async fn nudge(
                 true
             }
         };
+        // Nothing was typed: the next pass tries the same step again.
+        if !ok {
+            n.nudge = before;
+        }
         eprintln!(
             "agent-fleet host: nudge {name}: {act:?}{}",
             if ok { "" } else { " FAILED" }
@@ -1517,6 +1559,27 @@ mod tests {
         assert_eq!(n.step("$ ", &[], t(15)), None);
         assert_eq!(n.step(BOX, &[], t(16)), None);
         assert_eq!(n.step(BOX, &[], t(17)), Some(Act::Enter));
+    }
+
+    #[test]
+    fn a_new_unsent_text_starts_its_own_count() {
+        let mut n = Nudger::default();
+        let other = BOX.replace("fix the login test", "bump the version");
+        assert_eq!(n.step(BOX, &[], t(0)), None);
+        assert_eq!(n.step(BOX, &[], t(1)), Some(Act::Enter));
+        assert_eq!(n.step(BOX, &[], t(2)), Some(Act::Enter));
+        assert_eq!(n.step(&other, &[], t(3)), None);
+        assert_eq!(n.step(&other, &[], t(4)), Some(Act::Enter));
+    }
+
+    #[test]
+    fn a_failed_send_does_not_advance_the_nudge() {
+        let mut n = Nudger::default();
+        n.step(BOX, &[], t(0));
+        let before = n.nudge.clone();
+        assert_eq!(n.step(BOX, &[], t(1)), Some(Act::Enter));
+        n.nudge = before;
+        assert_eq!(n.step(BOX, &[], t(2)), Some(Act::Enter));
     }
 
     #[test]

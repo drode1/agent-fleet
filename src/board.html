@@ -307,7 +307,7 @@ function findingBadges(ix, subj) {
   for (const f of ix.flags[subj] || []) (by[f.kind] = by[f.kind] || []).push(f.detail);
   return Object.entries(by).map(([kind, ds]) => badge("k-" + kind, ds.length > 1 ? `${kind} ×${ds.length}` : kind, ds.join("\n"))).join("");
 }
-const stuckBadge = id => { const x = data.state.stuck?.[id]; return x ? " " + badge("b-warn", x.cause, x.detail) : ""; };
+const stuckBadge = id => { const x = data.state.episodes?.[id]; return x ? " " + badge("b-warn", x.cause, x.detail) : ""; };
 const usage = u => u?.cpu_pct != null ? `${u.cpu_pct}% · ${mb(u.rss_kb)}` : "";
 
 /* ---------- tree ---------- */
@@ -401,10 +401,10 @@ function kanbanCards(s) {
   const ix = indexes(s), asks = {}, cards = [], tasked = new Set();
   for (const a of Object.values(s.asks || {})) asks[a.task || a.by] ??= a;
   const why = (id, task) => {
-    const a = id && s.agents[id], stuck = id && s.stuck?.[id], sig = id && s.signals?.[id], t = task?.[1];
+    const a = id && s.agents[id], stuck = id && s.episodes?.[id], t = task?.[1];
     const ask = (task && asks[task[0]]) || (id && asks[id]);
     if (ask) return ["you", ask.question, ask.since];
-    if (sig?.signal === "question") return ["you", sig.detail || "asks a question", sig.since];
+    if (stuck?.program?.cause === "question") return ["you", stuck.program.detail || "asks a question", stuck.program.since];
     if (taskState(t) === "input-required") return ["you", "input required", t.since];
     if (stuck && FOR_YOU.includes(stuck.cause)) return ["you", stuck.cause + (stuck.detail ? ": " + stuck.detail : ""), stuck.since];
     const bs = task ? ix.blockers[task[0]] || [] : [];
@@ -692,8 +692,8 @@ function render() {
   // Waiting for the principal: question signals and asks — the principal's only channel is
   // this board, so they surface here, never as a push.
   const waits = [
-    ...Object.entries(s.signals || {}).filter(([id, sig]) => sig.signal === "question" && s.agents[id])
-      .map(([id, sig]) => ({ who: id, since: sig.since, text: sig.detail || "" })),
+    ...Object.entries(s.episodes || {}).filter(([id, stop]) => stop.program?.cause === "question" && s.agents[id])
+      .map(([id, stop]) => ({ who: id, since: stop.program.since, text: stop.program.detail || "" })),
     ...Object.entries(s.asks || {}).map(([id, a]) => ({ who: a.by || id, since: a.since, text: a.question })),
   ];
   for (const w of waits) alerts.unshift(

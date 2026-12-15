@@ -1439,9 +1439,9 @@ fn agents(app: &App, now: DateTime<Utc>) -> View<'_> {
             let n = app.findings_for(id).len();
             let role = s.roles.get(id).map(|r| r.level.short()).unwrap_or_default();
             let stuck = s
-                .stuck
+                .episodes
                 .get(id)
-                .map(|st| format!("·{}", st.cause.name()))
+                .map(|st| format!("·{}", st.cause.kind().name()))
                 .unwrap_or_default();
             Row::new(vec![
                 Cell::from(short(id).to_string()),
@@ -1470,10 +1470,10 @@ fn agents(app: &App, now: DateTime<Utc>) -> View<'_> {
                     crate::ui::kind_profile(s, id, a.kind.as_deref())
                 )),
             ])];
-            if let Some(st) = s.stuck.get(id) {
+            if let Some(st) = s.episodes.get(id) {
                 l.push(Line::raw(format!(
                     "stuck: {} — {}",
-                    st.cause.name(),
+                    st.cause.kind().name(),
                     st.detail
                 )));
             }

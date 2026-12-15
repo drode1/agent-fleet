@@ -132,8 +132,8 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `proc.hog` | host, pgid, procs, pids[]? (first members, at most 1024), cpu_pct?, chain[], started?, since?, stopped?, stopped_at? — a process group at or over 50% CPU for three scans and at least 15 min, owned by no agent pane or held lock; no `cpu_pct` and no `stopped` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.hung` | host, pid, pids[]?, agent?, command?, started?, evidence?, since?, checked? — the topmost hung process an agent started and the hung ones under it (the watch tick, every 2 min); no `evidence` clears the report; folded only from the host actor it names (`host:<host>`) | | host |
 | | `proc.detached` | host, pid, agent, cmd?, started?, sid? (the job's own session, Linux: `run --detach` starts it with `setsid`, so sid == pid; kept in `State.job_sessions` past the record's clear, until the agent's `agent.down` or the host's clear with `sid`, sent once no live process holds that session and its number may be reused, or its pid already leads a process newer than the job; neither clear judges a job started after the host's process-table read; a clear with `sid` ends the session and leaves the group records alone; the same agent's later leader record, `sid == pid` and started after the session's job, takes its reused session over; another agent's record never moves a session, as its `started` is its own claim: only the host's end clear does, handing the session to the group record at that pid when it started after the ended session, #477) — a `run --detach` process group: `pid` is the leader's, which is also the group id, `agent` the owner its retire stops, `started` pins the leader against pid reuse; folded only from the agent it names, with `started`; no `started` clears the record, only from the host actor it names (`host:<host>`) — the leader is gone or its pid was reused | | agent, host |
-| | `agent.stuck` | agent, cause?, detail, until?, session? — no `cause` clears the record; one for an agent that is not up, or naming another session than the agent's current one (#477), is dropped, and an `agent.up` in another pane or of another program clears the record and the agent's hook signal (a host restart's re-up of the same program keeps both) | | host |
-| | `agent.signal` | agent, program, signal, detail? — `prompt`/`turn_end` clear the agent's stored signal; a signal of an agent that is not up is dropped | | agent, host |
+| | `agent.stuck` | agent, cause?, detail, until?, session? — no `cause` clears the record. One for an agent that is not up, naming another session than the agent's current one (#477), or a `cause` written before the agent last started working, is dropped | | host |
+| | `agent.signal` | agent, program, signal, detail? — a stop kind (`rate_limit`, `quota`, `error`, `account`, `permission`, `question`, `context_full`, `compacting`) stops the agent; `compacted` ends a `compacting` stop only; `idle` changes nothing; `prompt`, `turn_end`, `resumed` and unmapped ones end the stop. Dropped: of an agent that is not up, or written before the current incarnation's `agent.up` | | agent, host |
 | update | `update.requested` | host?, target? (read only, no release writes it yet) — every host (or only `host`) pulls, then rebuilds and restarts when the pulled commits change the binary; written by `agent-fleet self-update` as `host:<this machine>`, and by a host's own timer for itself | | host |
 | | `update.result` | host, ok, commit?, error? (`{host, outcome}` with `current`, `skipped`, `replaced` or `failed` is also read, for the next release to write) — folded only from the host actor it names, only for a host the request asks (any host when it names none), first answer per host | re = the request | host |
 | sweep | `sweep.requested` | host? — every host (or only `host`) runs its disk sweep now, with the same proofs, past its timers and pressure triggers, stale target caches going however much room the disk has (Docker prune and the repos' `[sweep] clean` keep their own free-space gates); written by `agent-fleet sweep`; only a host acts on it, for itself, at most an hour after it | | agent, host, human |
@@ -897,7 +897,7 @@ state, `doctor` puts it in the `hung`/`stalled` detail, and the push names it to
 | `permission` | `agent.signal` `permission`, or herdr reports `blocked`: a permission or trust prompt waits. Also a known blocking startup screen (codex's hook review, Claude's folder trust) on an agent of that program that never worked, in place of `waiting`, `unknown` or a plain `permission`: the one screen read that decides a cause; `detail` names who must act. A never-worked codex agent herdr reports `done` (its fresh screen) is read for it too. |
 | `resource` | its worktree holds or queues for a resource: "waiting for sim behind the e2e run, ~21m". A legitimate wait, never `hung` or `stalled`. |
 | `held` | its open task is deliberately held: an open `blocker.raised` (with `what`/`owner`/`unblocks_when`) or an unfinished `task.dep`. |
-| `waiting` | idle after it worked, no signal (finished, or asked something) — also `agent.signal` `idle`. |
+| `waiting` | idle after it worked, no signal (finished, or asked something). |
 | `unknown` | none of the above — including a spawned agent that never reached `working`. |
 
 Each cause earns at most one action per episode, logged as events (`msg.sent`,
@@ -1232,6 +1232,15 @@ the host re-reads it each minute.
 
 
 ## Signals
+
+`agent.stuck` and `agent.signal` write one record per stopped agent (`state.episodes`: `cause`,
+`detail`, `until` on `quota` and `rate_limit` only, `program`, `since`, `session`), and no row
+means running. A `working` state, an `agent.down`, or an `agent.up` in another pane or of another
+program ends it; a host restart's re-up of the same program keeps it. A record or signal older
+than the standing one is refused. The served `State` also
+keeps `stuck` and `signals` in their old shapes for an older `ps`, `tui` or board. A newer
+`ps` or `tui` on an older hub shows no stop cause; the log is the same for both. The host acts once per cause per (session, state start): a
+failed act is retried once, then the lead is told.
 
 `agent.signal` is the structured channel a program speaks through. `agent-fleet hook signal`
 reads a harness's hook JSON on stdin and writes the event — identified from the herdr

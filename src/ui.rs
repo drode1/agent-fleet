@@ -231,7 +231,10 @@ pub fn ps_in(
             out,
             "{id:<44} {:<8} {:<13} {:>7}  {:<14} {:<9} {:<12} {:<10} {:<22} {}",
             state_name(a.state),
-            s.stuck.get(id).map(|st| st.cause.name()).unwrap_or(""),
+            s.episodes
+                .get(id)
+                .map(|st| st.cause.kind().name())
+                .unwrap_or(""),
             ago(now, a.since),
             kind_profile(s, id, a.kind.as_deref()),
             role.map(|r| r.level.short()).unwrap_or(""),
@@ -1107,7 +1110,7 @@ mod tests {
     #[test]
     fn the_board_lists_what_waits_for_the_principal() {
         use crate::event::*;
-        use crate::state::{Agent, Ask, Signal};
+        use crate::state::{Agent, Ask};
         let now = Utc::now();
         let mut s = State::default();
         s.agents.insert(
@@ -1125,14 +1128,15 @@ mod tests {
                 usage: None,
             },
         );
-        s.signals.insert(
+        s.episodes.insert(
             "agent:h/s/a".into(),
-            Signal {
-                signal: "question".into(),
-                detail: Some("which branch?".into()),
-                program: "claude".into(),
-                since: now - chrono::Duration::minutes(5),
-            },
+            crate::state::signalled(
+                "question",
+                Some("which branch?"),
+                "claude",
+                now - chrono::Duration::minutes(5),
+            )
+            .unwrap(),
         );
         s.asks.insert(
             "ask1".into(),
@@ -1156,14 +1160,9 @@ mod tests {
         );
         assert!(out.contains("ship it?"), "{out}");
         // a signal for a down agent drops off the list
-        s.signals.insert(
+        s.episodes.insert(
             "agent:h/s/gone".into(),
-            Signal {
-                signal: "question".into(),
-                detail: Some("gone".into()),
-                program: "claude".into(),
-                since: now,
-            },
+            crate::state::signalled("question", Some("gone"), "claude", now).unwrap(),
         );
         let out = board(&s, now);
         assert!(out.contains("waiting for the principal (2)"), "{out}");

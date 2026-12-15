@@ -979,9 +979,9 @@ pub fn findings(s: &State, now: DateTime<Utc>) -> Vec<Finding> {
         }
         let idle_for = now - a.since;
         let cause = s
-            .stuck
+            .episodes
             .get(id)
-            .map(|st| format!("; {}", st.cause.name()))
+            .map(|st| format!("; {}", st.cause.kind().name()))
             .unwrap_or_default();
         if let Some(h) = held(s, id) {
             out.push(finding("held", id, format!("{h}{}", told(s, id))));

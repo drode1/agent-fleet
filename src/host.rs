@@ -4043,10 +4043,22 @@ impl Host {
     /// Publishes a state change, then records it: a waiter that sees the record can rely on the
     /// event being in the log.
     async fn observe(&self, pane: &str, epoch: u64, state: AgentState) {
+        self.observe_from(pane, epoch, None, state).await;
+    }
+
+    /// `observe`; a screen verdict names the `was` it was reached from and is dropped when the
+    /// pane has moved on while the screen was read.
+    async fn observe_from(
+        &self,
+        pane: &str,
+        epoch: u64,
+        was: Option<AgentState>,
+        state: AgentState,
+    ) {
         let report = self.next_report.fetch_add(1, Ordering::Relaxed);
         let mut write = self.panes.write().await;
         let Some(l) = write.running(pane) else { return };
-        if l.epoch != epoch || l.state == state {
+        if l.epoch != epoch || l.state == state || was.is_some_and(|w| w != l.state) {
             return;
         }
         let logged = self
@@ -6631,12 +6643,17 @@ impl Host {
                 .await
                 .filter(|t| !crate::stuck::dialog_open(t));
             let screen = read.as_deref().and_then(|t| reader(t, now, tz));
-            // This episode's signal and reset, fixed when first seen: a countdown re-read each
-            // pass would move with the clock and never lift.
+            // This episode's signalled stop and reset, fixed when first seen: a countdown
+            // re-read each pass would move with the clock and never lift.
             let episode = |signal: &str| {
-                s.signals
+                let kind = match signal {
+                    "rate_limit" => StuckCause::RateLimit,
+                    _ => StuckCause::Quota,
+                };
+                s.episodes
                     .get(&agent)
-                    .filter(|g| g.signal == signal && worked.is_none_or(|w| g.since >= w))
+                    .and_then(|e| e.program.as_ref())
+                    .filter(|g| g.cause.kind() == kind && worked.is_none_or(|w| g.since >= w))
             };
             let Some(crate::stuck::Screen {
                 mut state,
@@ -6652,7 +6669,8 @@ impl Host {
                     .map(crate::stuck::recorded_reset);
                 if was == AgentState::Blocked && recorded.is_some_and(|r| now >= r) {
                     eprintln!("agent-fleet host: {agent}: limit over, screen unread; idle");
-                    self.observe(&pane, epoch, AgentState::Idle).await;
+                    self.observe_from(&pane, epoch, Some(was), AgentState::Idle)
+                        .await;
                 }
                 continue;
             };
@@ -6704,7 +6722,7 @@ impl Host {
             }
             if state != was {
                 eprintln!("agent-fleet host: {agent}: herdr says {was:?}, its screen {state:?}");
-                self.observe(&pane, epoch, state).await;
+                self.observe_from(&pane, epoch, Some(was), state).await;
             }
         }
     }
@@ -9350,6 +9368,25 @@ pub(crate) mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_screen_verdict_from_a_state_herdr_has_left_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, _) =
+            host_on_fake_prog(dir.path(), "working", "OK", 0, "devin", ("", false)).await;
+        let state = |h: &Arc<Host>| h.view().unwrap().state.agents["agent:h/s/a"].state;
+        let (pane, epoch) = {
+            let panes = host.panes.read();
+            let (p, l) = panes.agents().next().unwrap();
+            (p.clone(), l.epoch)
+        };
+        host.observe_from(&pane, epoch, Some(AgentState::Idle), AgentState::Blocked)
+            .await;
+        assert_eq!(state(&host), AgentState::Working);
+        host.observe_from(&pane, epoch, Some(AgentState::Working), AgentState::Blocked)
+            .await;
+        assert_eq!(state(&host), AgentState::Blocked);
+    }
+
     /// A Devin screen with `above` over its input box holding `input`.
     fn devin_screen(above: &str, input: &str) -> String {
         let r = "─".repeat(60);
@@ -9375,15 +9412,12 @@ pub(crate) mod tests {
         host.program_screens(&host.view().unwrap().state).await;
         assert_eq!(state(&host), AgentState::Blocked);
         let v = host.view().unwrap();
-        let sig = &v.state.signals["agent:h/s/a"];
-        assert_eq!(sig.signal, "rate_limit");
-        assert!(
-            sig.detail
-                .as_deref()
-                .unwrap()
-                .contains(&format!("at {reset} UTC")),
-            "{sig:?}"
-        );
+        let sig = &v.state.episodes["agent:h/s/a"];
+        assert!(matches!(
+            sig.cause,
+            crate::state::EpisodeCause::RateLimit { .. }
+        ));
+        assert!(sig.detail.contains(&format!("at {reset} UTC")), "{sig:?}");
         // Once per episode: the next pass adds no second signal.
         host.program_screens(&host.view().unwrap().state).await;
         let n = |h: &Arc<Host>| types(h).iter().filter(|t| *t == "agent.signal").count();
@@ -9420,12 +9454,15 @@ pub(crate) mod tests {
         host.program_screens(&host.view().unwrap().state).await;
         assert_eq!(state(&host), AgentState::Blocked);
         let v = host.view().unwrap();
-        let sig = &v.state.signals["agent:h/s/a"];
+        let sig = &v.state.episodes["agent:h/s/a"];
         assert_eq!(
-            (sig.signal.as_str(), sig.program.as_str()),
-            ("quota", "codex")
+            (
+                sig.cause.kind(),
+                sig.program.as_ref().map(|p| p.name.as_str())
+            ),
+            (crate::event::StuckCause::Quota, Some("codex"))
         );
-        let detail = sig.detail.as_deref().unwrap();
+        let detail = sig.detail.as_str();
         assert!(detail.starts_with("usage limit resets in 12"), "{detail}");
         assert_eq!(
             crate::stuck::retry_in(detail).map(|d| d.num_minutes() / 10),
@@ -9464,14 +9501,15 @@ pub(crate) mod tests {
         let mut s = host.view().unwrap().state.clone();
         let ago = |m| chrono::Utc::now() - chrono::Duration::minutes(m);
         s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(ago(20));
-        s.signals.insert(
+        s.episodes.insert(
             "agent:h/s/a".into(),
-            crate::state::Signal {
-                signal: "rate_limit".into(),
-                detail: Some("rate limit resets in 10 minutes".into()),
-                program: "devin".into(),
-                since: ago(11),
-            },
+            crate::state::signalled(
+                "rate_limit",
+                Some("rate limit resets in 10 minutes"),
+                "devin",
+                ago(11),
+            )
+            .unwrap(),
         );
         host.program_screens(&s).await;
         let v = host.view().unwrap();

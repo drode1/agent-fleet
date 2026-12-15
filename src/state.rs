@@ -168,11 +168,16 @@ pub struct State {
     /// Hung processes by `<host>:<pid>` of the topmost one, `since` always set.
     #[serde(default)]
     pub hung: BTreeMap<String, ProcessHung>,
-    /// Why a stopped agent is stopped, as its host read it off the screen, keyed by agent id.
+    /// Each stopped agent's episode — the one record `agent.stuck` and `agent.signal` write,
+    /// keyed by agent id; `next_episode` is its only transition table. A running agent has
+    /// no row. `prompt`/`turn_end`/`resumed` signals and a `working` state end the stop; an
+    /// `agent.down` or another incarnation ends the episode.
+    #[serde(default)]
+    pub episodes: BTreeMap<String, Stop>,
+    /// `episodes` in the shape served before it, so an older `ps`, `tui` or board still reads
+    /// this hub. Written by `episode_move` only; nothing here reads them.
     #[serde(default)]
     pub stuck: BTreeMap<String, Stuck>,
-    /// The latest `agent.signal` per agent, keyed by agent id; cleared when a `prompt` or
-    /// `turn_end` signal opens a new episode, and when the agent turns `working` or goes down.
     #[serde(default)]
     pub signals: BTreeMap<String, Signal>,
     /// When an agent of each program on each host last ended a turn (`agent.signal` `turn_end`),
@@ -1171,27 +1176,416 @@ pub struct InboxItem {
     pub answer: Option<Answered>,
 }
 
-/// An agent's current stuck record: the latest `agent.stuck` with a cause.
+/// Why a stopped agent is stopped — an `agent.stuck` cause or a program signal's stop kind,
+/// the reset only on the two causes that name one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "cause", rename_all = "snake_case")]
+pub enum EpisodeCause {
+    /// The program's account is out of quota: `until` its reset when one is known.
+    Quota {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<DateTime<Utc>>,
+    },
+    /// A short rate-limit wait: `until` when to retry.
+    RateLimit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<DateTime<Utc>>,
+    },
+    /// A prompt sits in the input box, never sent.
+    Unsent,
+    /// The program's context is nearly full.
+    ContextFull,
+    /// The program is compacting its context (a `compacting` signal; reads as `ContextFull`).
+    Compacting,
+    /// An error on screen waits on a nudge or a human.
+    Error,
+    /// A permission or trust prompt waits.
+    Permission,
+    /// The program is asking the operator something.
+    Question,
+    /// The program reports an account problem (billing, hold, auth).
+    Account,
+    /// Its worktree holds or waits on a resource.
+    Resource,
+    /// Its task is deliberately held.
+    Held,
+    /// Idle after working, nothing blocking.
+    Waiting,
+    /// None of the above matched.
+    Unknown,
+}
+
+impl EpisodeCause {
+    /// The cause's `agent.stuck` name.
+    pub fn kind(self) -> StuckCause {
+        match self {
+            Self::Quota { .. } => StuckCause::Quota,
+            Self::RateLimit { .. } => StuckCause::RateLimit,
+            Self::Unsent => StuckCause::Unsent,
+            Self::ContextFull | Self::Compacting => StuckCause::ContextFull,
+            Self::Error => StuckCause::Error,
+            Self::Permission => StuckCause::Permission,
+            Self::Question => StuckCause::Question,
+            Self::Account => StuckCause::Account,
+            Self::Resource => StuckCause::Resource,
+            Self::Held => StuckCause::Held,
+            Self::Waiting => StuckCause::Waiting,
+            Self::Unknown => StuckCause::Unknown,
+        }
+    }
+
+    /// When the condition lifts; only the two limit causes ever name one.
+    pub fn until(self) -> Option<DateTime<Utc>> {
+        match self {
+            Self::Quota { until } | Self::RateLimit { until } => until,
+            _ => None,
+        }
+    }
+
+    /// The cause an `agent.stuck` record names; `until` belongs to the limit causes only.
+    pub fn of(kind: StuckCause, until: Option<DateTime<Utc>>) -> Self {
+        match kind {
+            StuckCause::Quota => Self::Quota { until },
+            StuckCause::RateLimit => Self::RateLimit { until },
+            StuckCause::Unsent => Self::Unsent,
+            StuckCause::ContextFull => Self::ContextFull,
+            StuckCause::Error => Self::Error,
+            StuckCause::Permission => Self::Permission,
+            StuckCause::Question => Self::Question,
+            StuckCause::Account => Self::Account,
+            StuckCause::Resource => Self::Resource,
+            StuckCause::Held => Self::Held,
+            StuckCause::Waiting => Self::Waiting,
+            StuckCause::Unknown => Self::Unknown,
+        }
+    }
+}
+
+/// The `Stop` a `signal` of `program` with `detail` writes at `at`; `None` for a signal that
+/// opens a new episode or names no stop. Fixture builder: the fold derives it the same way.
+#[cfg(test)]
+pub(crate) fn signalled(
+    signal: &str,
+    detail: Option<&str>,
+    program: &str,
+    at: DateTime<Utc>,
+) -> Option<Stop> {
+    SignalKind::parse(signal)
+        .stop_cause(detail, at)
+        .map(|cause| Stop {
+            cause,
+            detail: detail.unwrap_or_default().to_string(),
+            program: Some(Program {
+                name: program.to_string(),
+                cause,
+                detail: detail.unwrap_or_default().to_string(),
+                since: at,
+            }),
+            recorded: false,
+            since: at,
+            session: String::new(),
+        })
+}
+
+/// The `Stop` a screen-read `agent.stuck` of `cause` with `detail`/`until` writes at `at`.
+/// Fixture builder: the fold derives it the same way.
+#[cfg(test)]
+pub(crate) fn recorded(
+    cause: StuckCause,
+    detail: &str,
+    until: Option<DateTime<Utc>>,
+    at: DateTime<Utc>,
+) -> Stop {
+    Stop {
+        cause: EpisodeCause::of(cause, until),
+        detail: detail.to_string(),
+        program: None,
+        recorded: true,
+        since: at,
+        session: String::new(),
+    }
+}
+
+/// An `agent.signal`'s `signal` field, typed. Anything the schema does not name is `Other`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalKind {
+    RateLimit,
+    Quota,
+    Error,
+    Account,
+    Permission,
+    Question,
+    ContextFull,
+    Compacting,
+    /// A compaction finished: ends a `Compacting` stop and no other one (#651).
+    Compacted,
+    Idle,
+    Resumed,
+    Prompt,
+    TurnEnd,
+    Other,
+}
+
+impl SignalKind {
+    pub fn parse(signal: &str) -> Self {
+        match signal {
+            "rate_limit" => Self::RateLimit,
+            "quota" => Self::Quota,
+            "error" => Self::Error,
+            "account" => Self::Account,
+            "permission" => Self::Permission,
+            "question" => Self::Question,
+            "context_full" => Self::ContextFull,
+            "compacting" => Self::Compacting,
+            "compacted" => Self::Compacted,
+            "idle" => Self::Idle,
+            "resumed" => Self::Resumed,
+            "prompt" => Self::Prompt,
+            "turn_end" => Self::TurnEnd,
+            _ => Self::Other,
+        }
+    }
+
+    /// The stop kind this signal is, with the reset its `detail` names read against `at`:
+    /// a `rate_limit` with no readable wait retries in 5 min, a `quota` names one or none.
+    fn stop_cause(&self, detail: Option<&str>, at: DateTime<Utc>) -> Option<EpisodeCause> {
+        let wait = || detail.and_then(crate::stuck::retry_in);
+        Some(match self {
+            Self::RateLimit => EpisodeCause::RateLimit {
+                until: Some(at + wait().unwrap_or(crate::stuck::RL_DEFAULT)),
+            },
+            Self::Quota => EpisodeCause::Quota {
+                until: wait().map(|w| at + w),
+            },
+            Self::Error => EpisodeCause::Error,
+            Self::Account => EpisodeCause::Account,
+            Self::Permission => EpisodeCause::Permission,
+            Self::Question => EpisodeCause::Question,
+            Self::ContextFull => EpisodeCause::ContextFull,
+            Self::Compacting => EpisodeCause::Compacting,
+            _ => return None,
+        })
+    }
+}
+
+/// A program's own stop signal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Program {
+    pub name: String,
+    #[serde(flatten)]
+    pub cause: EpisodeCause,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    pub since: DateTime<Utc>,
+}
+
+/// The served `stuck` row of an older binary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Stuck {
     pub cause: StuckCause,
-    /// What the screen showed, or what was done about it.
     pub detail: String,
-    /// When the condition lifts, if the cause names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<DateTime<Utc>>,
     pub since: DateTime<Utc>,
 }
 
-/// An agent's latest program-reported signal.
+/// The served `signals` row of an older binary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Signal {
     pub signal: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
-    /// The program that reported it.
     pub program: String,
     pub since: DateTime<Utc>,
+}
+
+/// An agent's stopped episode — the one record `agent.stuck` and `agent.signal` write.
+/// `until` lives on the cause; `session` is the `agent.up` the stop belongs to.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Stop {
+    #[serde(flatten)]
+    pub cause: EpisodeCause,
+    /// What the screen showed, or what the program said.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    /// What the program's own signal said, kept apart from the host's classification so that
+    /// a hold or a dialog recorded over it does not lose it; absent on a pure screen read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub program: Option<Program>,
+    /// The host's classified `agent.stuck` of this stop has folded.
+    #[serde(default)]
+    pub recorded: bool,
+    /// When this record was written.
+    pub since: DateTime<Utc>,
+    /// The `agent.up` id of the session the stop belongs to.
+    #[serde(default)]
+    pub session: String,
+}
+
+/// The episode a `Stop` is one state of: an agent is `Running` until a record or a
+/// stop-kind signal stops it. `episodes` holds only the stopped ones.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum StopState {
+    Running,
+    Stopped(Stop),
+}
+
+/// One event's bearing on the episode. Session-vs-agent and episode-epoch guards that bind
+/// the event to the agent happen at the fold site; the table owns the rest.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum EpisodeInput {
+    /// `agent.stuck` classified a cause; `session` is the agent's live `agent.up` id.
+    Stuck {
+        cause: EpisodeCause,
+        detail: String,
+        session: String,
+        at: DateTime<Utc>,
+    },
+    /// `agent.stuck` cleared the stop.
+    Unstuck { at: DateTime<Utc> },
+    /// `agent.signal`. Signals name no session: `run` is when the agent last started working —
+    /// an earlier signal is a replay of a stretch already left (one written just before the
+    /// agent turned idle may fold after that state, and counts) — and `session` the live
+    /// `agent.up` id. A previous incarnation's hook is refused at the fold: the event's own
+    /// id predates the incarnation's `agent.up` id, whatever `ts` claims.
+    Signal {
+        kind: SignalKind,
+        detail: Option<String>,
+        program: String,
+        run: DateTime<Utc>,
+        session: String,
+        at: DateTime<Utc>,
+    },
+    /// The agent worked again (`agent.state`, `agent.seen` or `agent.up` `working`).
+    Working,
+    /// A re-`agent.up` of the same incarnation: the stop stands, `session` follows.
+    ReUp { session: String },
+    /// A new incarnation (`agent.up` of another pane or program) or an `agent.down`.
+    Gone,
+}
+
+/// The stopped-episode transition table: `None` refuses the move — a record or signal older
+/// than the standing one, a previous incarnation's hook, an `idle` that must not replace an
+/// `account` stop (#460).
+pub(crate) fn next_episode(from: &StopState, input: &EpisodeInput) -> Option<StopState> {
+    use EpisodeInput as I;
+    use StopState as E;
+    match (from, input) {
+        (_, I::Gone) => Some(E::Running),
+        (E::Stopped(s), I::ReUp { session }) => Some(E::Stopped(Stop {
+            session: session.clone(),
+            ..s.clone()
+        })),
+        (E::Running, I::ReUp { .. }) => None,
+        (E::Stopped(_), I::Working) => Some(E::Running),
+        (E::Running, I::Working) => None,
+        // The host's classification goes; what the program said stands. With no record
+        // folded there is nothing of the host's to clear.
+        (E::Stopped(s), I::Unstuck { at }) if s.recorded && at >= &s.since => {
+            Some(match &s.program {
+                Some(p) => E::Stopped(Stop {
+                    cause: p.cause,
+                    detail: p.detail.clone(),
+                    recorded: false,
+                    since: p.since,
+                    ..s.clone()
+                }),
+                None => E::Running,
+            })
+        }
+        (_, I::Unstuck { .. }) => None,
+        (E::Stopped(s), I::Stuck { at, .. }) if at < &s.since => None,
+        (
+            _,
+            I::Stuck {
+                cause,
+                detail,
+                session,
+                at,
+            },
+        ) => Some(E::Stopped(Stop {
+            cause: *cause,
+            detail: detail.clone(),
+            // A record landing on a program's stop keeps its provenance — the signal still
+            // names the cause on the next pass.
+            program: match from {
+                E::Stopped(s) => s.program.clone(),
+                E::Running => None,
+            },
+            recorded: true,
+            since: *at,
+            session: session.clone(),
+        })),
+        (_, I::Signal { at, run, .. }) if at < run => None,
+        // A program's idle note never moves the stop — an account stop least of all (#460).
+        (
+            _,
+            I::Signal {
+                kind: SignalKind::Idle,
+                ..
+            },
+        ) => None,
+        (E::Stopped(s), I::Signal { at, .. })
+            if s.program.as_ref().is_some_and(|p| at < &p.since) =>
+        {
+            None
+        }
+        (
+            E::Stopped(Stop {
+                program:
+                    Some(Program {
+                        cause: EpisodeCause::Compacting,
+                        ..
+                    }),
+                ..
+            }),
+            I::Signal {
+                kind: SignalKind::Compacted,
+                ..
+            },
+        ) => Some(E::Running),
+        (
+            E::Stopped(_),
+            I::Signal {
+                kind:
+                    SignalKind::Prompt | SignalKind::TurnEnd | SignalKind::Resumed | SignalKind::Other,
+                ..
+            },
+        ) => Some(E::Running),
+        (
+            E::Running,
+            I::Signal {
+                kind:
+                    SignalKind::Prompt | SignalKind::TurnEnd | SignalKind::Resumed | SignalKind::Other,
+                ..
+            },
+        ) => None,
+        (
+            _,
+            I::Signal {
+                kind,
+                detail,
+                program,
+                session,
+                at,
+                ..
+            },
+        ) => kind.stop_cause(detail.as_deref(), *at).map(|cause| {
+            E::Stopped(Stop {
+                cause,
+                detail: detail.clone().unwrap_or_default(),
+                program: Some(Program {
+                    name: program.clone(),
+                    cause,
+                    detail: detail.clone().unwrap_or_default(),
+                    since: *at,
+                }),
+                recorded: false,
+                since: *at,
+                session: session.clone(),
+            })
+        }),
+    }
 }
 
 /// A `proc.detached` fold: a `run --detach` group — its leader's pid is the group id —
@@ -2428,8 +2822,15 @@ impl State {
             })
     }
 
-    /// Whether an event naming `session` (an `agent.up` id) is about `agent`'s current session:
-    /// one that names none (an older writer) is (#455).
+    /// When the `agent.up` `life` (a ULID) was written — an event-id timestamp, no log read.
+    /// The epoch for an id that does not parse, so a missing one guards nothing.
+    fn ulid_ts(id: &str) -> DateTime<Utc> {
+        ulid::Ulid::from_string(id)
+            .ok()
+            .and_then(|u| DateTime::from_timestamp_millis(u.timestamp_ms() as i64))
+            .unwrap_or_default()
+    }
+
     /// The session (`agent.up` id) `agent` is up in, if it is up.
     pub fn session_of(&self, agent: &str) -> Option<String> {
         self.agents
@@ -2438,6 +2839,8 @@ impl State {
             .map(|a| a.session.clone())
     }
 
+    /// Whether an event naming `session` (an `agent.up` id) is about `agent`'s current session:
+    /// one that names none (an older writer) is (#455).
     fn same_session(&self, agent: &str, session: Option<&str>) -> bool {
         session.is_none_or(|s| self.agents.get(agent).is_none_or(|a| a.session == s))
     }
@@ -2451,6 +2854,64 @@ impl State {
             .and_then(|from| next_rotation(from, &input))
         {
             self.rotations.insert(agent.to_string(), to);
+        }
+    }
+
+    /// Move one agent's stopped episode if the table lists the move; otherwise change
+    /// nothing — the fold's way of refusing an event. A `Running` result drops the row:
+    /// `episodes` holds only the stopped.
+    fn episode_move(&mut self, agent: &str, input: EpisodeInput) {
+        let from = self
+            .episodes
+            .get(agent)
+            .map_or(StopState::Running, |s| StopState::Stopped(s.clone()));
+        match next_episode(&from, &input) {
+            Some(StopState::Stopped(to)) => {
+                self.episodes.insert(agent.to_string(), to);
+            }
+            Some(StopState::Running) => {
+                self.episodes.remove(agent);
+            }
+            None => {}
+        }
+        self.serve_old_shape(agent);
+    }
+
+    fn serve_old_shape(&mut self, agent: &str) {
+        let stop = self.episodes.get(agent);
+        match stop.filter(|s| s.recorded) {
+            Some(s) => {
+                let row = Stuck {
+                    cause: s.cause.kind(),
+                    detail: s.detail.clone(),
+                    until: s.cause.until(),
+                    since: s.since,
+                };
+                self.stuck.insert(agent.to_string(), row);
+            }
+            None => {
+                self.stuck.remove(agent);
+            }
+        }
+        match stop.and_then(|s| s.program.as_ref()) {
+            Some(p) => {
+                // The cause's tag is the signal's name.
+                let tag = serde_json::to_value(p.cause).ok();
+                let row = Signal {
+                    signal: tag
+                        .as_ref()
+                        .and_then(|v| v["cause"].as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    detail: Some(p.detail.clone()).filter(|d| !d.is_empty()),
+                    program: p.name.clone(),
+                    since: p.since,
+                };
+                self.signals.insert(agent.to_string(), row);
+            }
+            None => {
+                self.signals.remove(agent);
+            }
         }
     }
 
@@ -2848,15 +3309,16 @@ impl State {
     }
 
     /// #460: `id`'s last turn failed on its account (login expired, billing, org): its
-    /// `account` signal stands and it has not worked since. It waits on a human, not on work.
+    /// `account` stop stands and it has not worked since. It waits on a human, not on work.
     pub fn stopped_on_account(&self, id: &str) -> bool {
-        self.signals
+        self.episodes
             .get(id)
-            .filter(|sig| sig.signal == "account")
-            .is_some_and(|sig| {
+            .and_then(|e| e.program.as_ref())
+            .filter(|p| p.cause == EpisodeCause::Account)
+            .is_some_and(|e| {
                 self.agents
                     .get(id)
-                    .is_some_and(|a| a.worked.is_none_or(|w| sig.since >= w))
+                    .is_some_and(|a| a.worked.is_none_or(|w| e.since >= w))
             })
     }
 
@@ -4274,7 +4736,7 @@ impl State {
         }
         if state == AgentState::Working {
             clear_asks(&mut self.waiting, &mut self.idle, agent);
-            self.signals.remove(agent);
+            self.episode_move(agent, EpisodeInput::Working);
         }
         if was != Some(state) {
             reset_ring(&mut self.idle, agent);
@@ -4369,18 +4831,27 @@ impl State {
                 } else if old.as_ref().is_some_and(|a| a.state != d.state) {
                     reset_ring(&mut self.idle, &d.agent);
                 }
-                // Another pane or program: the previous one's stuck episode and hook signal end
-                // with it (#455). A host restart re-ups the same program in the same pane, whose
-                // account stop or quota wait still stands; a down already cleared both.
-                if old
-                    .as_ref()
-                    .is_some_and(|a| a.pane != d.pane || (d.kind.is_some() && a.kind != d.kind))
-                {
-                    self.stuck.remove(&d.agent);
-                    self.signals.remove(&d.agent);
+                // Another pane or program: the previous one's stopped episode ends with it
+                // (#455). A host restart re-ups the same program in the same pane, whose
+                // account stop or quota wait still stands under the new `agent.up` id; a
+                // down already cleared it.
+                if old.is_some() {
+                    if old
+                        .as_ref()
+                        .is_some_and(|a| a.pane != d.pane || (d.kind.is_some() && a.kind != d.kind))
+                    {
+                        self.episode_move(&d.agent, EpisodeInput::Gone);
+                    } else {
+                        self.episode_move(
+                            &d.agent,
+                            EpisodeInput::ReUp {
+                                session: e.id.clone(),
+                            },
+                        );
+                    }
                 }
                 if d.state == AgentState::Working {
-                    self.signals.remove(&d.agent);
+                    self.episode_move(&d.agent, EpisodeInput::Working);
                     clear_asks(&mut self.waiting, &mut self.idle, &d.agent);
                 }
                 if let Some(life) = self.agents.get(&d.agent).map(|a| a.life.clone()) {
@@ -4598,8 +5069,7 @@ impl State {
                 }
                 self.first_cwd.remove(&d.agent);
                 self.job_sessions.retain(|_, j| j.agent != d.agent);
-                self.stuck.remove(&d.agent);
-                self.signals.remove(&d.agent);
+                self.episode_move(&d.agent, EpisodeInput::Gone);
                 self.release_tasks_of_gone(&d.agent);
                 let left = crate::doctor::workers(self);
                 for (key, ids) in worked {
@@ -4641,62 +5111,66 @@ impl State {
                         .or_insert(ts);
                     *t = (*t).max(ts);
                 }
-                // `prompt`/`turn_end` open a new episode: the stored signal is cleared, and
-                // a stale event that arrives out of order never rewinds a newer one.
-                let stale = self.signals.get(&d.agent).is_some_and(|s| s.since > ts)
-                    // Claude's `idle_prompt` follows a failed turn by a minute: the agent idles
-                    // because of its account stop, which still stands (#460). So does its rate
-                    // limit (#651).
-                    || (d.signal == "idle"
-                        && self.signals.get(&d.agent).is_some_and(|s| {
-                            matches!(s.signal.as_str(), "account" | "rate_limit")
-                        }));
-                if d.signal == "compacted" {
-                    // Ends a `compacting` episode, and no other one.
-                    if !stale
-                        && self
-                            .signals
-                            .get(&d.agent)
-                            .is_some_and(|s| s.signal == "compacting")
-                    {
-                        self.signals.remove(&d.agent);
-                    }
-                } else if matches!(d.signal.as_str(), "prompt" | "turn_end") {
-                    if !stale {
-                        self.signals.remove(&d.agent);
-                    }
-                } else if !stale {
-                    self.signals.insert(
-                        d.agent.clone(),
-                        Signal {
-                            signal: d.signal.clone(),
+                // A signal carries no session: an event created before this incarnation's
+                // `agent.up` is a previous incarnation's hook — the event ids are ULIDs, so
+                // no ts, skewed or not, can talk it into this episode.
+                let (old_incarnation, run, session) = self
+                    .agents
+                    .get(&d.agent)
+                    .map(|a| {
+                        (
+                            Self::ulid_ts(&e.id) < Self::ulid_ts(&a.life),
+                            a.worked.unwrap_or_default(),
+                            a.session.clone(),
+                        )
+                    })
+                    .unwrap_or_default();
+                if !old_incarnation {
+                    self.episode_move(
+                        &d.agent,
+                        EpisodeInput::Signal {
+                            kind: SignalKind::parse(&d.signal),
                             detail: d.detail.clone(),
                             program: d.program.clone(),
-                            since: ts,
+                            run,
+                            session,
+                            at: ts,
                         },
                     );
                 }
             }
-            // A stuck record of an agent that is not up names no live episode (#455).
+            // A stuck record of an agent that is not up names no live episode (#455), nor does
+            // one of a stretch the agent has since left.
             Known::AgentStuck(d)
                 if !self.agents.contains_key(&d.agent)
-                    || !self.same_session(&d.agent, d.session.as_deref()) => {}
-            Known::AgentStuck(d) => match &d.cause {
-                Some(cause) => {
-                    self.stuck.insert(
-                        d.agent.clone(),
-                        Stuck {
-                            cause: *cause,
+                    || !self.same_session(&d.agent, d.session.as_deref())
+                    // Written before the agent last started working: a spooled record of a
+                    // stop it has left.
+                    || (d.cause.is_some()
+                        && self
+                            .agents
+                            .get(&d.agent)
+                            .and_then(|a| a.worked)
+                            .is_some_and(|w| ts < w)) => {}
+            Known::AgentStuck(d) => {
+                let session = self
+                    .agents
+                    .get(&d.agent)
+                    .map(|a| a.session.clone())
+                    .unwrap_or_default();
+                match &d.cause {
+                    Some(cause) => self.episode_move(
+                        &d.agent,
+                        EpisodeInput::Stuck {
+                            cause: EpisodeCause::of(*cause, d.until),
                             detail: d.detail.clone(),
-                            until: d.until,
-                            since: ts,
+                            session,
+                            at: ts,
                         },
-                    );
+                    ),
+                    None => self.episode_move(&d.agent, EpisodeInput::Unstuck { at: ts }),
                 }
-                None => {
-                    self.stuck.remove(&d.agent);
-                }
-            },
+            }
             Known::AgentQuota(d) => {
                 let key = worktree_key(&d.host, &d.kind);
                 // Quota events cross network and spool boundaries: an older measurement that
@@ -6497,6 +6971,195 @@ mod tests {
         );
     }
 
+    /// A stop signal is written as the agent goes idle: it may fold after that state. And
+    /// the host's "back at work" clears its own record, never a signal it has not recorded.
+    #[test]
+    fn a_stop_signal_survives_a_later_state_and_an_unrecorded_clear() {
+        let now = Utc::now();
+        let p = Stop {
+            program: signalled("account", None, "claude", now).unwrap().program,
+            recorded: false,
+            ..recorded(StuckCause::Account, "", None, now)
+        };
+        let from = StopState::Stopped(p);
+        assert!(next_episode(&from, &EpisodeInput::Unstuck { at: now }).is_none());
+        let late = EpisodeInput::Signal {
+            kind: SignalKind::Account,
+            detail: None,
+            program: "claude".into(),
+            // Never worked since: the state change after the signal is no replay mark.
+            run: DateTime::<Utc>::default(),
+            session: "up1".into(),
+            at: now,
+        };
+        assert!(next_episode(&StopState::Running, &late).is_some());
+    }
+
+    /// The stopped-episode table: every (state, input) pair it does not list is refused.
+    #[test]
+    fn an_episode_allows_only_the_listed_moves() {
+        let now = Utc::now();
+        let stop = |cause| Stop {
+            cause,
+            detail: "d".into(),
+            program: None,
+            recorded: true,
+            since: now,
+            session: "up1".into(),
+        };
+        let stopped = |cause| StopState::Stopped(stop(cause));
+        let states = [
+            StopState::Running,             // 0
+            stopped(EpisodeCause::Account), // 1
+            stopped(EpisodeCause::RateLimit {
+                until: Some(now + chrono::Duration::minutes(5)),
+            }), // 2
+        ];
+        let sig = |kind: SignalKind, at: DateTime<Utc>| EpisodeInput::Signal {
+            kind,
+            detail: None,
+            program: "claude".into(),
+            run: now - chrono::Duration::hours(2),
+            session: "up1".into(),
+            at,
+        };
+        let inputs = [
+            EpisodeInput::Stuck {
+                cause: EpisodeCause::Waiting,
+                detail: "idle".into(),
+                session: "up1".into(),
+                at: now,
+            }, // 0
+            EpisodeInput::Stuck {
+                cause: EpisodeCause::Waiting,
+                detail: "old".into(),
+                session: "up1".into(),
+                at: now - chrono::Duration::minutes(1),
+            }, // 1: older than the standing record
+            EpisodeInput::Unstuck { at: now }, // 2
+            EpisodeInput::Unstuck {
+                at: now - chrono::Duration::minutes(1),
+            }, // 3: older than the standing record
+            sig(SignalKind::RateLimit, now),   // 4
+            sig(SignalKind::Idle, now),        // 5
+            sig(SignalKind::Resumed, now),     // 6
+            sig(SignalKind::Other, now),       // 7
+            sig(SignalKind::RateLimit, now - chrono::Duration::minutes(1)), // 8: older than the record
+            EpisodeInput::Signal {
+                kind: SignalKind::Account,
+                detail: None,
+                program: "claude".into(),
+                run: now,
+                session: "up1".into(),
+                at: now - chrono::Duration::minutes(1),
+            }, // 9: a replay of a stretch already left
+            EpisodeInput::Working,                                          // 10
+            EpisodeInput::ReUp {
+                session: "up2".into(),
+            }, // 11
+            EpisodeInput::Gone,                                             // 12
+        ];
+        let reup = |s: &StopState| match s {
+            StopState::Stopped(s) => StopState::Stopped(Stop {
+                session: "up2".into(),
+                ..s.clone()
+            }),
+            _ => unreachable!(),
+        };
+        let older_limit = StopState::Stopped(Stop {
+            since: now - chrono::Duration::minutes(1),
+            ..stop(EpisodeCause::RateLimit {
+                until: Some(now + chrono::Duration::minutes(4)),
+            })
+        });
+        let legal: &[(usize, usize, StopState)] = &[
+            (0, 0, stopped(EpisodeCause::Waiting)),
+            // A record writes the stop it names; with none standing its own ts is the start.
+            (
+                0,
+                1,
+                StopState::Stopped(Stop {
+                    since: now - chrono::Duration::minutes(1),
+                    ..stop(EpisodeCause::Waiting)
+                }),
+            ),
+            (1, 0, stopped(EpisodeCause::Waiting)),
+            (2, 0, stopped(EpisodeCause::Waiting)),
+            (1, 2, StopState::Running),
+            (2, 2, StopState::Running),
+            (
+                0,
+                4,
+                stopped(EpisodeCause::RateLimit {
+                    until: Some(now + chrono::Duration::minutes(5)),
+                }),
+            ),
+            (
+                1,
+                4,
+                stopped(EpisodeCause::RateLimit {
+                    until: Some(now + chrono::Duration::minutes(5)),
+                }),
+            ),
+            (
+                2,
+                4,
+                stopped(EpisodeCause::RateLimit {
+                    until: Some(now + chrono::Duration::minutes(5)),
+                }),
+            ),
+            (
+                0,
+                8,
+                StopState::Stopped(Stop {
+                    since: now - chrono::Duration::minutes(1),
+                    ..stop(EpisodeCause::RateLimit {
+                        until: Some(now + chrono::Duration::minutes(4)),
+                    })
+                }),
+            ),
+            // A program's first word on a stop the host read, spooled behind that record.
+            (1, 8, older_limit.clone()),
+            (2, 8, older_limit.clone()),
+            (1, 6, StopState::Running),
+            (1, 7, StopState::Running),
+            (2, 6, StopState::Running),
+            (2, 7, StopState::Running),
+            (1, 10, StopState::Running),
+            (2, 10, StopState::Running),
+            (1, 11, reup(&states[1])),
+            (2, 11, reup(&states[2])),
+            (0, 12, StopState::Running),
+            (1, 12, StopState::Running),
+            (2, 12, StopState::Running),
+        ];
+        for (i, state) in states.iter().enumerate() {
+            for (j, input) in inputs.iter().enumerate() {
+                let want = legal
+                    .iter()
+                    .find(|(s, e, _)| *s == i && *e == j)
+                    .map(|(_, _, to)| to.clone());
+                assert_eq!(
+                    next_episode(state, input).map(|e| {
+                        match e {
+                            // The compared value drops detail/program/recorded: the stop's
+                            // provenance fields, checked by the fold tests.
+                            StopState::Stopped(mut s) => {
+                                s.detail = "d".into();
+                                s.program = None;
+                                s.recorded = true;
+                                StopState::Stopped(s)
+                            }
+                            e => e,
+                        }
+                    }),
+                    want,
+                    "{state:?} + {input:?}"
+                );
+            }
+        }
+    }
+
     /// Host and CLI reader may both report one failure, and a failure of attempt 1 may land
     /// after attempt 2 started in the same session: neither moves the projection.
     #[test]
@@ -8035,26 +8698,26 @@ mod tests {
         .into_event();
         let mut s = State::fold([&born]);
         s.apply(&sig("permission", None));
-        assert_eq!(s.signals["agent:h/s/a"].signal, "permission");
+        assert_eq!(s.episodes["agent:h/s/a"].cause, EpisodeCause::Permission);
         // a newer signal replaces; an older one arriving late does not rewind
         s.apply(&sig("question", Some("which?")));
-        assert_eq!(s.signals["agent:h/s/a"].signal, "question");
-        assert_eq!(s.signals["agent:h/s/a"].detail.as_deref(), Some("which?"));
+        assert_eq!(s.episodes["agent:h/s/a"].cause, EpisodeCause::Question);
+        assert_eq!(s.episodes["agent:h/s/a"].detail, "which?");
         let mut old = sig("error", Some("late"));
-        old.ts = s.signals["agent:h/s/a"].since - chrono::Duration::minutes(1);
+        old.ts = s.episodes["agent:h/s/a"].since - chrono::Duration::minutes(1);
         s.apply(&old);
-        assert_eq!(s.signals["agent:h/s/a"].signal, "question");
+        assert_eq!(s.episodes["agent:h/s/a"].cause, EpisodeCause::Question);
         // Claude's idle_prompt a minute after a failed login keeps the account stop (#460)
         s.apply(&sig("account", Some("authentication_failed")));
         s.apply(&sig("idle", None));
-        assert_eq!(s.signals["agent:h/s/a"].signal, "account");
+        assert_eq!(s.episodes["agent:h/s/a"].cause, EpisodeCause::Account);
         assert!(s.stopped_on_account("agent:h/s/a"));
         // prompt and turn_end open a new episode: the stored signal clears
         s.apply(&sig("turn_end", None));
-        assert!(s.signals.is_empty());
+        assert!(s.episodes.is_empty());
         s.apply(&sig("rate_limit", None));
         s.apply(&sig("prompt", None));
-        assert!(s.signals.is_empty());
+        assert!(s.episodes.is_empty());
         // and turning working or going down clears it too
         let up = |state| {
             ev(
@@ -8069,7 +8732,7 @@ mod tests {
         };
         s.apply(&sig("error", Some("e")));
         s.apply(&up(AgentState::Working));
-        assert!(s.signals.is_empty());
+        assert!(s.episodes.is_empty());
         s.apply(&sig("error", Some("e")));
         s.apply(
             &ev(
@@ -8082,7 +8745,7 @@ mod tests {
             )
             .into_event(),
         );
-        assert!(s.signals.is_empty());
+        assert!(s.episodes.is_empty());
     }
 
     #[test]
@@ -8464,9 +9127,9 @@ mod tests {
             )
             .into_event(),
         );
-        assert!(!s.signals.is_empty() && !s.waiting.is_empty());
+        assert!(!s.episodes.is_empty() && !s.waiting.is_empty());
         s.apply(&ev(ActorKind::Host, up_a(AgentState::Working)).into_event());
-        assert!(s.signals.is_empty() && s.waiting.is_empty());
+        assert!(s.episodes.is_empty() && s.waiting.is_empty());
     }
 
     #[test]
@@ -9310,6 +9973,86 @@ mod tests {
         assert!(s.agents.is_empty());
     }
 
+    /// A record written before the agent last started working names a stop it has left. The
+    /// event carries no field for it, so an older binary reads the same log.
+    #[test]
+    fn a_stuck_record_older_than_the_last_working_stretch_is_refused() {
+        let a = "agent:h/s/a".to_string();
+        let host = |k| ev(ActorKind::Host, k).into_event();
+        let up = host(Known::AgentUp(AgentUp {
+            agent: a.clone(),
+            host: "h".into(),
+            kind: Some("claude".into()),
+            state: AgentState::Working,
+            pane: None,
+        }));
+        let idle = host(Known::AgentState(AgentStateChanged {
+            agent: a.clone(),
+            state: AgentState::Idle,
+            session: None,
+        }));
+        let record = host(Known::AgentStuck(AgentStuck {
+            agent: a.clone(),
+            cause: Some(StuckCause::Waiting),
+            detail: "q".into(),
+            until: None,
+            session: None,
+        }));
+        let mut s = State::fold([&up, &idle]);
+        let mut old = record.clone();
+        old.ts = s.agents[&a].worked.unwrap() - chrono::Duration::minutes(1);
+        s.apply(&old);
+        assert!(s.episodes.is_empty());
+        s.apply(&record);
+        assert!(s.episodes.contains_key(&a));
+    }
+
+    /// The wire rule: events an older host writes parse and fold, and the served state still
+    /// carries `stuck` and `signals` in the shape an older `ps`, `tui` or board reads.
+    #[test]
+    fn old_shape_events_fold_and_the_state_keeps_the_old_maps() {
+        let a = "agent:h/s/a";
+        let up = ev(
+            ActorKind::Host,
+            Known::AgentUp(AgentUp {
+                agent: a.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                state: AgentState::Idle,
+                pane: None,
+            }),
+        )
+        .into_event();
+        let old = |ty: &str, data: serde_json::Value| {
+            let mut v = serde_json::to_value(&up).unwrap();
+            v["id"] = ulid::Ulid::new().to_string().into();
+            v["type"] = ty.into();
+            v["data"] = data;
+            v["ts"] = serde_json::to_value(Utc::now()).unwrap();
+            serde_json::from_value::<Event>(v).unwrap()
+        };
+        let signal = old(
+            "agent.signal",
+            serde_json::json!({"agent": a, "program": "claude", "signal": "error", "detail": "boom"}),
+        );
+        let stuck = old(
+            "agent.stuck",
+            serde_json::json!({"agent": a, "cause": "error", "detail": "error: boom"}),
+        );
+        let mut s = State::fold([&up, &signal, &stuck]);
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["signals"][a]["signal"], "error");
+        assert_eq!(v["signals"][a]["program"], "claude");
+        assert_eq!(v["signals"][a]["detail"], "boom");
+        assert_eq!(v["stuck"][a]["cause"], "error");
+        assert_eq!(v["stuck"][a]["detail"], "error: boom");
+        s.apply(&old(
+            "agent.signal",
+            serde_json::json!({"agent": a, "program": "claude", "signal": "prompt"}),
+        ));
+        assert!(s.stuck.is_empty() && s.signals.is_empty());
+    }
+
     #[test]
     fn an_older_agent_up_does_not_take_the_session_the_agent_is_in() {
         let a = "agent:h/s/a".to_string();
@@ -9514,26 +10257,23 @@ mod tests {
         // A stuck record of an agent that is not up is dropped.
         let mut gone = State::default();
         gone.apply(&stuck());
-        assert!(gone.stuck.is_empty());
-        // A host restart re-ups the same program in the same pane: its stuck record and signal
-        // (an account stop, a quota wait) still stand. Another pane or program ends them.
+        assert!(gone.episodes.is_empty());
+        // A host restart re-ups the same program in the same pane: its stopped episode (an
+        // account stop, a quota wait) still stands. Another pane or program ends it.
         let mut t = s.clone();
         t.apply(&stuck_of(Some(&second.id)));
-        assert!(t.stuck.contains_key(&a), "the current session's applies");
+        assert!(t.episodes.contains_key(&a), "the current session's applies");
         t.apply(&stuck());
         t.apply(&signal());
-        assert!(t.stuck.contains_key(&a) && t.signals.contains_key(&a));
+        assert!(t.episodes.contains_key(&a));
         t.apply(&up());
-        assert!(
-            t.stuck.contains_key(&a) && t.signals.contains_key(&a),
-            "a re-up keeps them"
-        );
+        assert!(t.episodes.contains_key(&a), "a re-up keeps it");
         let mut moved = up();
         if let Body::Known(Known::AgentUp(u)) = &mut moved.body {
             u.pane = Some("w:2".into());
         }
         t.apply(&moved);
-        assert!(t.stuck.is_empty() && t.signals.is_empty(), "another pane");
+        assert!(t.episodes.is_empty(), "another pane");
         t.apply(&stuck());
         t.apply(&signal());
         let mut other = up();
@@ -9542,10 +10282,7 @@ mod tests {
             u.kind = Some("codex".into());
         }
         t.apply(&other);
-        assert!(
-            t.stuck.is_empty() && t.signals.is_empty(),
-            "another program"
-        );
+        assert!(t.episodes.is_empty(), "another program");
     }
 
     /// #477: a handoff's replacement continues its predecessor's PR: the predecessor's `READY`
@@ -10764,7 +11501,7 @@ mod tests {
             )
             .into_event(),
         );
-        assert!(!s.signals.is_empty());
+        assert!(!s.episodes.is_empty());
         assert_eq!(
             s.agents[&a].session, second.id,
             "the latest agent.up opens the session"
@@ -10806,7 +11543,7 @@ mod tests {
         }))
         .into_event();
         let s = State::fold([&sig]);
-        assert!(s.signals.is_empty());
+        assert!(s.episodes.is_empty());
     }
 
     #[test]
@@ -12161,14 +12898,9 @@ mod tests {
         );
         // #460: stopped on its account, the agent cannot read until a human logs in.
         let mut stopped = s.clone();
-        stopped.signals.insert(
+        stopped.episodes.insert(
             "agent:h/s/a".into(),
-            Signal {
-                signal: "account".into(),
-                detail: None,
-                program: "claude".into(),
-                since: now,
-            },
+            signalled("account", None, "claude", now).unwrap(),
         );
         let ids: Vec<String> = stopped
             .escalations("h", now)

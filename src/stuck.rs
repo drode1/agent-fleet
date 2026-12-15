@@ -34,7 +34,7 @@ impl Cause {
 /// its work moves to the profile's `on_quota`.
 pub const QUOTA_WAIT: Duration = Duration::minutes(30);
 /// A rate-limit line without a number waits this long before the `continue`.
-const RL_DEFAULT: Duration = Duration::minutes(5);
+pub(crate) const RL_DEFAULT: Duration = Duration::minutes(5);
 
 /// The reset of the spent window that matters to this program. agy's report carries the
 /// separate Claude/GPT buckets too; they never set the deadline for a Gemini quota stop.
@@ -478,14 +478,71 @@ fn task_closed(s: &State, id: &str) -> bool {
             .any(|t| t.owner_or_finisher() == Some(id) && !t.state().is_terminal())
 }
 
-/// The cause the program's own signal names — the latest `agent.signal` stored for `id` —
-/// and for Devin, which has no hooks, the account-level quota read (`agent.quota` exhausted)
-/// while it sits idle. `prompt`/`turn_end`/`working` clear the stored signal in the fold, so
-/// whatever remains belongs to this episode. `resumed` and unmapped signals name no cause.
+/// The cause the agent's standing stop record names: a program's own signal, folded to a
+/// typed `Stop` (`program` set), or for Devin, which has no hooks, the account-level quota
+/// read (`agent.quota` exhausted) while it sits idle. A screen-read record (`program` unset)
+/// is the check's own output, not an input — it names no cause of its own.
 fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Cause> {
-    let sig = match s.signals.get(id) {
-        Some(sig) => sig,
-        None => {
+    match s.episodes.get(id) {
+        // A record speaks for the turn it arrived in: anything older than the last
+        // working stretch is a replay, not a live cause.
+        Some(crate::state::Stop {
+            program: Some(stop),
+            ..
+        }) => {
+            if a.worked.is_some_and(|w| stop.since < w) {
+                return None;
+            }
+            let with = |what: &str| match &stop.detail {
+                d if !d.is_empty() => format!("{what}: {d}"),
+                _ => what.to_string(),
+            };
+            Some(match &stop.cause {
+                crate::state::EpisodeCause::Quota { until } => Cause {
+                    kind: StuckCause::Quota,
+                    detail: "the program reported its quota exhausted".into(),
+                    until: *until,
+                },
+                crate::state::EpisodeCause::RateLimit { until } => Cause {
+                    kind: StuckCause::RateLimit,
+                    detail: with("rate limited"),
+                    until: *until,
+                },
+                crate::state::EpisodeCause::Permission => {
+                    Cause::simple(StuckCause::Permission, "a permission prompt waits")
+                }
+                crate::state::EpisodeCause::Question => Cause {
+                    kind: StuckCause::Question,
+                    detail: with("it asks the principal"),
+                    until: None,
+                },
+                crate::state::EpisodeCause::ContextFull => Cause {
+                    kind: StuckCause::ContextFull,
+                    detail: with("context nearly full"),
+                    until: None,
+                },
+                crate::state::EpisodeCause::Compacting => Cause::simple(
+                    StuckCause::ContextFull,
+                    "the program is compacting its context",
+                ),
+                crate::state::EpisodeCause::Error => Cause {
+                    kind: StuckCause::Error,
+                    detail: with("error"),
+                    until: None,
+                },
+                crate::state::EpisodeCause::Account => Cause {
+                    kind: StuckCause::Account,
+                    detail: with("account problem"),
+                    until: None,
+                },
+                _ => Cause {
+                    kind: stop.cause.kind(),
+                    detail: stop.detail.clone(),
+                    until: stop.cause.until(),
+                },
+            })
+        }
+        _ => {
             // Devin reports no hooks; its quota is account-level — `agent.quota` exhausted
             // plus a stopped agent IS the structured signal. But only an episode that began
             // at or after the account ran out can be stuck on it: an agent already idle
@@ -502,68 +559,9 @@ fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Ca
                     until: None,
                 });
             }
-            return None;
+            None
         }
-    };
-    // A signal speaks for the turn it arrived in: anything older than the last working
-    // stretch is a replay, not a live cause.
-    if a.worked.is_some_and(|w| sig.since < w) {
-        return None;
     }
-    let with = |what: &str| match &sig.detail {
-        Some(d) => format!("{what}: {d}"),
-        None => what.to_string(),
-    };
-    Some(match sig.signal.as_str() {
-        "quota" => Cause {
-            kind: StuckCause::Quota,
-            detail: "the program reported its quota exhausted".into(),
-            until: sig
-                .detail
-                .as_deref()
-                .and_then(retry_in)
-                .map(|wait| sig.since + wait),
-        },
-        "rate_limit" => Cause {
-            kind: StuckCause::RateLimit,
-            detail: with("rate limited"),
-            until: Some(
-                sig.since
-                    + sig
-                        .detail
-                        .as_deref()
-                        .and_then(retry_in)
-                        .unwrap_or(RL_DEFAULT),
-            ),
-        },
-        "permission" => Cause::simple(StuckCause::Permission, "a permission prompt waits"),
-        "question" => Cause {
-            kind: StuckCause::Question,
-            detail: with("it asks the principal"),
-            until: None,
-        },
-        "context_full" => Cause {
-            kind: StuckCause::ContextFull,
-            detail: with("context nearly full"),
-            until: None,
-        },
-        "compacting" => Cause::simple(
-            StuckCause::ContextFull,
-            "the program is compacting its context",
-        ),
-        "error" => Cause {
-            kind: StuckCause::Error,
-            detail: with("error"),
-            until: None,
-        },
-        "account" => Cause {
-            kind: StuckCause::Account,
-            detail: with("account problem"),
-            until: None,
-        },
-        "idle" => Cause::simple(StuckCause::Waiting, "the program reports it is idle"),
-        _ => return None,
-    })
 }
 
 /// What a Devin screen says about the program, when herdr's own status cannot be trusted:
@@ -738,17 +736,18 @@ pub(crate) fn codex_screen(
     Some(screen(state, until, until.is_some()))
 }
 
-/// When a limit a screen recorded as `sig` lifts: its detail's countdown from when it was
-/// first seen; with none, 5 min for a rate limit and `QUOTA_WAIT` for a quota (a notice
-/// with no time is re-checked, never held for good).
-pub(crate) fn recorded_reset(sig: &crate::state::Signal) -> DateTime<Utc> {
-    let wait = sig.detail.as_deref().and_then(retry_in);
-    sig.since
-        + wait.unwrap_or(if sig.signal == "rate_limit" {
-            Duration::minutes(5)
-        } else {
-            QUOTA_WAIT
-        })
+/// When a limit the recorded `stop` names lifts: the reset its cause carries; with none,
+/// 5 min for a rate limit and `QUOTA_WAIT` for a quota (a notice with no time is re-checked,
+/// never held for good).
+pub(crate) fn recorded_reset(stop: &crate::state::Program) -> DateTime<Utc> {
+    stop.cause.until().unwrap_or_else(|| {
+        stop.since
+            + if matches!(stop.cause, crate::state::EpisodeCause::RateLimit { .. }) {
+                RL_DEFAULT
+            } else {
+                QUOTA_WAIT
+            }
+    })
 }
 
 /// `until` re-read off a screen names the recorded reset `r` again: the same minute, or that
@@ -869,27 +868,199 @@ pub fn cause_of(s: &State, id: &str, a: &Agent, detected: Option<Cause>) -> Caus
 
 // ---------- the action, once per episode ----------
 
-/// Per-agent episode state: the stretch since the agent's current state began (a deaf agent's:
-/// since its unread tell), reset when
-/// the state or the cause changes. Each flag makes one action once-per-episode.
+/// The `(session, state start)` an episode is once-per: another `agent.up` or another state
+/// (a deaf agent's: another unread tell) is a new episode and re-earns the acts.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EpisodeId {
+    session: String,
+    since: i64,
+}
+
+/// A stopped agent's once-per-episode action state, one per `Seen.episodes` row. `step` moves `Seen` to `Acting` when a
+/// cause earns its act; `resolve` moves `Acting` to `Acted` when the write lands or `Failed`
+/// when it does not (or had nobody to send to). `Failed` retries the act once on a later
+/// pass, then tells the lead of the failure once. Any state/cause/session change is a new
+/// episode (`for_cause`); an agent that works or goes down loses the row (`Seen.episodes`).
 #[derive(Debug, Default)]
-pub struct Episode {
-    key: i64,
-    cause: Option<StuckCause>,
-    fired: bool,
-    continued: bool,
+pub enum Episode {
+    #[default]
+    Clear,
+    /// The cause stands; its act is not yet due or did not apply.
+    Seen { id: EpisodeId, cause: StuckCause },
+    /// An act was chosen and is in flight — `resolve` finishes the move.
+    Acting {
+        id: EpisodeId,
+        cause: StuckCause,
+        told: bool,
+        continued: bool,
+        retried: bool,
+        /// A `continue` is what failed, so giving up gives up on it.
+        stuck_continue: bool,
+    },
+    /// Its acts landed: `told` — a tell or a handoff went; `continued` — a rate limit's
+    /// `continue` went (only a RateLimit episode ever sets it).
+    Acted {
+        id: EpisodeId,
+        cause: StuckCause,
+        told: bool,
+        continued: bool,
+    },
+    /// The chosen act failed; `retried` marks the one retry already spent.
+    Failed {
+        id: EpisodeId,
+        cause: StuckCause,
+        told: bool,
+        continued: bool,
+        retried: bool,
+        stuck_continue: bool,
+    },
 }
 
 impl Episode {
-    fn for_cause(&mut self, since: DateTime<Utc>, kind: StuckCause) -> &mut Self {
-        if self.key != since.timestamp() || self.cause != Some(kind) {
-            *self = Self {
-                key: since.timestamp(),
-                cause: Some(kind),
-                ..Self::default()
-            };
+    /// (Re)opens the episode `(a.session, start)` for `kind`: a different id or cause
+    /// resets it `Seen`; the standing state of the same one is kept.
+    fn for_cause(&mut self, a: &Agent, start: DateTime<Utc>, kind: StuckCause) -> &mut Self {
+        let id = EpisodeId {
+            session: a.session.clone(),
+            since: start.timestamp(),
+        };
+        let same = match self {
+            Self::Seen { id: i, cause: c }
+            | Self::Acting {
+                id: i, cause: c, ..
+            }
+            | Self::Acted {
+                id: i, cause: c, ..
+            }
+            | Self::Failed {
+                id: i, cause: c, ..
+            } => *i == id && *c == kind,
+            Self::Clear => false,
+        };
+        if !same {
+            *self = Self::Seen { id, cause: kind };
         }
         self
+    }
+
+    /// Its tell or handoff already landed.
+    fn told(&self) -> bool {
+        matches!(
+            self,
+            Self::Acting { told: true, .. } | Self::Acted { told: true, .. }
+        )
+    }
+
+    /// Move the standing state to `Acting` — the act `run` is about to attempt. `told`,
+    /// `continued` and the retry budget carry over from whatever stands.
+    fn begin(&mut self, cause: StuckCause) {
+        let (id, told, continued, retried, stuck_continue) = match self {
+            Self::Seen { id, .. } => (id.clone(), false, false, false, false),
+            Self::Acting {
+                id,
+                told,
+                continued,
+                retried,
+                stuck_continue,
+                ..
+            } => (id.clone(), *told, *continued, *retried, *stuck_continue),
+            Self::Acted {
+                id,
+                told,
+                continued,
+                ..
+            } => (id.clone(), *told, *continued, false, false),
+            // Retrying a failure spends the budget: this attempt is the retry.
+            Self::Failed {
+                id,
+                told,
+                continued,
+                stuck_continue,
+                ..
+            } => (id.clone(), *told, *continued, true, *stuck_continue),
+            Self::Clear => return,
+        };
+        *self = Self::Acting {
+            id,
+            cause,
+            told,
+            continued,
+            retried,
+            stuck_continue,
+        };
+    }
+
+    /// `run`'s outcome moves `Acting` on: the episode has acted, or the act `Failed` and
+    /// earns one retry.
+    fn resolve(&mut self, act: &Act, ok: bool) {
+        let Self::Acting {
+            id,
+            cause,
+            told,
+            continued,
+            retried,
+            stuck_continue,
+        } = self
+        else {
+            return;
+        };
+        *self = if ok {
+            Self::Acted {
+                id: id.clone(),
+                cause: *cause,
+                told: *told || matches!(act, Act::Tell { .. } | Act::Handoff { .. }),
+                continued: *continued || matches!(act, Act::Continue),
+            }
+        } else {
+            Self::Failed {
+                id: id.clone(),
+                cause: *cause,
+                told: *told,
+                continued: *continued,
+                retried: *retried,
+                stuck_continue: *stuck_continue || matches!(act, Act::Continue),
+            }
+        };
+    }
+
+    /// No act could be built at all — nobody to tell — so the act is owed; a retry already
+    /// spent stays spent.
+    fn fail(&mut self) {
+        let (id, cause, told, continued, retried, stuck_continue) = match self {
+            Self::Seen { id, cause } => (id.clone(), *cause, false, false, false, false),
+            Self::Acting {
+                id,
+                cause,
+                told,
+                continued,
+                retried,
+                stuck_continue,
+            }
+            | Self::Failed {
+                id,
+                cause,
+                told,
+                continued,
+                retried,
+                stuck_continue,
+            } => (
+                id.clone(),
+                *cause,
+                *told,
+                *continued,
+                *retried,
+                *stuck_continue,
+            ),
+            Self::Acted { .. } | Self::Clear => return,
+        };
+        *self = Self::Failed {
+            id,
+            cause,
+            told,
+            continued,
+            retried,
+            stuck_continue,
+        };
     }
 }
 
@@ -933,56 +1104,102 @@ pub struct Ctx<'a> {
     pub handoff: Option<&'a str>,
 }
 
-/// The one action a cause earns this pass, or `None`.
+/// The one action a cause earns this pass, or `None`. `Seen` (and a retrying `Failed`)
+/// move to `Acting` when the cause's act is chosen; `Acted` refuses; a spent `Failed` earns
+/// one tell of the failure itself. An act that cannot be built — nobody to tell — `fail`s
+/// the episode without `Acting`. The caller `resolve`s `Acting` by `run`'s outcome.
 pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
     let (s, id, a, now) = (c.s, c.id, c.a, c.now);
-    match cause.kind {
-        StuckCause::Quota => {
-            if ep.fired {
-                return None;
-            }
-            ep.fired = true;
-            // Only a KNOWN far reset earns the handoff; an unknown reset is told, not moved. codex's
-            // model-switch picker (#385) holds the agent until someone answers it: handed off too.
-            let picker = cause.detail == crate::spawn::SWITCH_PICKER_CAUSE;
-            let far = picker || cause.until.is_some_and(|u| u - now > QUOTA_WAIT);
-            let until = cause
-                .until
-                .map(|u| crate::ui::at(now, u))
-                .unwrap_or_else(|| "an unknown time".into());
-            if far && c.handoff.is_some() {
-                return Some(Act::Handoff {
-                    to: c.handoff?.to_string(),
-                    extra: format!(
-                        "out of {} quota until {until}",
-                        a.kind.as_deref().unwrap_or("its program's")
-                    ),
-                });
-            }
-            let text = if picker {
-                // A usage-limit notice above the picker names the reset (#393); the picker alone
-                // shows before the limit.
-                let reset = cause
-                    .until
-                    .map(|_| format!(", out of quota until {until}"))
-                    .unwrap_or_default();
+    let (told, continued) = match ep {
+        Episode::Clear => return None,
+        Episode::Seen { .. } => (false, false),
+        // An act still in flight is not re-chosen: `resolve` first, then the pass decides.
+        Episode::Acting { .. } => return None,
+        Episode::Acted {
+            told, continued, ..
+        }
+        | Episode::Failed {
+            told,
+            continued,
+            retried: false,
+            ..
+        } => (*told, *continued),
+        // The act failed twice: the lead hears of the failure once, then the episode ends.
+        Episode::Failed { retried: true, .. } => {
+            let mut act = tell(
+                s,
+                id,
+                cause.kind,
                 format!(
-                    "{}: {}{reset} (no on_quota fallback)",
+                    "{}: the {} act failed twice",
                     crate::host::short(id),
-                    cause.detail
-                )
+                    cause.kind.name()
+                ),
+            );
+            // Its own kind: the log dedupe would take the cause's earlier tell for it.
+            if let Some(Act::Tell { kind, .. }) = &mut act {
+                kind.push_str("_FAILED");
+            }
+            ep.begin(cause.kind);
+            // Once the lead heard that the `continue` failed, it is not attempted again; a
+            // failed tell leaves the `continue` still to come.
+            if let Episode::Acting {
+                continued,
+                stuck_continue: true,
+                ..
+            } = ep
+                && act.is_some()
+            {
+                *continued = true;
+            }
+            return act;
+        }
+    };
+    let act = match cause.kind {
+        StuckCause::Quota => {
+            if told {
+                None
             } else {
-                format!("{} is out of quota until {until}", crate::host::short(id))
-            };
-            tell(s, id, cause.kind, text)
+                // Only a KNOWN far reset earns the handoff; an unknown reset is told, not moved. codex's
+                // model-switch picker (#385) holds the agent until someone answers it: handed off too.
+                let picker = cause.detail == crate::spawn::SWITCH_PICKER_CAUSE;
+                let far = picker || cause.until.is_some_and(|u| u - now > QUOTA_WAIT);
+                let until = cause
+                    .until
+                    .map(|u| crate::ui::at(now, u))
+                    .unwrap_or_else(|| "an unknown time".into());
+                if far && c.handoff.is_some() {
+                    Some(Act::Handoff {
+                        to: c.handoff?.to_string(),
+                        extra: format!(
+                            "out of {} quota until {until}",
+                            a.kind.as_deref().unwrap_or("its program's")
+                        ),
+                    })
+                } else {
+                    let text = if picker {
+                        // A usage-limit notice above the picker names the reset (#393); the picker alone
+                        // shows before the limit.
+                        let reset = cause
+                            .until
+                            .map(|_| format!(", out of quota until {until}"))
+                            .unwrap_or_default();
+                        format!(
+                            "{}: {}{reset} (no on_quota fallback)",
+                            crate::host::short(id),
+                            cause.detail
+                        )
+                    } else {
+                        format!("{} is out of quota until {until}", crate::host::short(id))
+                    };
+                    tell_or_fail(s, id, cause.kind, text, ep)
+                }
+            }
         }
         StuckCause::RateLimit => {
             // The lead hears once per episode when it lifts; the agent is not lost.
-            if !ep.fired
-                && let Some(u) = cause.until.filter(|u| now < *u)
-            {
-                ep.fired = true;
-                return tell(
+            if !told && let Some(u) = cause.until.filter(|u| now < *u) {
+                tell_or_fail(
                     s,
                     id,
                     cause.kind,
@@ -991,31 +1208,33 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
                         crate::host::short(id),
                         crate::ui::at(now, u)
                     ),
-                );
+                    ep,
+                )
+            } else if !continued && cause.until.is_none_or(|u| now >= u) {
+                Some(Act::Continue)
+            } else {
+                None
             }
-            if !ep.continued && cause.until.is_none_or(|u| now >= u) {
-                ep.continued = true;
-                return Some(Act::Continue);
-            }
-            None
         }
         StuckCause::Resource => {
-            if ep.fired {
-                return None;
+            if told {
+                None
+            } else {
+                let (_, since, eta) = crate::doctor::resource_wait(s, a)?;
+                // the wait is overdue once it beats 2× the holder's stated ETA or 60 min
+                let waited = now - since;
+                if waited > Duration::minutes(60) || eta.is_some_and(|e| waited > e * 2) {
+                    tell_or_fail(
+                        s,
+                        id,
+                        cause.kind,
+                        format!("{} {}", crate::host::short(id), cause.detail),
+                        ep,
+                    )
+                } else {
+                    None
+                }
             }
-            let (_, since, eta) = crate::doctor::resource_wait(s, a)?;
-            // the wait is overdue once it beats 2× the holder's stated ETA or 60 min
-            let waited = now - since;
-            if !(waited > Duration::minutes(60) || eta.is_some_and(|e| waited > e * 2)) {
-                return None;
-            }
-            ep.fired = true;
-            tell(
-                s,
-                id,
-                cause.kind,
-                format!("{} {}", crate::host::short(id), cause.detail),
-            )
         }
         // A held task and a resource wait are silent; `permission`, `waiting` and `unknown`
         // are covered by the HUNG/STALLED push, which already names the cause.
@@ -1023,19 +1242,36 @@ pub fn step(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
             None
         }
         // question, context_full, error, account, unsent: one tell to the lead per episode.
-        _ => {
-            if ep.fired {
-                return None;
-            }
-            ep.fired = true;
-            tell(
-                s,
-                id,
-                cause.kind,
-                format!("{}: {}{}", crate::host::short(id), cause.detail, c.hint),
-            )
-        }
+        _ if told => None,
+        _ => tell_or_fail(
+            s,
+            id,
+            cause.kind,
+            format!("{}: {}{}", crate::host::short(id), cause.detail, c.hint),
+            ep,
+        ),
+    };
+    if let Some(act) = act {
+        ep.begin(cause.kind);
+        return Some(act);
     }
+    None
+}
+
+/// `tell`, and when nobody can be told the episode `fail`s — the act is owed and will be
+/// retried rather than silently skipped.
+fn tell_or_fail(
+    s: &State,
+    id: &str,
+    kind: StuckCause,
+    text: String,
+    ep: &mut Episode,
+) -> Option<Act> {
+    let act = tell(s, id, kind, text);
+    if act.is_none() {
+        ep.fail();
+    }
+    act
 }
 
 // ---------- the host side ----------
@@ -1515,18 +1751,21 @@ pub async fn check(
     {
         cause.until = Some(spent);
     }
-    // The deadline is first-seen: while the cause stands, `s.stuck`'s `until` wins — a
+    // The deadline is first-seen: while the cause stands, the record's `until` wins — a
     // recomputed countdown would republish `agent.stuck` every pass and push the wait out
     // forever (or lose it on a restart and turn a near quota wait into a handoff).
-    if let Some(prev) = s.stuck.get(id)
-        && prev.cause == cause.kind
+    if let Some(prev) = s.episodes.get(id)
+        && prev.cause.kind() == cause.kind
     {
-        cause.until = prev.until.or(cause.until);
+        cause.until = prev.cause.until().or(cause.until);
     }
-    if s.stuck
-        .get(id)
-        .is_none_or(|w| w.cause != cause.kind || minute(w.until) != minute(cause.until))
-    {
+    // A signal-written stop still owes the host's classified record (`recorded` unset):
+    // it publishes once — the fold then sets `recorded` — not every pass.
+    if s.episodes.get(id).is_none_or(|w| {
+        !w.recorded
+            || w.cause.kind() != cause.kind
+            || minute(w.cause.until()) != minute(cause.until)
+    }) {
         host.publish(host.presence(Known::AgentStuck(AgentStuck {
             agent: id.to_string(),
             cause: Some(cause.kind),
@@ -1552,8 +1791,9 @@ pub async fn check(
         && (notice.is_some()
             || picker
             || matches!(a.kind.as_deref(), Some("agy" | "codex"))
-                && s.signals.get(id).is_some_and(|sig| {
-                    sig.signal == "quota" && a.worked.is_none_or(|w| sig.since >= w)
+                && s.episodes.get(id).and_then(|e| e.program.as_ref()).is_some_and(|p| {
+                    matches!(p.cause, crate::state::EpisodeCause::Quota { .. })
+                        && a.worked.is_none_or(|w| p.since >= w)
                 }))
         // Devin's rate limit is read off its own notice and lasts minutes: the grace would
         // outlast it.
@@ -1567,18 +1807,22 @@ pub async fn check(
     let ep = eps
         .entry(id.to_string())
         .or_default()
-        .for_cause(start, cause.kind);
+        .for_cause(a, start, cause.kind);
     if let Some(why) = blocked {
         // One tell per episode; `step` leaves a plain permission wait to the HUNG/STALLED push.
-        if !ep.fired {
-            ep.fired = true;
-            if let Some(act) = tell(
+        if !ep.told() {
+            match tell(
                 s,
                 id,
                 cause.kind,
                 format!("{}: {why}", crate::host::short(id)),
             ) {
-                run(host, s, events, id, a, &cause, act).await;
+                Some(act) => {
+                    ep.begin(cause.kind);
+                    let ok = run(host, s, events, id, a, &cause, &act).await;
+                    ep.resolve(&act, ok);
+                }
+                None => ep.fail(),
             }
         }
         return Some((cause, tail));
@@ -1598,17 +1842,22 @@ pub async fn check(
         },
         &cause,
         ep,
-    ) && let Some(act) = downgrade(host.cfg.stuck_act, s.in_tree(id), s, id, &cause, act)
-        && !run(host, s, events, id, a, &cause, act).await
-    {
-        ep.fired = false;
+    ) {
+        match downgrade(host.cfg.stuck_act, s.in_tree(id), s, id, &cause, act) {
+            Some(act) => {
+                let ok = run(host, s, events, id, a, &cause, &act).await;
+                ep.resolve(&act, ok);
+            }
+            // The act was chosen but its downgrade found nobody to tell.
+            None => ep.fail(),
+        }
     }
     Some((cause, tail))
 }
 
 /// The agent is not stopped: clear its `agent.stuck` record and its episode.
 async fn not_stuck(host: &Arc<Host>, s: &State, eps: &mut HashMap<String, Episode>, id: &str) {
-    if s.stuck.contains_key(id) {
+    if s.episodes.get(id).is_some_and(|e| e.recorded) {
         host.publish(host.presence(Known::AgentStuck(AgentStuck {
             agent: id.to_string(),
             cause: None,
@@ -1650,6 +1899,9 @@ fn downgrade(
     tell(s, id, cause.kind, format!("{text} — {why}"))
 }
 
+/// Runs the chosen act and answers whether it landed, so the episode can move `Acting` →
+/// `Acted`/`Failed`. An act the log already holds — the dedupe across restarts — counts as
+/// landed: the episode is done, not retried.
 async fn run(
     host: &Arc<Host>,
     s: &State,
@@ -1657,7 +1909,7 @@ async fn run(
     id: &str,
     a: &Agent,
     cause: &Cause,
-    act: Act,
+    act: &Act,
 ) -> bool {
     let name = crate::host::short(id);
     match act {
@@ -1679,7 +1931,7 @@ async fn run(
                 closes: Vec::new(),
                 group: None,
             })))
-            .await;
+            .await
         }
         Act::Tell { to, kind, text } => {
             // The log is the dedupe across restarts: one tell of this kind per episode.
@@ -1687,42 +1939,46 @@ async fn run(
                 e.ts > a.since
                     && matches!(&e.body,
                         Body::Known(Known::MsgSent(m))
-                            if m.kind == kind && m.reference == name && m.to == to)
+                            if m.kind == *kind && m.reference == name && m.to == *to)
             }) {
                 return true;
             }
             host.publish(host.presence(Known::MsgSent(MsgSent {
-                to,
-                kind,
+                to: to.clone(),
+                kind: kind.clone(),
                 reference: name.to_string(),
-                text,
+                text: text.clone(),
                 closes: Vec::new(),
                 group: None,
             })))
-            .await;
+            .await
         }
         Act::Handoff { to, extra } => {
-            if let Some((old_spawn, sp)) = s.spawn_entry_of(id)
-                && let Err(e) = crate::spawn::hand_off(
-                    host,
-                    s,
-                    old_spawn,
-                    sp,
-                    &to,
-                    &extra,
-                    crate::handoff::Why::Quota,
-                )
-                .await
-            {
-                eprintln!(
-                    "agent-fleet host: handoff for {id} on {}: {e:#}",
-                    cause.kind.name()
-                );
+            let Some((old_spawn, sp)) = s.spawn_entry_of(id) else {
                 return false;
+            };
+            match crate::spawn::hand_off(
+                host,
+                s,
+                old_spawn,
+                sp,
+                to,
+                extra,
+                crate::handoff::Why::Quota,
+            )
+            .await
+            {
+                Err(e) => {
+                    eprintln!(
+                        "agent-fleet host: handoff for {id} on {}: {e:#}",
+                        cause.kind.name()
+                    );
+                    false
+                }
+                Ok(_) => true,
             }
         }
     }
-    true
 }
 
 /// #457: automatic context compactions after which an implementer's work moves to a fresh
@@ -1782,17 +2038,17 @@ pub fn worn_out<'a>(
 /// Whether a rate limit that has not reset yet holds `id`: its own signal or stuck record, or
 /// (`quota_block_reason`) its account's, which for devin any agent of the host may have shown.
 fn rate_limited(s: &State, id: &str, now: DateTime<Utc>) -> bool {
-    s.signals
-        .get(id)
-        .is_some_and(|g| g.signal == "rate_limit" && recorded_reset(g) > now)
-        || s.stuck
-            .get(id)
-            .is_some_and(|k| k.cause == StuckCause::RateLimit && k.until.is_none_or(|u| u > now))
-        || s.agents.get(id).is_some_and(|a| {
-            a.kind
-                .as_deref()
-                .is_some_and(|k| crate::spawn::quota_block_reason(s, &a.host, k, now).is_some())
-        })
+    s.episodes.get(id).is_some_and(|e| {
+        matches!(e.cause, crate::state::EpisodeCause::RateLimit { until } if until.is_none_or(|u| u > now))
+            || e.program.as_ref().is_some_and(|p| {
+                matches!(p.cause, crate::state::EpisodeCause::RateLimit { .. })
+                    && recorded_reset(p) > now
+            })
+    }) || s.agents.get(id).is_some_and(|a| {
+        a.kind
+            .as_deref()
+            .is_some_and(|k| crate::spawn::quota_block_reason(s, &a.host, k, now).is_some())
+    })
 }
 
 /// Whether a PR `id` sent a `READY` for has ended its merge lifecycle (`merge.done`): its work
@@ -1845,11 +2101,11 @@ pub fn account_resumes(
             a.host == host && id.starts_with(prefix) && s.in_tree(id) && s.stopped_on_account(id)
         })
         .filter_map(|(id, _)| {
-            let sig = &s.signals[id];
+            let stop = s.episodes.get(id)?.program.as_ref()?;
             let fixed = s
                 .turns
-                .get(&format!("{host}:{}", sig.program))
-                .is_some_and(|t| *t > sig.since);
+                .get(&format!("{host}:{}", stop.name))
+                .is_some_and(|t| *t > stop.since);
             // One resume until the agent ends a turn of its own: a login broken for this agent
             // alone fails each CONTINUE anew, and each failure is a new stop (#460).
             let own = events
@@ -1913,14 +2169,10 @@ mod tests {
         .unwrap();
         s.agents.insert("agent:h/s/a".into(), a.clone());
         assert!(!eligible(&s, "agent:h/s/a", &a, false, now));
-        s.signals.insert(
+        s.episodes.insert(
             "agent:h/s/a".into(),
-            crate::state::Signal {
-                signal: "account".into(),
-                detail: Some("authentication_failed".into()),
-                program: "claude".into(),
-                since: now,
-            },
+            crate::state::signalled("account", Some("authentication_failed"), "claude", now)
+                .unwrap(),
         );
         assert!(eligible(&s, "agent:h/s/a", &a, false, now));
     }
@@ -2162,7 +2414,11 @@ profile = "work"
         dv.extend((0..16).map(|_| devin(3, "compacting")));
         let st = State::fold(&dv);
         assert!(!st.compactions.contains_key(a), "attempts are not counted");
-        assert_eq!(st.signals[a].signal, "rate_limit", "nor hide the limit");
+        assert_eq!(
+            st.episodes[a].cause.kind(),
+            StuckCause::RateLimit,
+            "nor hide the limit"
+        );
         dv.extend((4..7).map(|m| devin(m, "compacted")));
         assert!(worn(&dv).is_empty(), "never while rate limited");
         dv.push(devin(6, "idle"));
@@ -2212,9 +2468,12 @@ profile = "work"
         }
         let st = State::fold(&cl);
         assert_eq!(st.compactions[a].count, 1);
-        assert!(!st.signals.contains_key(a));
+        assert!(!st.episodes.contains_key(a));
         cl.extend([limited(3, "90 minutes"), devin(4, "compacted")]);
-        assert_eq!(State::fold(&cl).signals[a].signal, "rate_limit");
+        assert_eq!(
+            State::fold(&cl).episodes[a].cause.kind(),
+            StuckCause::RateLimit
+        );
         // Finished work, or a retire under way, is not handed on.
         let mut st = State::fold(&log);
         st.tasks.insert(
@@ -2544,11 +2803,11 @@ profile = "work"
 
     #[test]
     fn a_recorded_limit_lifts_at_its_reset_and_a_day_shift_is_the_same_reset() {
-        let sig = |signal: &str, detail: Option<&str>| crate::state::Signal {
-            signal: signal.into(),
-            detail: detail.map(str::to_string),
-            program: "codex".into(),
-            since: utc(17, 0),
+        let sig = |signal: &str, detail: Option<&str>| {
+            crate::state::signalled(signal, detail, "codex", utc(17, 0))
+                .unwrap()
+                .program
+                .unwrap()
         };
         let quota = sig(
             "quota",
@@ -3115,6 +3374,122 @@ profile = "work"
         s
     }
 
+    /// The host's record never replaces what the program said: once the hold ends, the
+    /// signalled cause is back.
+    #[test]
+    fn a_held_record_does_not_swallow_the_programs_signal() {
+        let now = Utc::now();
+        let a = agent(AgentState::Idle, true);
+        let id = "agent:h/s/a";
+        let mut s = State::default();
+        let mut stop =
+            crate::state::signalled("error", Some("boom"), "claude", now + Duration::hours(1))
+                .unwrap();
+        stop.cause = crate::state::EpisodeCause::Held;
+        stop.detail = "held".into();
+        stop.recorded = true;
+        s.episodes.insert(id.into(), stop);
+        let c = signal_cause(&s, id, &a, now).expect("the signal stands");
+        assert_eq!(c.kind, StuckCause::Error);
+        assert!(c.detail.contains("boom"), "{}", c.detail);
+    }
+
+    /// Giving up on a failed tell does not give up the `continue` that was never tried.
+    #[test]
+    fn a_twice_failed_rate_limit_tell_still_continues() {
+        let now = Utc::now();
+        let s = state_with_lead();
+        let a = agent(AgentState::Idle, true);
+        let c = |now| Ctx {
+            s: &s,
+            id: "agent:h/s/a",
+            a: &a,
+            hint: "",
+            now,
+            handoff: None,
+        };
+        let rl = cause(StuckCause::RateLimit, Some(now + Duration::minutes(5)));
+        let mut ep = Episode::default();
+        let ep = ep.for_cause(&a, a.since, StuckCause::RateLimit);
+        for _ in 0..2 {
+            let act = step(&c(now), &rl, ep).expect("tell");
+            ep.resolve(&act, false);
+        }
+        let notice = step(&c(now), &rl, ep).expect("notice");
+        assert!(
+            matches!(&notice, Act::Tell { kind, .. } if kind == "RATE_LIMIT_FAILED"),
+            "{notice:?}"
+        );
+        ep.resolve(&notice, true);
+        let later = now + Duration::minutes(6);
+        assert!(matches!(step(&c(later), &rl, ep), Some(Act::Continue)));
+    }
+
+    /// `step`, with the act landing — what `check` does when the write succeeds.
+    fn go(c: &Ctx, cause: &Cause, ep: &mut Episode) -> Option<Act> {
+        let act = step(c, cause, ep);
+        if let Some(act) = &act {
+            ep.resolve(act, true);
+        }
+        act
+    }
+
+    /// A failed act is retried once, then the lead hears of the failure once.
+    #[test]
+    fn a_failed_act_is_retried_once_and_then_told() {
+        let now = Utc::now();
+        let s = state_with_lead();
+        let a = agent(AgentState::Idle, true);
+        let c = Ctx {
+            s: &s,
+            id: "agent:h/s/a",
+            a: &a,
+            hint: "",
+            now,
+            handoff: Some("haiku"),
+        };
+        let far = cause(StuckCause::Quota, Some(now + Duration::hours(2)));
+        let mut ep = Episode::default();
+        let ep = ep.for_cause(&a, a.since, StuckCause::Quota);
+        for _ in 0..2 {
+            let act = step(&c, &far, ep).expect("handoff");
+            assert!(matches!(act, Act::Handoff { .. }), "{act:?}");
+            assert!(step(&c, &far, ep).is_none(), "in flight");
+            ep.resolve(&act, false);
+        }
+        let act = step(&c, &far, ep).expect("the failure is told");
+        assert!(matches!(&act, Act::Tell { text, .. } if text.contains("failed twice")));
+        ep.resolve(&act, true);
+        assert!(step(&c, &far, ep).is_none());
+        // Another incarnation of the same agent is another episode.
+        let mut next = a.clone();
+        next.session = "up2".into();
+        let ep = ep.for_cause(&next, a.since, StuckCause::Quota);
+        assert!(step(&c, &far, ep).is_some());
+    }
+
+    /// Nobody to tell: the act stays owed instead of counting as done.
+    #[test]
+    fn an_act_with_nobody_to_tell_stays_owed() {
+        let now = Utc::now();
+        let a = agent(AgentState::Idle, true);
+        let alone = State::default();
+        let led = state_with_lead();
+        let q = cause(StuckCause::Question, None);
+        let ctx = |s| Ctx {
+            s,
+            id: "agent:h/s/a",
+            a: &a,
+            hint: "",
+            now,
+            handoff: None,
+        };
+        let mut ep = Episode::default();
+        let ep = ep.for_cause(&a, a.since, StuckCause::Question);
+        assert!(step(&ctx(&alone), &q, ep).is_none());
+        assert!(matches!(step(&ctx(&led), &q, ep), Some(Act::Tell { .. })));
+    }
+
     #[test]
     fn the_policy_acts_once_per_episode_per_cause() {
         let now = Utc::now();
@@ -3130,19 +3505,19 @@ profile = "work"
             handoff,
         };
         let mut ep = Episode::default();
-        let ep = ep.for_cause(a.since, StuckCause::Quota);
+        let ep = ep.for_cause(&a, a.since, StuckCause::Quota);
         // far-out quota with an on_quota target that has quota → handoff
         let far = cause(StuckCause::Quota, Some(now + Duration::hours(2)));
         assert!(matches!(
-            step(&ctx("", now, Some("haiku")), &far, ep),
+            go(&ctx("", now, Some("haiku")), &far, ep),
             Some(Act::Handoff { .. })
         ));
         // a second pass in the same episode does nothing
-        assert!(step(&ctx("", now, Some("haiku")), &far, ep).is_none());
+        assert!(go(&ctx("", now, Some("haiku")), &far, ep).is_none());
         // no vetted target → tell the lead, never hand off
         let mut ep2 = Episode::default();
-        let ep2 = ep2.for_cause(a.since, StuckCause::Quota);
-        match step(&ctx("", now, None), &far, ep2) {
+        let ep2 = ep2.for_cause(&a, a.since, StuckCause::Quota);
+        match go(&ctx("", now, None), &far, ep2) {
             Some(Act::Tell { to, kind, text }) => {
                 assert_eq!((to.as_str(), kind.as_str()), ("agent:h/s/lead", "QUOTA"));
                 assert!(text.contains("out of quota until"), "{text}");
@@ -3151,8 +3526,8 @@ profile = "work"
         }
         // an unknown reset is not "far" — a tell even with a vetted target
         let mut ep2c = Episode::default();
-        let ep2c = ep2c.for_cause(a.since, StuckCause::Quota);
-        match step(
+        let ep2c = ep2c.for_cause(&a, a.since, StuckCause::Quota);
+        match go(
             &ctx("", now, Some("haiku")),
             &cause(StuckCause::Quota, None),
             ep2c,
@@ -3164,39 +3539,39 @@ profile = "work"
         }
         // a near reset → tell, even with a vetted target
         let mut ep2b = Episode::default();
-        let ep2b = ep2b.for_cause(a.since, StuckCause::Quota);
+        let ep2b = ep2b.for_cause(&a, a.since, StuckCause::Quota);
         assert!(matches!(
-            step(&ctx("", now, Some("haiku")), &near_q(now), ep2b),
+            go(&ctx("", now, Some("haiku")), &near_q(now), ep2b),
             Some(Act::Tell { .. })
         ));
         // quota near: one tell, no continue ever
         let mut ep3 = Episode::default();
-        let ep3 = ep3.for_cause(a.since, StuckCause::Quota);
+        let ep3 = ep3.for_cause(&a, a.since, StuckCause::Quota);
         let near = cause(StuckCause::Quota, Some(now + Duration::minutes(10)));
         assert!(matches!(
-            step(&ctx("", now, None), &near, ep3),
+            go(&ctx("", now, None), &near, ep3),
             Some(Act::Tell { .. })
         ));
         let past = now + Duration::minutes(11);
-        assert!(step(&ctx("", past, None), &near, ep3).is_none());
+        assert!(go(&ctx("", past, None), &near, ep3).is_none());
         // rate limit: one tell naming the reset before until, continue once after
         let mut ep4 = Episode::default();
-        let ep4 = ep4.for_cause(a.since, StuckCause::RateLimit);
+        let ep4 = ep4.for_cause(&a, a.since, StuckCause::RateLimit);
         let rl = cause(StuckCause::RateLimit, Some(now + Duration::minutes(5)));
-        match step(&ctx("", now, None), &rl, ep4) {
+        match go(&ctx("", now, None), &rl, ep4) {
             Some(Act::Tell { kind, text, .. }) => {
                 assert_eq!(kind, "RATE_LIMIT");
                 assert!(text.contains("rate limited until"), "{text}");
             }
             _ => panic!("no tell before the reset"),
         }
-        assert!(step(&ctx("", now, None), &rl, ep4).is_none());
+        assert!(go(&ctx("", now, None), &rl, ep4).is_none());
         let later = now + Duration::minutes(6);
         assert!(matches!(
-            step(&ctx("", later, None), &rl, ep4),
+            go(&ctx("", later, None), &rl, ep4),
             Some(Act::Continue)
         ));
-        assert!(step(&ctx("", later, None), &rl, ep4).is_none());
+        assert!(go(&ctx("", later, None), &rl, ep4).is_none());
         // an unknown rate-limit wait defaults to 5 min — the caller sets `until`
         // error, question, context_full, account, unsent: one tell each, never a keystroke,
         // never a handoff — even with a target on the context
@@ -3208,17 +3583,17 @@ profile = "work"
             StuckCause::Unsent,
         ] {
             let mut e = Episode::default();
-            let e = e.for_cause(a.since, k);
-            match step(&ctx("", now, Some("haiku")), &cause(k, None), e) {
+            let e = e.for_cause(&a, a.since, k);
+            match go(&ctx("", now, Some("haiku")), &cause(k, None), e) {
                 Some(Act::Tell { kind, .. }) => assert_eq!(kind, k.name().to_uppercase()),
                 x => panic!("{k:?}: {x:?} is no tell"),
             }
-            assert!(step(&ctx("", now, Some("haiku")), &cause(k, None), e).is_none());
+            assert!(go(&ctx("", now, Some("haiku")), &cause(k, None), e).is_none());
         }
         // the tell carries the screen hint when it differs
         let mut e = Episode::default();
-        let e = e.for_cause(a.since, StuckCause::Question);
-        match step(
+        let e = e.for_cause(&a, a.since, StuckCause::Question);
+        match go(
             &ctx(" · screen hints a quota line", now, None),
             &cause(StuckCause::Question, None),
             e,
@@ -3233,8 +3608,8 @@ profile = "work"
             StuckCause::Unknown,
         ] {
             let mut e = Episode::default();
-            let e = e.for_cause(a.since, k);
-            assert!(step(&ctx("", now, None), &cause(k, None), e).is_none());
+            let e = e.for_cause(&a, a.since, k);
+            assert!(go(&ctx("", now, None), &cause(k, None), e).is_none());
         }
     }
 
@@ -3265,10 +3640,10 @@ profile = "work"
         let detected = Some(Cause::simple(StuckCause::Error, "e"));
         assert_eq!(cause_of(&s, id, &a, detected).kind, StuckCause::Held);
         let mut ep = Episode::default();
-        let ep = ep.for_cause(a.since, StuckCause::Held);
+        let ep = ep.for_cause(&a, a.since, StuckCause::Held);
         let hc = cause(StuckCause::Held, None);
         assert!(
-            step(
+            go(
                 &Ctx {
                     s: &s,
                     id,
@@ -3336,11 +3711,11 @@ profile = "work"
         assert_eq!(c.kind, StuckCause::Resource);
         assert!(c.detail.contains("waiting for sim"), "{}", c.detail);
         let mut ep2 = Episode::default();
-        let ep2 = ep2.for_cause(aq.since, StuckCause::Resource);
+        let ep2 = ep2.for_cause(&aq, aq.since, StuckCause::Resource);
         let rc = cause(StuckCause::Resource, None);
         // 10 min in behind a ~21m ETA: not overdue
         assert!(
-            step(
+            go(
                 &Ctx {
                     s: &s2,
                     id,
@@ -3356,7 +3731,7 @@ profile = "work"
         );
         // past 2× the ETA: one tell to the lead
         let later = now + Duration::minutes(40);
-        let x = step(
+        let x = go(
             &Ctx {
                 s: &s2,
                 id,
@@ -3370,7 +3745,7 @@ profile = "work"
         );
         assert!(matches!(x, Some(Act::Tell { .. })), "{x:?}");
         assert!(
-            step(
+            go(
                 &Ctx {
                     s: &s2,
                     id,
@@ -3392,14 +3767,9 @@ profile = "work"
         let mut s = state_with_lead();
         let id = "agent:h/s/a";
         let sig = |s: &mut State, since: DateTime<Utc>| {
-            s.signals.insert(
+            s.episodes.insert(
                 id.into(),
-                crate::state::Signal {
-                    signal: "rate_limit".into(),
-                    detail: None,
-                    program: "claude".into(),
-                    since,
-                },
+                crate::state::signalled("rate_limit", None, "claude", since).unwrap(),
             );
         };
         // The agent worked AFTER the signal arrived — a replayed event, not this turn's.

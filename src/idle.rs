@@ -329,21 +329,18 @@ mod tests {
     fn an_agent_stopped_on_its_account_gets_no_idle() {
         let mut s = state();
         spawned(&mut s, "agent:h/s/a");
-        s.signals.insert(
+        s.episodes.insert(
             "agent:h/s/a".into(),
-            crate::state::Signal {
-                signal: "account".into(),
-                detail: Some("authentication_failed".into()),
-                program: "claude".into(),
-                since: t0(),
-            },
+            crate::state::signalled("account", Some("authentication_failed"), "claude", t0())
+                .unwrap(),
         );
         assert!(s.stopped_on_account("agent:h/s/a"));
         assert!(acts(&s, 60, Config::default()).is_empty());
         // Worked since the signal: the stop is over.
         s.agents.get_mut("agent:h/s/a").unwrap().worked = Some(t0() + Duration::minutes(1));
         assert!(!s.stopped_on_account("agent:h/s/a"));
-        s.signals.get_mut("agent:h/s/a").unwrap().signal = "rate_limit".into();
+        *s.episodes.get_mut("agent:h/s/a").unwrap() =
+            crate::state::signalled("rate_limit", None, "claude", t0()).unwrap();
         s.agents.get_mut("agent:h/s/a").unwrap().worked = None;
         assert!(!s.stopped_on_account("agent:h/s/a"), "another signal");
         assert_eq!(acts(&s, 60, Config::default()).len(), 1);
@@ -479,14 +476,9 @@ mod tests {
         assert_eq!(*kind, "HELD");
         assert!(text.contains("login for the operator"), "{text}");
         // #460: a held agent that also stopped on its account still rings HELD.
-        s.signals.insert(
+        s.episodes.insert(
             "agent:h/s/a".into(),
-            crate::state::Signal {
-                signal: "account".into(),
-                detail: None,
-                program: "claude".into(),
-                since: t0(),
-            },
+            crate::state::signalled("account", None, "claude", t0()).unwrap(),
         );
         let Act::Ring { kind, .. } = &acts(&s, 20, Config::default())[0].1 else {
             panic!()
