@@ -13108,6 +13108,52 @@ profile = "devin"
         assert_eq!(retires, 0);
     }
 
+    /// The retry writes its claim before the child runs, and a child that fails closes the
+    /// entry; the tell is the next pass's, from the folded state.
+    #[tokio::test]
+    async fn a_queue_retry_claims_before_its_child_and_closes_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let exe = dir.path().join("fleet");
+        std::fs::write(&exe, "#!/bin/sh\necho boom >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut s = State::default();
+        s.queued.insert(
+            "Q1".into(),
+            crate::queued::Queued {
+                request: crate::event::SpawnQueued {
+                    target: "o/r#1".into(),
+                    args: vec!["spawn".into(), "o/r#1".into()],
+                    host: host.cfg.host.clone(),
+                    dir: dir.path().display().to_string(),
+                    reason: "load".into(),
+                },
+                by: "agent:h/s/me".into(),
+                project: "p".into(),
+                since: Utc::now(),
+                phase: crate::queued::Phase::default(),
+                tell_sent: false,
+            },
+        );
+        crate::queued::serve_with(&host, &s, &mut Default::default(), &exe).await;
+        let written: Vec<&str> = host
+            .replica
+            .lock()
+            .unwrap()
+            .all()
+            .unwrap()
+            .iter()
+            .filter_map(|e| match &e.body {
+                Body::Known(k) => Some(k.type_name()),
+                _ => None,
+            })
+            .filter(|t| t.starts_with("spawn.") || *t == "msg.sent")
+            .collect();
+        assert_eq!(written, ["spawn.retry", "spawn.unqueued"]);
+    }
+
     #[tokio::test]
     async fn a_failed_spawn_rings_the_requester_and_the_lead_once_each() {
         let dir = tempfile::tempdir().unwrap();

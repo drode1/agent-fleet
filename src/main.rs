@@ -397,6 +397,10 @@ enum Cmd {
         /// until the limits allow, for up to 2 h, then tells you.
         #[arg(long)]
         no_queue: bool,
+        /// The `spawn.queued` this request retries (`re` = its id): the host's own queue retry
+        /// sets it, nothing else may.
+        #[arg(long, hide = true, value_name = "ID")]
+        queued: Option<String>,
     },
     /// Take a queued spawn out of the queue (`agent-fleet ps` lists them): only its requester.
     Unqueue {
@@ -1789,6 +1793,34 @@ async fn rotation_start_or_report(
         report_rotation_start_failure(ctx, me, &dir.join("coordinator-rotate.log"), e).await;
     }
     started
+}
+
+/// The `spawn.requested` of a spawn; `queued` is the entry it retries, its `re`.
+fn spawn_request(
+    me: Actor,
+    project: &str,
+    req: SpawnRequested,
+    queued: Option<&str>,
+) -> Envelope<Known> {
+    let request = Envelope::new(me, project, Known::SpawnRequested(Box::new(req)));
+    match queued {
+        Some(q) => request.re(q),
+        None => request,
+    }
+}
+
+/// What `unqueue` says once its drop is written, by what the entry did.
+fn unqueue_report(s: &State, id: &str, target: &str) -> Result<String> {
+    match s.queued.get(id).map(|q| &q.phase) {
+        Some(crate::queued::Phase::Left {
+            outcome: Unqueued::Dropped,
+            ..
+        }) => Ok(format!("dropped queued spawn of {target}")),
+        Some(crate::queued::Phase::Left { outcome, .. }) => {
+            bail!("not dropped: {id} already left the queue: {outcome:?}")
+        }
+        _ => bail!("the drop of {id} is written but not confirmed yet: see `agent-fleet ps`"),
+    }
 }
 
 #[tokio::main]
@@ -3651,6 +3683,7 @@ async fn main() -> Result<()> {
             dry_run,
             no_wait,
             no_queue,
+            queued,
         } => {
             let (repo, issue_n) = spawn::parse_target(target)?;
             let issue = match (issue_n, title) {
@@ -3856,6 +3889,8 @@ async fn main() -> Result<()> {
                 d.profile, prof.kind, d.host, d.why
             );
             let me = me.map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            // A queue retry that runs twice (its claim went stale with the hub unreachable)
+            // repeats the task writes below; only the first request counts.
             if !state.tasks.contains_key(&task) {
                 let created = Envelope::new(
                     me.clone(),
@@ -3897,13 +3932,8 @@ async fn main() -> Result<()> {
                 expect: Some(expect),
                 why: d.why.clone(),
             };
-            let id = ctx
-                .write(Envelope::new(
-                    me,
-                    &ctx.cli.project,
-                    Known::SpawnRequested(Box::new(req)),
-                ))
-                .await?;
+            let request = spawn_request(me, &ctx.cli.project, req, queued.as_deref());
+            let id = ctx.write(request).await?;
             // The host assigns the task on an ok `spawn.result`, issue or not (#376).
             if !no_wait {
                 spawn::wait_result(&ctx.client()?, &id).await?;
@@ -3944,6 +3974,9 @@ async fn main() -> Result<()> {
             if me.id != q.by {
                 bail!("{id} was queued by {}; only it can drop it", q.by);
             }
+            if let crate::queued::Phase::Left { outcome, .. } = &q.phase {
+                bail!("{id} already left the queue: {outcome:?}");
+            }
             let body = Known::SpawnUnqueued(SpawnUnqueued {
                 outcome: Unqueued::Dropped,
                 detail: format!("dropped by {}", me.id),
@@ -3951,7 +3984,9 @@ async fn main() -> Result<()> {
             let project = q.project.clone();
             let target = q.request.target.clone();
             ctx.write(Envelope::new(me, project, body).re(id)).await?;
-            println!("dropped queued spawn of {target}");
+            // The write is not the drop: a start may have folded first, or it may be spooled.
+            let after = ctx.state().await?;
+            println!("{}", unqueue_report(&after, id, &target)?);
         }
         Cmd::Handoff { agent, to, note } => {
             let state = ctx.state().await?;
@@ -4867,6 +4902,50 @@ fn review_post_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_retry_request_names_its_queue_entry_and_unqueue_says_what_happened() {
+        let req: SpawnRequested = serde_json::from_value(serde_json::json!({
+            "name": "a", "agent": "agent:h/s/a", "host": "h", "session": "s", "repo": "o/r",
+            "branch": "a", "profile": "p", "brief": "", "why": ""
+        }))
+        .unwrap();
+        let me = Actor {
+            kind: crate::event::ActorKind::Agent,
+            id: "agent:h/s/lead".into(),
+        };
+        let linked = spawn_request(me.clone(), "p", req.clone(), Some("Q1"));
+        assert_eq!(linked.into_event().re.as_deref(), Some("Q1"));
+        assert_eq!(spawn_request(me, "p", req, None).into_event().re, None);
+
+        let mut s = State::default();
+        let with = |outcome| crate::queued::Queued {
+            request: serde_json::from_value(serde_json::json!({
+                "target": "o/r#1", "args": [], "host": "h", "dir": "/w", "reason": "load"
+            }))
+            .unwrap(),
+            by: "agent:h/s/lead".into(),
+            project: "p".into(),
+            since: chrono::Utc::now(),
+            phase: crate::queued::Phase::Left {
+                outcome,
+                spawn: None,
+                detail: String::new(),
+                told: true,
+                at: chrono::Utc::now(),
+            },
+            tell_sent: false,
+        };
+        s.queued.insert("d".into(), with(Unqueued::Dropped));
+        s.queued.insert("s".into(), with(Unqueued::Started));
+        assert!(
+            unqueue_report(&s, "d", "o/r#1")
+                .unwrap()
+                .starts_with("dropped")
+        );
+        assert!(unqueue_report(&s, "s", "o/r#1").is_err());
+        assert!(unqueue_report(&s, "gone", "o/r#1").is_err());
+    }
 
     /// #590: worktrees that share one cargo target dir share one test binary, judged fresh by
     /// source mtimes, so `cargo test` in one tree can run a binary another tree built and

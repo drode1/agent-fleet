@@ -322,13 +322,13 @@ HOSTS
             detached.join("\n")
         );
     }
-    if !s.queued.is_empty() {
+    if s.queued.values().any(|q| q.phase.open()) {
         let _ = writeln!(
             out,
             "\n{:<28} {:<16} {:<10} {:>7}  {:<12} REASON",
             "QUEUED", "TARGET", "HOST", "FOR", "BY"
         );
-        for (id, q) in &s.queued {
+        for (id, q) in s.queued.iter().filter(|(_, q)| q.phase.open()) {
             let place = crate::queued::place(s, id).unwrap_or(0);
             let _ = writeln!(
                 out,
@@ -860,7 +860,7 @@ mod tests {
         let mut s = State::default();
         s.queued.insert(
             "01Q".into(),
-            crate::state::Queued {
+            crate::queued::Queued {
                 request: crate::event::SpawnQueued {
                     target: "o/r#7".into(),
                     args: vec!["o/r#7".into()],
@@ -871,6 +871,8 @@ mod tests {
                 by: "agent:box/s/lead".into(),
                 project: "r".into(),
                 since: now - chrono::Duration::minutes(12),
+                phase: crate::queued::Phase::Waiting { tries: 0 },
+                tell_sent: false,
             },
         );
         let out = ps(&s, now, &Default::default());

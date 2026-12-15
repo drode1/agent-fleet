@@ -105,11 +105,12 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `msg.delivered` | to, observed, rung?, attempts?, session? | re = the send | host |
 | | `msg.read` | — | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
-| spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | | agent, host |
+| spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | re? (a `spawn.queued`: this is its retry — the request is the entry's `started` close, and one naming a `Left` entry never existed) | agent, host |
 | | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is answered `host restarted`, never run again; one no process started is run | re = the request | host |
 | | `spawn.result` | agent, ok, pane?, worktree?, error? — folds only from the host the request names, for the agent it names; the spawn table (`spawn_next`) refuses a second answer, except that an ok after `expired` or a failure is a correction to up. Because replica order is not causal, an answer that folds before its request is held, and the held answers apply through the same table, in order, when the request lands | re = the request | host |
-| | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry | | agent, host |
-| | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the queued spawn leaves the queue; `dropped` only from its requester, the rest only from its host | re = the `spawn.queued` | agent, host |
+| | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry. The entry is one state machine: `Waiting` (tries so far) → `Trying` (the `spawn.retry` attempt) → `Left` (the outcome and whether the requester was told); a `Left` entry is kept a day, like an answered spawn | | agent, host |
+| | `spawn.retry` | attempt — the entry's host claims attempt `attempt` before it runs it; a host that stops mid-attempt leaves the entry `Trying` (retried after the claim goes stale), never an unwritten retry. An attempt no newer than the last one claimed is refused | re = the `spawn.queued` | host |
+| | `spawn.unqueued` | outcome (`started`, `dropped`, `expired`, `failed`), detail? — the entry `Left` the queue; `dropped` only from its requester, the rest only from its host. `started` is normally the retry's own `spawn.requested` closing it (`re` = the entry); a `spawn.unqueued` `started` closes only an entry with no `spawn.retry` claim; `expired`/`failed` leave the requester a `SPAWN-FAILED` tell (`re` = the entry) that marks the entry `told` when it folds | re = the `spawn.queued` | agent, host |
 | | `retire.requested` | agent, host, decide?, rule? (set when a rule asked: `idle.auto_retire`), replace_lead? (the reason a standing lead may be replaced) — the agent's host runs `retire` itself | | agent, host |
 | | `retire.result` | agent, ok, outcome? (`retired`, `stashed`, `kept`, `gone`, `refused`, `expired`), text — folds only from the host the request names, for the agent it names, once (a removal also replaces `expired`) | re = the request | host |
 | | `trees.requested` | agent, host, repo — after a retire, asks another up host to take the trees the agent left there | | agent, host |
@@ -1046,8 +1047,8 @@ the host re-reads it each minute.
 - `[chores.queue]` (`file`, `profile`, `aliases`: a short prefix for a repository, `"dv-" = "owner/repo"` makes `dv-12` mean `owner/repo#12`; the agent and branch are then named `dv-12`; `on`: only the host of that `--host-name` drains the queue (another host logs it once); `spawn_host`: where it spawns; `as`: the agent the spawns are written as and so the new agent's lead, `agent:<host>/<session>/<name>`: the host has no identity of its own, so without it `spawn` refuses): `owner/repo#N [scope]` per line, other lines left alone.
   While the profile has fewer live or pending agents for this repository than its `cap` (one spawn per minute at most), the host runs
   `agent-fleet spawn <ref> --no-wait --profile <profile>` in the project checkout. A line whose issue is closed (`gh issue view`) is dropped unspawned; one whose state cannot be read is held 10 min like a failed spawn and gives its seat to the next line. The line stays while
-  the request is in flight and leaves only when its agent is live, so a request nobody answers
-  (a host down 15 min) loses nothing; an issue whose request failed, expired unanswered, or whose agent is gone is not tried again for 10
+  the request is in flight and leaves when that request is answered ok or its agent is live, so a request nobody answers
+  (a host down 15 min) loses nothing. Each line's state is kept in `<file>.state` by target: `requested` (the id of its `spawn.requested`; only that request's result moves it) or `cooling` (until when); no record is queued. An issue whose request failed, expired unanswered, or whose agent is gone is not tried again for 10
   min and gives its seat to the next line. The file is re-read before it is rewritten.
 - `[chores.sweep]` (`run` as an argument list, no shell; `every_min`, default 5; `on`: only that host runs it): run in the
   checkout, in the background, with a 15 min limit.
@@ -1985,19 +1986,34 @@ the decision line says why. A low-disk reason includes the largest entries of th
 `spawn.queued` (the target, its `spawn` arguments, this host, the directory it ran in and the
 reason), prints `queued <target> (<id>, place <n>): <reason>` and exits 0 (the arguments keep
 `--instance` and `--project`); `--no-queue` exits 75
-instead. Every 2 min the host it ran on retries its queue oldest first, as the requester
-(`--as`), with `--no-queue --no-wait`, and starts at most one per pass so the next sees the load
-it adds: a start writes `spawn.unqueued` `started`; exit 75 keeps it queued; any other failure
-writes `failed` and tells the requester `SPAWN-FAILED`. One still queued after 2 h is `expired`
-and the requester is told the same way. `agent-fleet ps` lists the queue (place, age, requester,
-reason) and `agent-fleet unqueue <id>` lets the requester drop one; a drop while a retry runs
-does not stop that retry. A refusal is queued only when `agent-fleet host` is up on this host
+instead. The entry is one state machine: `Waiting` (with its try count) → `Trying` (one claimed
+attempt) → `Left` (the outcome, and whether the requester was told); `Left` is kept a day, like
+an answered spawn, then pruned. Every 2 min the host it ran on passes over its queue: first the
+tells a `Left` still owes, then the entries that waited out the 2 h, then the retries, oldest
+first, at most one start per pass so the next sees the load it adds. Before a retry the host
+writes `spawn.retry` `re` = the entry with the next attempt number — the claim is in the log
+ahead of the child it covers, so a host that stops mid-attempt leaves `Trying`, never an
+unwritten retry; the fold accepts only a newer attempt, and a `Trying` claim older than ~90 s is
+stale and retried as a newer one. The retry itself is the same `spawn` run as the requester
+(`--as`) with `--no-queue --no-wait --queued <id>`: its `spawn.requested` carries `re` = the
+entry, so the fold that takes the request is the one that moves the entry to `Left` `started` —
+a lost write after it cannot start it twice (the host also writes `spawn.unqueued` `started`, for hubs and CLIs that drop an entry only on that) — only a request by the entry's requester counts, whichever host it names (the retry can reroute), and one naming a `Left` entry is refused, so whichever
+of a drop and a start folds first wins and a dropped spawn cannot start. Exit 75 leaves the
+attempt `Trying` (stale, retried); any other failure, a wrong-shaped entry or a missing
+directory writes `spawn.unqueued` `failed`; the next pass sends the requester's `SPAWN-FAILED`
+tell, `re` = the entry, from the folded `Left`, so a close the fold refused tells nobody, and the
+tell's own fold marks `told`, so a lost tell is re-sent.
+`agent-fleet ps` lists the open entries (place, age, requester, reason) and `agent-fleet
+unqueue <id>` lets the requester drop one; a drop while a retry runs does not stop that retry —
+if the request folded first the drop is refused. A refusal is queued only when `agent-fleet host`
+is up on this host
 (a `host.health` in the last 3 min) and the target is an issue; the same target already queued on
 this host is named, not queued twice. The host stops a pass at the first refusal for the limits,
-so nothing younger jumps the queue, and a retry it could not run (or cut off at 60 s) stays
-queued. The `[chores.queue]` passes `--no-queue`: it has its own retry. The host runs an entry only in
+so nothing younger jumps the queue. The `[chores.queue]` passes `--no-queue`: it has its own
+retry. The host runs an entry only in
 the shape `spawn` writes — `--instance`/`--project` with values, then `spawn <target>` with the
-entry's target, no `--as` — in a directory that exists; anything else is `failed` and told,
+entry's target, no `--as` or `--queued` — in a directory that exists; anything else is `failed`
+and told,
 never run. A profile at `cap`
 (live agents of the profile for this repo plus pending requests) has no seat: the spawn is
 refused, never moved to another profile. A profile whose kind's quota on the target host is

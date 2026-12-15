@@ -282,6 +282,8 @@ pub enum Known {
     SpawnQueued(SpawnQueued),
     #[serde(rename = "spawn.unqueued")]
     SpawnUnqueued(SpawnUnqueued),
+    #[serde(rename = "spawn.retry")]
+    SpawnRetry(SpawnRetry),
     #[serde(rename = "retire.requested")]
     RetireRequested(RetireRequested),
     #[serde(rename = "retire.result")]
@@ -1307,6 +1309,17 @@ pub struct SpawnUnqueued {
     pub detail: String,
 }
 
+/// The entry's host begins attempt `attempt` of the retry on the `spawn.queued` named by `re`:
+/// written before the retry's child runs, so a host that stops mid-attempt can tell it from a
+/// retry nobody ran. Only the entry's host may write one, and only a newer attempt than the
+/// entry's moves it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SpawnRetry {
+    /// The 1-based attempt the host is starting.
+    pub attempt: u32,
+}
+
 /// `agent-fleet retire` run on a host that is not the agent's asks the agent's host to run the
 /// retire itself: the pane, the locks and the repository's hook are all that host's.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1604,6 +1617,7 @@ impl Known {
             Self::SpawnResult(_) => "spawn.result",
             Self::SpawnQueued(_) => "spawn.queued",
             Self::SpawnUnqueued(_) => "spawn.unqueued",
+            Self::SpawnRetry(_) => "spawn.retry",
             Self::RetireRequested(_) => "retire.requested",
             Self::RetireResult(_) => "retire.result",
             Self::TreesRequested(_) => "trees.requested",
@@ -1665,6 +1679,7 @@ impl Known {
             Self::MsgDelivered(_)
             | Self::SpawnStarted(_)
             | Self::SpawnResult(_)
+            | Self::SpawnRetry(_)
             | Self::RetireResult(_)
             | Self::TreesResult(_)
             | Self::MergeResult(_)
@@ -1716,6 +1731,7 @@ impl Known {
                 | Self::SpawnStarted(_)
                 | Self::SpawnResult(_)
                 | Self::SpawnUnqueued(_)
+                | Self::SpawnRetry(_)
                 | Self::RetireResult(_)
                 | Self::TreesResult(_)
                 | Self::MergeResult(_)
