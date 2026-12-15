@@ -3189,6 +3189,7 @@ mod tests {
                 evidence: Some("0% CPU, output not a file".into()),
                 since: Some(now - Duration::minutes(4)),
                 checked: Some(now - Duration::minutes(1)),
+                notice: None,
             },
         );
         let f = findings(&s, now);
@@ -3721,6 +3722,7 @@ mod tests {
                 evidence: None,
                 since: None,
                 checked: Some(now),
+                notice: None,
             },
         );
     }

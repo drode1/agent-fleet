@@ -1003,6 +1003,20 @@ pub struct ProcessHung {
     /// When the host last confirmed it hung; it re-reports every tick it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<DateTime<Utc>>,
+    /// Who has been told about this hang. Absent on a report from a binary that does not write
+    /// it: the fold then keeps the notice it already holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<HangNotice>,
+}
+
+/// How far the notice of one hung process has gone. It only moves forward: `Untold`, then
+/// `OwnerTold`, then `Escalated` (`hang_next` in `state.rs` is the table).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HangNotice {
+    Untold,
+    OwnerTold { at: DateTime<Utc> },
+    Escalated { at: DateTime<Utc> },
 }
 
 /// A process on the writer's host doctor proved an orphan: reparented to init with its

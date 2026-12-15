@@ -715,6 +715,57 @@
           ],
           "type": "object"
         },
+        "HangNotice": {
+          "description": "How far the notice of one hung process has gone. It only moves forward: `Untold`, then\n`OwnerTold`, then `Escalated` (`hang_next` in `state.rs` is the table).",
+          "oneOf": [
+            {
+              "properties": {
+                "state": {
+                  "const": "untold",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "owner_told",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "escalated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "HostHealth": {
           "additionalProperties": false,
           "properties": {
@@ -1350,6 +1401,17 @@
             },
             "host": {
               "type": "string"
+            },
+            "notice": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HangNotice"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Who has been told about this hang. Absent on a report from a binary that does not write\nit: the fold then keeps the notice it already holds."
             },
             "pid": {
               "format": "uint32",
@@ -4586,6 +4648,57 @@
             }
           ]
         },
+        "HangNotice": {
+          "description": "How far the notice of one hung process has gone. It only moves forward: `Untold`, then\n`OwnerTold`, then `Escalated` (`hang_next` in `state.rs` is the table).",
+          "oneOf": [
+            {
+              "properties": {
+                "state": {
+                  "const": "untold",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "owner_told",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "escalated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "at"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "Hog": {
           "description": "A hot process-group report and when it was last refreshed.",
           "properties": {
@@ -5660,6 +5773,17 @@
             },
             "host": {
               "type": "string"
+            },
+            "notice": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HangNotice"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Who has been told about this hang. Absent on a report from a binary that does not write\nit: the fold then keeps the notice it already holds."
             },
             "pid": {
               "format": "uint32",

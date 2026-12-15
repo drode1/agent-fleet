@@ -1838,6 +1838,7 @@ async fn once(host: &Arc<Host>, w: &mut Watch) -> anyhow::Result<()> {
             evidence: None,
             since: None,
             checked: None,
+            notice: None,
         })))
         .await;
     }
@@ -1983,6 +1984,7 @@ fn hung_notice(
             evidence: Some(evidence),
             since: Some(first_seen),
             checked: Some(now),
+            notice: None,
         },
         known: known.is_some(),
         since: episode(procs, top, first_seen),
@@ -4200,6 +4202,7 @@ mod tests {
                 evidence: Some("0% CPU".into()),
                 since: None,
                 checked: None,
+                notice: None,
             },
         );
         assert_eq!(
@@ -4284,6 +4287,7 @@ mod tests {
             evidence: Some("0% CPU".into()),
             since: Some(at(-2)),
             checked: Some(at(-1)),
+            notice: None,
         }
     }
 

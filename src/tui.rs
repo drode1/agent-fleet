@@ -2546,6 +2546,7 @@ mod tests {
                 evidence: Some("no output".into()),
                 since: Some(Utc::now()),
                 checked: Some(Utc::now()),
+                notice: None,
             },
         );
         s
