@@ -1997,6 +1997,17 @@
               ],
               "description": "How long the task is expected to stay open; fixed here so a later config or profile\nchange does not rewrite history."
             },
+            "handoff": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Why"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Which initiator asked for the handoff, when `replaces` is set. Absent on events written\nbefore #640."
+            },
             "host": {
               "type": "string"
             },
@@ -2039,7 +2050,7 @@
               "type": "string"
             },
             "replaces": {
-              "description": "An agent to close once the new one has taken its brief (a handoff).",
+              "description": "The spawn request id of the agent incarnation to close once the new one has taken its\nbrief (a handoff). Events written before #640 name the agent id instead; the fold reads\nboth.",
               "type": [
                 "string",
                 "null"
@@ -2476,6 +2487,26 @@
             "changes"
           ],
           "type": "string"
+        },
+        "Why": {
+          "description": "Who initiated the handoff.",
+          "oneOf": [
+            {
+              "const": "quota",
+              "description": "The agent's program is out of quota far enough out that the work moves profiles.",
+              "type": "string"
+            },
+            {
+              "const": "worn",
+              "description": "The agent is worn out by context compactions and continues in a fresh session.",
+              "type": "string"
+            },
+            {
+              "const": "manual",
+              "description": "`agent-fleet handoff` asked for it.",
+              "type": "string"
+            }
+          ]
         },
         "WorktreeGone": {
           "additionalProperties": false,
@@ -4439,6 +4470,119 @@
               "const": "default",
               "description": "`[slow] default_expect`: no flag and no profile history.",
               "type": "string"
+            }
+          ]
+        },
+        "Handoff": {
+          "description": "Where replacing this spawn's agent stands.",
+          "oneOf": [
+            {
+              "description": "No replacement is open or decided.",
+              "properties": {
+                "state": {
+                  "const": "none",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The replacement is the `spawn.requested` whose id is `spawn`.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "spawn": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "requested",
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                },
+                "why": {
+                  "$ref": "#/$defs/Why"
+                }
+              },
+              "required": [
+                "state",
+                "spawn",
+                "to",
+                "why",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The replacement spawn succeeded. `by` is its agent id; `old_closed` turns true when the\nreplaced incarnation's own pane is down.",
+              "properties": {
+                "by": {
+                  "type": "string"
+                },
+                "old_closed": {
+                  "type": "boolean"
+                },
+                "state": {
+                  "const": "replaced",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "by",
+                "old_closed"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The replacement spawn failed or expired.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "spawn": {
+                  "type": "string"
+                },
+                "state": {
+                  "const": "failed",
+                  "type": "string"
+                },
+                "why": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "spawn",
+                "why",
+                "at"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The lead was asked to hand the agent off (`HANDOFF?`). `at` lets a newer compaction's\nask refresh the state while an older one is refused.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "state": {
+                  "const": "suggested",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "state",
+                "at"
+              ],
+              "type": "object"
             }
           ]
         },
@@ -6706,6 +6850,10 @@
               "description": "Who asked (the request's actor id).",
               "type": "string"
             },
+            "handoff": {
+              "$ref": "#/$defs/Handoff",
+              "description": "The replacement of this spawn's agent incarnation (#640), keyed on this record so a\nlater incarnation of the same agent id starts at `None`."
+            },
             "project": {
               "type": "string"
             },
@@ -6799,6 +6947,17 @@
               ],
               "description": "How long the task is expected to stay open; fixed here so a later config or profile\nchange does not rewrite history."
             },
+            "handoff": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Why"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Which initiator asked for the handoff, when `replaces` is set. Absent on events written\nbefore #640."
+            },
             "host": {
               "type": "string"
             },
@@ -6841,7 +7000,7 @@
               "type": "string"
             },
             "replaces": {
-              "description": "An agent to close once the new one has taken its brief (a handoff).",
+              "description": "The spawn request id of the agent incarnation to close once the new one has taken its\nbrief (a handoff). Events written before #640 name the agent id instead; the fold reads\nboth.",
               "type": [
                 "string",
                 "null"
@@ -7630,6 +7789,26 @@
             "since"
           ],
           "type": "object"
+        },
+        "Why": {
+          "description": "Who initiated the handoff.",
+          "oneOf": [
+            {
+              "const": "quota",
+              "description": "The agent's program is out of quota far enough out that the work moves profiles.",
+              "type": "string"
+            },
+            {
+              "const": "worn",
+              "description": "The agent is worn out by context compactions and continues in a fresh session.",
+              "type": "string"
+            },
+            {
+              "const": "manual",
+              "description": "`agent-fleet handoff` asked for it.",
+              "type": "string"
+            }
+          ]
         },
         "Withdrawn": {
           "description": "An ask withdrawn unanswered (`ask.withdrawn`): it decided nothing, so it is kept for the\nrecord alone — who wrote it and why.",

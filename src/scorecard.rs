@@ -111,6 +111,7 @@ pub fn compute(events: &[Event], now: DateTime<Utc>, window: Duration, by: By) -
     let mut runs: Vec<Run> = Vec::new();
     let mut by_agent: HashMap<String, usize> = HashMap::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
+    let mut by_event: HashMap<String, usize> = HashMap::new();
     let mut tell_to: HashMap<&str, &str> = HashMap::new();
     let mut merges: HashMap<&str, usize> = HashMap::new();
     // (repo, PR number) -> the first run whose tells name that PR: its author.
@@ -124,8 +125,9 @@ pub fn compute(events: &[Event], now: DateTime<Utc>, window: Duration, by: By) -
         let own = |m: &HashMap<String, usize>| m.get(from).copied();
         let actor_run = own(&by_agent);
         let resolve = |id: &str| {
-            by_agent
+            by_event
                 .get(id)
+                .or_else(|| by_agent.get(id))
                 .or_else(|| by_name.get(id.rsplit('/').next().unwrap_or(id)))
                 .copied()
         };
@@ -136,6 +138,7 @@ pub fn compute(events: &[Event], now: DateTime<Utc>, window: Duration, by: By) -
                 }
                 by_agent.insert(s.agent.clone(), runs.len());
                 by_name.insert(s.name.clone(), runs.len());
+                by_event.insert(e.id.clone(), runs.len());
                 runs.push(Run {
                     agent: s.agent.clone(),
                     profile: s.profile.clone(),

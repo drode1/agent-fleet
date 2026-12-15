@@ -1514,8 +1514,15 @@ impl Host {
     /// `task.assigned` is exclusive: it goes through the sequencer, never the spool.
     pub(crate) async fn publish(&self, e: Envelope<Known>) -> bool {
         let ty = e.body.type_name();
-        let sent = match e.body {
+        let sent = match &e.body {
             Known::TaskAssigned(_) => self
+                .client
+                .write_exclusive(&e)
+                .await
+                .map(|duplicate| Sent::Accepted { duplicate }),
+            // A handoff request moves the replaced incarnation's one state machine: decide it
+            // against the hub now, never spool it into a later state (#640).
+            Known::SpawnRequested(r) if r.replaces.is_some() => self
                 .client
                 .write_exclusive(&e)
                 .await

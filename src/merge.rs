@@ -2637,6 +2637,7 @@ esac
                 worktree: None,
                 in_place: false,
                 replaces: None,
+                handoff: None,
                 expect: None,
                 why: format!(
                     "agent:h/s/dv-7 READY o/r#7 at {sha8}; profile devin has review = \"sonnet\""

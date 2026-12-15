@@ -306,6 +306,14 @@ read, and `agy` is a native binary, so `ps` shows `agy`.
   task list, no task moves and the tell says so. The replaced agent's pane and workspace are
   closed only when its start is verified and every task moved, so review tells and FIX requests
   go to the right agent.
+- **One handoff state per incarnation (#640).** The state is on the replaced agent's own spawn:
+  `none`, `requested`, `replaced` (`old_closed`), `failed`, `suggested`; the table is
+  `handoff::next`. `replaces` is read as that spawn's request id or the agent id, and `handoff`
+  as who asked (`quota`, `worn`, `manual`; absent reads as `manual`). Writers still send the
+  agent id and no `handoff`, so an older peer takes the event; the new shape ships later.
+  A request is never spooled: the hub
+  answers `409` to a second one while one is open or done. A host asks nothing on its own after
+  `HANDOFF?`. A failed or expired spawn allows a retry.
   The PR lifecycle's implementer binding moves at that successful spawn too — never at a mere `agent.up` a failed
   handoff may have reached first — so even the replaced worker's late `READY` binds the
   replacement; the predecessor remains an implementer of the same work for verdict independence.

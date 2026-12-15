@@ -1226,9 +1226,15 @@ pub struct SpawnRequested {
     /// checkout forward sets both: `worktree` pins the checkout the replaced agent used.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub in_place: bool,
-    /// An agent to close once the new one has taken its brief (a handoff).
+    /// The spawn request id of the agent incarnation to close once the new one has taken its
+    /// brief (a handoff). Events written before #640 name the agent id instead; the fold reads
+    /// both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
+    /// Which initiator asked for the handoff, when `replaces` is set. Absent on events written
+    /// before #640.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<crate::handoff::Why>,
     /// How long the task is expected to stay open; fixed here so a later config or profile
     /// change does not rewrite history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1990,12 +1996,7 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
         Known::Handoff(h) => vec![&h.to],
         Known::TaskAssigned(a) => vec![&a.agent],
         Known::AgentRole(r) => r.lead.iter().chain([&r.agent]).collect(),
-        Known::SpawnRequested(s) => s
-            .lead
-            .iter()
-            .chain(s.replaces.iter())
-            .chain([&s.agent])
-            .collect(),
+        Known::SpawnRequested(s) => s.lead.iter().chain([&s.agent]).collect(),
         Known::SpawnStarted(s) => vec![&s.agent],
         Known::SpawnResult(r) => vec![&r.agent],
         Known::AgentStuck(s) => vec![&s.agent],
@@ -2008,6 +2009,16 @@ fn parse(raw: &Value, human_channel: bool) -> Result<Envelope<Known>, Reject> {
     if let Some(to) = recipients.into_iter().find(|to| !is_agent_id(to)) {
         return Err(Reject::BadRequest(format!(
             "{to:?} is not an agent id (agent:<host>/<session>/<name>)"
+        )));
+    }
+    // A spawn request id since #640; an agent id on events written before it.
+    if let Known::SpawnRequested(s) = &e.body
+        && let Some(r) = &s.replaces
+        && !is_agent_id(r)
+        && ulid::Ulid::from_string(r).is_err()
+    {
+        return Err(Reject::BadRequest(format!(
+            "replaces {r:?} is neither a spawn id nor an agent id"
         )));
     }
     // A host's escalation is about a cause, not one task (#567), and only a host writes one.

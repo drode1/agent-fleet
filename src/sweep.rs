@@ -3946,6 +3946,7 @@ mod tests {
                 worktree: None,
                 in_place: false,
                 replaces: None,
+                handoff: None,
                 expect: None,
                 why: String::new(),
             },

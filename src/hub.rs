@@ -140,6 +140,11 @@ impl Hub {
         if let Some(why) = self.state.refuses_task_event(&e.clone().into_event()) {
             return Err(Reject::Conflict(why));
         }
+        // A handoff request is sequenced through its target incarnation's one table too: a
+        // second initiator's request is refused here, not merely ignored after it logged (#640).
+        if let Some(why) = self.state.refuses_handoff_request(&e.clone().into_event()) {
+            return Err(Reject::Conflict(why));
+        }
         // A withdrawal decides nothing, but it still closes someone's ask: only the asker, an
         // agent on its lead chain or the root coordinator may write it, and only while the ask
         // is undecided.
@@ -1807,6 +1812,12 @@ mod tests {
             );
             serde_json::to_value(e).unwrap()
         };
+        // The replaced agents were spawned by the fleet: a handoff names their spawn.
+        for old in ["agent:h/s/a", "agent:h/s/c"] {
+            let mut e = spawn(old, old);
+            e["data"].as_object_mut().unwrap().remove("replaces");
+            h.submit(&e).unwrap();
+        }
         h.submit(&spawn("agent:h/s/a-2", "agent:h/s/a")).unwrap();
         h.submit(&spawn("agent:h/s/c-2", "agent:h/s/c")).unwrap();
         let by = |actor: &str, kind, to: &str| {

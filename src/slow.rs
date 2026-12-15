@@ -1027,6 +1027,7 @@ mod tests {
                 lead: Some(LEAD.into()),
                 worktree: None,
                 replaces: None,
+                handoff: None,
                 in_place: false,
                 expect: Some(Expect {
                     seconds,

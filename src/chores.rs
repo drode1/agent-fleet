@@ -1157,6 +1157,7 @@ mod tests {
             lead: None,
             worktree: None,
             replaces: None,
+            handoff: None,
             in_place: false,
             why: String::new(),
         };
@@ -1239,6 +1240,7 @@ mod tests {
                 lead: None,
                 worktree: None,
                 replaces: None,
+                handoff: None,
                 in_place: false,
                 why: String::new(),
             };
