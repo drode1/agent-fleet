@@ -4914,6 +4914,161 @@
           ],
           "type": "object"
         },
+        "Ladder": {
+          "description": "One up agent's stall push/escalation ladder for its current episode.\n\nAbsent from `State.stalls` is `Ladder::None { session: \"\", floor: None }`. When an episode\nends by clear or state change, `Ladder::None` retains `floor` so a late `agent.stuck` from\nbefore that reset is refused. Every writer goes through `next_ladder`, which refuses\nunlisted moves, events of an older session, stale-timestamp events from an older episode\nin the same session, a second push in one episode, a second escalation to a lead already\ntold in this episode, and a late delivery of an older episode's message.",
+          "oneOf": [
+            {
+              "properties": {
+                "floor": {
+                  "description": "When the last episode in this incarnation ended; a `Classify` at or before this\ninstant in the same session is refused as late.",
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "session": {
+                  "type": "string"
+                },
+                "stage": {
+                  "const": "none",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "stage"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`agent.stuck` classified `cause`; eligible to push `HUNG`/`STALLED` on a later pass.",
+              "properties": {
+                "cause": {
+                  "$ref": "#/$defs/StuckCause"
+                },
+                "session": {
+                  "default": "",
+                  "description": "The `agent.up` session id this episode belongs to.",
+                  "type": "string"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "stage": {
+                  "const": "classified",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "stage",
+                "cause",
+                "since"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`HUNG` or `STALLED` pushed to `to`; `delivered` records the recipient host's first\n`msg.delivered` for `msg_id`.",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "cause": {
+                  "$ref": "#/$defs/StuckCause"
+                },
+                "delivered": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "msg_id": {
+                  "type": "string"
+                },
+                "session": {
+                  "default": "",
+                  "type": "string"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "stage": {
+                  "const": "pushed",
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "stage",
+                "cause",
+                "since",
+                "to",
+                "at",
+                "msg_id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "`ESCALATED` pushed to `to`; `told` lists every lead already paged in this episode\n(the initial push recipient plus every escalation recipient, `to` included).",
+              "properties": {
+                "at": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "cause": {
+                  "$ref": "#/$defs/StuckCause"
+                },
+                "delivered": {
+                  "format": "date-time",
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "msg_id": {
+                  "type": "string"
+                },
+                "session": {
+                  "default": "",
+                  "type": "string"
+                },
+                "since": {
+                  "format": "date-time",
+                  "type": "string"
+                },
+                "stage": {
+                  "const": "escalated",
+                  "type": "string"
+                },
+                "to": {
+                  "type": "string"
+                },
+                "told": {
+                  "default": [],
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array",
+                  "uniqueItems": true
+                }
+              },
+              "required": [
+                "stage",
+                "cause",
+                "since",
+                "to",
+                "at",
+                "msg_id"
+              ],
+              "type": "object"
+            }
+          ]
+        },
         "Level": {
           "description": "An agent's declared level of responsibility, low to high.",
           "enum": [
@@ -5325,6 +5480,154 @@
               "type": "object"
             }
           ]
+        },
+        "NeverStarted": {
+          "description": "One up agent's never-started lifecycle for its current incarnation.\n\n`Waiting` opens on a non-working `agent.up`; reaching `Working` moves to terminal\n`Started`. Notices move `Waiting` through `QuotaTold`, `RequesterTold`, `LeadTold`, and\n`Reported`, refusing duplicates, older sessions, and any notice after `Started`.",
+          "oneOf": [
+            {
+              "description": "Up, never reached `Working`, no never-started notice sent.",
+              "properties": {
+                "session": {
+                  "default": "",
+                  "type": "string"
+                },
+                "stage": {
+                  "const": "waiting",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "stage"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Up, never reached `Working`; `QUOTA` sent to its lead. If the quota outage lifts\nwhile it still never starts, `SPAWN-FAILED` / `NEVER_STARTED` may still follow.",
+              "properties": {
+                "notice": {
+                  "$ref": "#/$defs/Notice"
+                },
+                "session": {
+                  "default": "",
+                  "type": "string"
+                },
+                "stage": {
+                  "const": "quota_told",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "stage",
+                "notice"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Up, never reached `Working`; `SPAWN-FAILED` sent to its requester.",
+              "properties": {
+                "requester": {
+                  "$ref": "#/$defs/Notice"
+                },
+                "session": {
+                  "default": "",
+                  "type": "string"
+                },
+                "stage": {
+                  "const": "requester_told",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "stage",
+                "requester"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Up, never reached `Working`; `NEVER_STARTED` sent to its lead.",
+              "properties": {
+                "lead": {
+                  "$ref": "#/$defs/Notice"
+                },
+                "session": {
+                  "default": "",
+                  "type": "string"
+                },
+                "stage": {
+                  "const": "lead_told",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "stage",
+                "lead"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Up, never reached `Working`; both requester (`SPAWN-FAILED`) and lead (`NEVER_STARTED`)\nhave been told.",
+              "properties": {
+                "lead": {
+                  "$ref": "#/$defs/Notice"
+                },
+                "requester": {
+                  "$ref": "#/$defs/Notice"
+                },
+                "session": {
+                  "default": "",
+                  "type": "string"
+                },
+                "stage": {
+                  "const": "reported",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "stage",
+                "requester",
+                "lead"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Reached `Working` in this incarnation: terminal, never reported as never-started.",
+              "properties": {
+                "session": {
+                  "default": "",
+                  "type": "string"
+                },
+                "stage": {
+                  "const": "started",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "stage"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "Notice": {
+          "description": "One notice sent for a never-started agent.",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "msg_id": {
+              "type": "string"
+            },
+            "to": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "to",
+            "at",
+            "msg_id"
+          ],
+          "type": "object"
         },
         "OpenPr": {
           "description": "The facts of a PR whose merge lifecycle has not ended. These are separate evidence tracks:\na verdict may arrive before its READY folds, and a merge request before either. They are in\none value so `Ended` cannot coexist with any of them.",
@@ -8796,6 +9099,14 @@
           "description": "Merge requests by their `merge.requested` id, kept for 24 h.",
           "type": "object"
         },
+        "never_started": {
+          "additionalProperties": {
+            "$ref": "#/$defs/NeverStarted"
+          },
+          "default": {},
+          "description": "Each up agent's never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold\n-> Reported`, or terminal `Started`), keyed by full agent id and guarded by its `agent.up`\nsession. `crate::stall::next_never_started` is its only transition table (#659).",
+          "type": "object"
+        },
         "proofs": {
           "additionalProperties": {
             "$ref": "#/$defs/ProcProof"
@@ -8930,6 +9241,14 @@
           },
           "default": {},
           "description": "Spawn requests by their `spawn.requested` id; answered ones are kept for 24 h.",
+          "type": "object"
+        },
+        "stalls": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Ladder"
+          },
+          "default": {},
+          "description": "Each up agent's stall push/escalation ladder (`Classified -> Pushed -> Escalated`),\nkeyed by full agent id and guarded by its `agent.up` session; absent is `Ladder::None`.\n`crate::stall::next_ladder` is its only transition table (#659).",
           "type": "object"
         },
         "stuck": {

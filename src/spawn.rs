@@ -3,7 +3,7 @@
 //! the named host executes it — worktree or workspace, env scrub, agent start, the brief —
 //! and answers `spawn.result`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -3928,7 +3928,11 @@ fn never_started(
         .map(|i| task_id(&sp.request.repo, i))
         .and_then(|t| state.tasks.get(&t).map(|t| t.state()))
         .is_some_and(|st| st.is_terminal());
-    if a.worked.is_some()
+    if state
+        .never_started
+        .get(id)
+        .is_some_and(crate::stall::NeverStarted::has_started)
+        || a.worked.is_some()
         || reached_working(events, id, sp.since)
         || a.state == AgentState::Working
         || a.state == AgentState::Done
@@ -4151,14 +4155,15 @@ async fn handoffs(host: &Arc<Host>, state: &State, events: &[Event], warned: &mu
                 );
             }
         }
-        // Everything else is a tell: one per episode, deduped through the log.
-        let sent = |to: &str, kind: &str| {
-            events.iter().any(|e| {
-                e.ts > a.since
-                    && matches!(&e.body,
-                        Body::Known(Known::MsgSent(m))
-                            if m.to == to && m.kind == kind && m.reference == name)
-            })
+        // Everything else is a tell: deduped through the folded `State.never_started` state
+        // machine (keyed by full agent id and session), so an unwritten tell is retried and
+        // same-short-name agents on two hosts never suppress each other.
+        let ns = state.never_started.get(id);
+        let already_sent = |kind: &str| match kind {
+            "QUOTA" => ns.is_some_and(crate::stall::NeverStarted::quota_told),
+            "SPAWN-FAILED" => ns.is_some_and(crate::stall::NeverStarted::requester_told),
+            "NEVER_STARTED" => ns.is_some_and(crate::stall::NeverStarted::lead_told),
+            _ => false,
         };
         let mut tells: Vec<(String, &str)> = Vec::new();
         // The requester may be watching nothing (`--no-wait`): a spawn that never worked is its
@@ -4179,19 +4184,23 @@ async fn handoffs(host: &Arc<Host>, state: &State, events: &[Event], warned: &mu
             };
             tells.push((to.to_string(), kind));
         }
+        let session = state.session_of(id);
         for (to, kind) in tells {
-            if sent(&to, kind) {
+            if already_sent(kind) {
                 continue;
             }
-            host.publish(host.presence(Known::MsgSent(MsgSent {
+            let mut env = host.presence(Known::MsgSent(MsgSent {
                 to,
                 kind: kind.into(),
-                reference: name.to_string(),
+                reference: id.clone(),
                 text: text.clone(),
                 closes: Vec::new(),
                 group: None,
-            })))
-            .await;
+            }));
+            if let Some(s) = &session {
+                env = env.re(s);
+            }
+            host.publish(env).await;
         }
     }
 }
@@ -4472,24 +4481,14 @@ fn select(
 
 /// One `msg.sent` per episode — `HUNG` or `STALLED`, the doctor predicates themselves — to
 /// whoever a stuck agent on this host reports to: its lead, else an up root-coordinator, else
-/// nobody. An episode is the stretch since the agent's current state began (a deaf agent's: since
-/// its unread tell, `doctor::deaf`); the log itself is
-/// the dedupe, so a restart does not re-report. `reported` keys episodes (`agent:ts`) already
-/// told this run.
+/// nobody. The ladder (`Classified -> Pushed -> Escalated`) is folded into `State.stalls` keyed
+/// by full agent id and guarded by `agent.up` session, so a restart does not re-report, an
+/// unwritten push retries on the next pass, and agents sharing a short name on different hosts
+/// never suppress each other.
 async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut crate::stuck::Seen) {
     let prefix = agent_prefix(&host.cfg.host, &host.cfg.session);
     let min = chrono::Duration::minutes(host.cfg.stall_min as i64);
     let now = Utc::now();
-    // Indexed once per pass: sends by id (for a delivery's `re`), and the deliveries.
-    let sends: HashMap<&str, &Event> = events
-        .iter()
-        .filter(|e| matches!(&e.body, Body::Known(Known::MsgSent(_))))
-        .map(|e| (e.id.as_str(), e))
-        .collect();
-    let deliveries: Vec<&Event> = events
-        .iter()
-        .filter(|e| matches!(&e.body, Body::Known(Known::MsgDelivered(_))))
-        .collect();
     for m in
         crate::stuck::account_resumes(state, events, &host.cfg.host, &prefix, host.cfg.stuck_act)
     {
@@ -4544,21 +4543,20 @@ async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut cra
         if suppressed {
             continue;
         }
+        let Some(ladder) = state.stalls.get(id) else {
+            continue;
+        };
         // A cause first classified this pass earns no push yet: a hold or queue record landing
         // between the verdict and the next pass turns the page into one a wait never earned.
-        // Only a cause already in `agent.stuck` — seen before this pass — may page a lead.
-        if cause.as_ref().is_none_or(|(c, _)| {
-            state
-                .episodes
-                .get(id)
-                .is_none_or(|w| w.cause.kind() != c.kind)
-        }) {
+        // Only a cause already folded into `State.stalls` on an earlier pass may page a lead.
+        if let crate::stall::Ladder::Classified {
+            cause: recorded, ..
+        } = ladder
+            && cause.as_ref().is_none_or(|(c, _)| c.kind != *recorded)
+        {
             continue;
         }
-        // A deaf agent's episode starts at the unread tell's send: a ring's `working` blip
-        // restarts `a.since`, never the stall (#348).
         let deaf = crate::doctor::deaf(state, id, a, now, min);
-        let start = deaf.as_ref().map_or(a.since, |(t, _)| *t);
         let Some((kind, mut text)) = crate::doctor::hung(state, id, a, now)
             .map(|d| ("HUNG", d))
             .or_else(|| crate::doctor::stalled(a, now, min).map(|d| ("STALLED", d)))
@@ -4580,99 +4578,71 @@ async fn stuck(host: &Arc<Host>, state: &State, events: &[Event], seen: &mut cra
                 _ => format!("{text}; {}", c.kind.name()),
             };
         }
-        if let Some(to) = next_escalation(state, &sends, &deliveries, id, start, min, now) {
-            let esctext = format!("{text}; its lead did not react");
-            // One escalation per (episode, lead): the log is the dedupe across restarts.
-            if !events.iter().any(|e| {
-                e.ts > start
-                    && matches!(&e.body,
-                        Body::Known(Known::MsgSent(m))
-                            if m.kind == "ESCALATED" && m.reference == short(id) && m.to == to)
-            }) {
-                host.publish(host.presence(Known::MsgSent(MsgSent {
-                    to,
-                    kind: "ESCALATED".into(),
-                    reference: short(id).into(),
-                    text: esctext,
+        let session = state.session_of(id);
+        match ladder {
+            crate::stall::Ladder::None { .. } => {}
+            crate::stall::Ladder::Classified { .. } => {
+                let Some(to) = crate::doctor::escalate(state, id) else {
+                    continue;
+                };
+                // State advances only when the `msg.sent` folds, so an unwritten push retries.
+                let mut env = host.presence(Known::MsgSent(MsgSent {
+                    to: to.into(),
+                    kind: kind.into(),
+                    reference: id.clone(),
+                    text,
                     closes: Vec::new(),
                     group: None,
-                })))
-                .await;
+                }));
+                if let Some(s) = &session {
+                    env = env.re(s);
+                }
+                host.publish(env).await;
             }
-        }
-        let Some(to) = crate::doctor::escalate(state, id) else {
-            continue;
-        };
-        let key = format!("{id}:{}", start.timestamp());
-        if seen.reported.contains(&key) {
-            continue;
-        }
-        if events.iter().any(|e| {
-            e.ts > start
-                && matches!(&e.body,
-                    Body::Known(Known::MsgSent(m))
-                        if m.kind == kind && m.reference == short(id) && m.to == to)
-        }) {
-            seen.reported.insert(key);
-            continue;
-        }
-        // An unwritten push is retried on the next pass.
-        if host
-            .publish(host.presence(Known::MsgSent(MsgSent {
-                to: to.into(),
-                kind: kind.into(),
-                reference: short(id).into(),
-                text,
-                closes: Vec::new(),
-                group: None,
-            })))
-            .await
-        {
-            seen.reported.insert(key);
+            crate::stall::Ladder::Pushed { .. } | crate::stall::Ladder::Escalated { .. } => {
+                if let Some(to) = next_escalation(state, id, min, now) {
+                    let mut env = host.presence(Known::MsgSent(MsgSent {
+                        to,
+                        kind: "ESCALATED".into(),
+                        reference: id.clone(),
+                        text: format!("{text}; its lead did not react"),
+                        closes: Vec::new(),
+                        group: None,
+                    }));
+                    if let Some(s) = &session {
+                        env = env.re(s);
+                    }
+                    host.publish(env).await;
+                }
+            }
         }
     }
 }
 
-/// The next lead up `id`'s chain to tell: the highest link with an in-episode delivery —
-/// the `HUNG`/`STALLED` push, an escalation, or the agent's own message — that stayed
-/// unanswered for `min`; the hop above it gets the escalation. A `msg.delivered` is written
-/// after the lead's working turn it observed, so a reaction is a turn strictly after the
-/// delivery's ts — the ring's own turn never counts. `None` while a link may still react
-/// or the chain ended at the root.
+/// The next lead up `id`'s chain to tell: the standing `HUNG`/`STALLED` push or `ESCALATED`
+/// rung was delivered (`msg.delivered` matched by its `msg_id`) at least `min` ago, its
+/// recipient has not worked strictly after that delivery, and the next live link up the chain
+/// exists and has not already been told in this episode. `None` while the current recipient
+/// may still react or the chain ended at the root.
 fn next_escalation(
     state: &State,
-    sends: &HashMap<&str, &Event>,
-    deliveries: &[&Event],
     id: &str,
-    since: DateTime<Utc>,
     min: chrono::Duration,
     now: DateTime<Utc>,
 ) -> Option<String> {
-    let chain = state.chain(id);
-    for link in chain.iter().rev() {
-        let pending = deliveries.iter().any(|d| {
-            if d.ts <= since || now - d.ts < min {
-                return false;
-            }
-            let Some(send) = d.re.as_deref().and_then(|re| sends.get(re)) else {
-                return false;
-            };
-            let Body::Known(Known::MsgSent(m)) = &send.body else {
-                return false;
-            };
-            if m.to != *link || (m.reference != short(id) && send.actor.id != id) {
-                return false;
-            }
-            !state.agents.get(link).is_some_and(|l| {
-                l.state == AgentState::Working || l.worked.is_some_and(|w| w > d.ts)
-            })
-        });
-        if pending {
-            let next = crate::doctor::escalate(state, link)?;
-            return (next != id && state.agents.contains_key(next)).then(|| next.to_string());
-        }
+    let ladder = state.stalls.get(id)?;
+    let (lead, delivered_at) = ladder.current_delivery()?;
+    if now - delivered_at < min {
+        return None;
     }
-    None
+    if state.agents.get(lead).is_some_and(|l| {
+        l.state == AgentState::Working || l.worked.is_some_and(|w| w > delivered_at)
+    }) {
+        return None;
+    }
+    let next = crate::doctor::escalate(state, lead)?;
+    (next != id && !ladder.already_told(next) && state.agents.contains_key(next))
+        .then(|| next.to_string())
 }
 
 /// Executes this host's `spawn.requested` events and hands off its stalling or out-of-quota
@@ -11140,14 +11110,23 @@ profile = "devin"
             },
         );
         // The push needs the cause already recorded on an earlier pass.
+        let classified_at = Utc::now() - chrono::Duration::minutes(15);
         s.episodes.insert(
             "agent:h/s/a".into(),
             crate::state::recorded(
                 crate::event::StuckCause::Waiting,
                 "idle",
                 None,
-                Utc::now() - chrono::Duration::minutes(15),
+                classified_at,
             ),
+        );
+        s.stalls.insert(
+            "agent:h/s/a".into(),
+            crate::stall::Ladder::Classified {
+                session: String::new(),
+                cause: crate::event::StuckCause::Waiting,
+                since: classified_at,
+            },
         );
         if let Some(l) = lead {
             s.roles.insert(
@@ -11194,6 +11173,11 @@ profile = "devin"
             ts: Utc::now(),
         });
         s.episodes.get_mut("agent:h/s/a").unwrap().cause = crate::state::EpisodeCause::Unknown;
+        if let Some(crate::stall::Ladder::Classified { cause, .. }) =
+            s.stalls.get_mut("agent:h/s/a")
+        {
+            *cause = crate::event::StuckCause::Unknown;
+        }
         s.hung.insert(
             "h:9".into(),
             crate::event::ProcessHung {
@@ -12122,22 +12106,23 @@ profile = "devin"
         let _co = checkout(dir.path());
         let (host, _stub) = run(dir.path(), &[]).await;
         let mut old = Envelope::new(
-            actor(),
+            host_actor(),
             "p",
             Known::MsgSent(MsgSent {
                 to: "agent:h/s/lead".into(),
                 kind: "STALLED".into(),
-                reference: "a".into(),
+                reference: "agent:h/s/a".into(),
                 text: "idle".into(),
                 closes: Vec::new(),
                 group: None,
             }),
         )
         .into_event();
-        old.ts = Utc::now() - chrono::Duration::minutes(25);
-        // Episode 1 (idle since 30m ago): the log already holds this stretch's report.
+        old.ts = Utc::now() - chrono::Duration::minutes(10);
+        // Episode 1 (idle since 30m ago, classified 15m ago): folding the earlier STALLED moves the ladder to Pushed.
         let mut s = stalled_state(Some("agent:h/s/lead"));
         s.agents.get_mut("agent:h/s/a").unwrap().since = Utc::now() - chrono::Duration::minutes(30);
+        s.apply(&old);
         stuck(
             &host,
             &s,
@@ -12146,7 +12131,7 @@ profile = "devin"
         )
         .await;
         assert!(msgs(&host).is_empty(), "one report per episode");
-        // Episode 2: the agent worked and went idle again — the old report predates it.
+        // Episode 2: the agent worked and went idle again — classified fresh, reports again.
         let mut s = stalled_state(Some("agent:h/s/lead"));
         let a = s.agents.get_mut("agent:h/s/a").unwrap();
         a.since = Utc::now() - chrono::Duration::minutes(20);
@@ -12163,11 +12148,13 @@ profile = "devin"
         let m = &got[0];
         assert_eq!(m.to, "agent:h/s/lead");
         assert_eq!(m.kind, "STALLED");
-        assert_eq!(m.reference, "a");
+        assert_eq!(m.reference, "agent:h/s/a");
         assert!(m.text.contains("idle for 20m"), "{}", m.text);
-        // And the replica's own msg.sent dedupes a second pass in the same episode.
-        let mut events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
-        events.push(old);
+        // Folding the replica's own msg.sent moves the ladder to Pushed, deduping the next pass.
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        for e in &events {
+            s.apply(e);
+        }
         stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
         assert_eq!(msgs(&host).len(), 1);
     }
@@ -12213,31 +12200,20 @@ profile = "devin"
         assert!(crate::doctor::deaf(&s, "agent:h/s/a", &claude, now, min).is_some());
         // Pass 1: `done` was never stall-eligible; deaf, it is classified (no push yet).
         s.episodes.clear();
+        s.stalls.clear();
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert!(msgs(&host).is_empty(), "first seen this pass: no push");
-        let recorded = host
-            .replica
-            .lock()
-            .unwrap()
-            .all()
-            .unwrap()
-            .iter()
-            .find_map(|e| match &e.body {
-                Body::Known(Known::AgentStuck(st)) if st.agent == "agent:h/s/a" => Some(st.clone()),
-                _ => None,
-            });
+        let pass1 = host.replica.lock().unwrap().all().unwrap().to_vec();
+        let recorded = pass1.iter().find_map(|e| match &e.body {
+            Body::Known(Known::AgentStuck(st)) if st.agent == "agent:h/s/a" => Some(st.clone()),
+            _ => None,
+        });
         let recorded = recorded.expect("agent.stuck recorded");
         assert_eq!(recorded.cause, Some(crate::event::StuckCause::Waiting));
         assert!(recorded.detail.contains("ASK 4045"), "{}", recorded.detail);
-        s.episodes.insert(
-            "agent:h/s/a".into(),
-            crate::state::recorded(
-                crate::event::StuckCause::Waiting,
-                &recorded.detail,
-                None,
-                now,
-            ),
-        );
+        for e in &pass1 {
+            s.apply(e);
+        }
         // Pass 2: the lead is told.
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let got = msgs(&host);
@@ -12245,10 +12221,35 @@ profile = "devin"
         assert_eq!(got[0].kind, "STALLED");
         assert_eq!(got[0].to, "agent:h/s/lead");
         assert!(got[0].text.contains("ASK 4045"), "{}", got[0].text);
-        // Another ring flips it again: same episode, no second push.
-        let a = s.agents.get_mut("agent:h/s/a").unwrap();
-        a.since = now;
         let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        for e in &events {
+            s.apply(e);
+        }
+        // Another ring flips it Working -> Done: same episode, no second push.
+        s.apply(
+            &Envelope::new(
+                host_actor(),
+                "p",
+                Known::AgentState(crate::event::AgentStateChanged {
+                    agent: "agent:h/s/a".into(),
+                    state: AgentState::Working,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
+        s.apply(
+            &Envelope::new(
+                host_actor(),
+                "p",
+                Known::AgentState(crate::event::AgentStateChanged {
+                    agent: "agent:h/s/a".into(),
+                    state: AgentState::Done,
+                    session: None,
+                }),
+            )
+            .into_event(),
+        );
         stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
         assert_eq!(msgs(&host).len(), 1, "one push per unread episode");
         // Read: not stalled any more (a `done` agent with nothing unread is parked).
@@ -12276,18 +12277,13 @@ profile = "devin"
         let (host, _stub) = run(dir.path(), &[]).await;
         let mut s = stalled_state(Some("agent:h/s/lead"));
         s.episodes.clear();
+        s.stalls.clear();
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert!(msgs(&host).is_empty(), "first seen this pass: no push");
-        // The record stands from then on: the next pass tells the lead once.
-        s.episodes.insert(
-            "agent:h/s/a".into(),
-            crate::state::recorded(
-                crate::event::StuckCause::Waiting,
-                "idle",
-                None,
-                Utc::now() - chrono::Duration::minutes(15),
-            ),
-        );
+        // The record folds: the next pass tells the lead once.
+        for e in host.replica.lock().unwrap().all().unwrap() {
+            s.apply(&e);
+        }
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         let got = msgs(&host);
         assert_eq!(got.len(), 1);
@@ -12303,19 +12299,14 @@ profile = "devin"
         let (host, _stub) = run(dir.path(), &[]).await;
         let mut s = hung_state(Some("agent:h/s/lead"));
         s.episodes.clear();
+        s.stalls.clear();
         stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
         assert!(msgs(&host).is_empty());
         // The queue record lands: the agent waits on `sim` from its worktree.
         let now = Utc::now();
-        s.episodes.insert(
-            "agent:h/s/a".into(),
-            crate::state::recorded(
-                crate::event::StuckCause::Unknown,
-                "no known cause",
-                None,
-                now - chrono::Duration::minutes(1),
-            ),
-        );
+        for e in host.replica.lock().unwrap().all().unwrap() {
+            s.apply(&e);
+        }
         s.worktrees.insert(
             crate::state::worktree_key("h", "/w/a"),
             crate::state::Worktree {
@@ -12376,22 +12367,69 @@ profile = "devin"
         let dir = tempfile::tempdir().unwrap();
         let _co = checkout(dir.path());
         let (host, _stub) = run(dir.path(), &[]).await;
-        // A report from an earlier stretch (older than the current `since`) does not dedupe.
+        let now = Utc::now();
+        // Earlier stretch: classified and pushed HUNG, then the agent turned Idle and Working
+        // again — that earlier report must not dedupe the new stretch.
+        let mut s = hung_state(Some("agent:h/s/lead"));
         let mut old = Envelope::new(
-            actor(),
+            host_actor(),
             "p",
             Known::MsgSent(MsgSent {
                 to: "agent:h/s/lead".into(),
                 kind: "HUNG".into(),
-                reference: "a".into(),
+                reference: "agent:h/s/a".into(),
                 text: "hung".into(),
                 closes: Vec::new(),
                 group: None,
             }),
         )
         .into_event();
-        old.ts = Utc::now() - chrono::Duration::minutes(50);
-        let s = hung_state(Some("agent:h/s/lead"));
+        old.ts = now - chrono::Duration::minutes(10);
+        s.apply(&old);
+        assert!(matches!(
+            s.stalls.get("agent:h/s/a"),
+            Some(crate::stall::Ladder::Pushed { .. })
+        ));
+        let mut idle = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentState(crate::event::AgentStateChanged {
+                agent: "agent:h/s/a".into(),
+                state: AgentState::Idle,
+                session: None,
+            }),
+        )
+        .into_event();
+        idle.ts = now - chrono::Duration::minutes(8);
+        s.apply(&idle);
+        let mut working = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentState(crate::event::AgentStateChanged {
+                agent: "agent:h/s/a".into(),
+                state: AgentState::Working,
+                session: None,
+            }),
+        )
+        .into_event();
+        working.ts = now - chrono::Duration::minutes(7);
+        s.apply(&working);
+        // Simulate the new working stretch having lasted 40m and already classified on a prior pass.
+        s.agents.get_mut("agent:h/s/a").unwrap().since = now - chrono::Duration::minutes(40);
+        let mut reclassified = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentStuck(crate::event::AgentStuck {
+                agent: "agent:h/s/a".into(),
+                cause: Some(StuckCause::Unknown),
+                detail: "no known cause".into(),
+                until: None,
+                session: None,
+            }),
+        )
+        .into_event();
+        reclassified.ts = now - chrono::Duration::minutes(5);
+        s.apply(&reclassified);
         stuck(
             &host,
             &s,
@@ -12403,11 +12441,13 @@ profile = "devin"
         assert_eq!(got.len(), 1);
         let m = &got[0];
         assert_eq!((m.to.as_str(), m.kind.as_str()), ("agent:h/s/lead", "HUNG"));
-        assert_eq!(m.reference, "a");
+        assert_eq!(m.reference, "agent:h/s/a");
         assert!(m.text.contains("0% CPU"), "{}", m.text);
-        // The replica's own msg.sent dedupes a second pass in the same stretch.
-        let mut events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
-        events.push(old);
+        // Folding the replica's own msg.sent dedupes a second pass in the same stretch.
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        for e in &events {
+            s.apply(e);
+        }
         stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
         assert_eq!(msgs(&host).len(), 1);
     }
@@ -13065,19 +13105,6 @@ profile = "devin"
         assert_eq!(create["base"], "origin/main", "{create}");
     }
 
-    /// Sends by id and the deliveries, as `stuck` indexes them once per pass.
-    fn esc_idx(evs: &[Event]) -> (HashMap<&str, &Event>, Vec<&Event>) {
-        (
-            evs.iter()
-                .filter(|e| matches!(&e.body, Body::Known(Known::MsgSent(_))))
-                .map(|e| (e.id.as_str(), e))
-                .collect(),
-            evs.iter()
-                .filter(|e| matches!(&e.body, Body::Known(Known::MsgDelivered(_))))
-                .collect(),
-        )
-    }
-
     #[test]
     fn an_unanswered_tell_escalates_one_link_up() {
         let now = Utc::now();
@@ -13095,21 +13122,21 @@ profile = "devin"
         s.roles
             .insert("agent:h/s/l1".into(), role(Some("agent:h/s/l2")));
         // the stalled agent, idle since before the tell
-        s.agents.insert(
-            "agent:h/s/a".into(),
-            crate::state::Agent {
-                life: String::new(),
+        let mut up_a = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentUp(crate::event::AgentUp {
+                agent: "agent:h/s/a".into(),
                 host: "h".into(),
                 kind: None,
-                pane: None,
+                pane: Some("w:1".into()),
                 state: AgentState::Idle,
-                since: now - chrono::Duration::minutes(60),
-                worked: None,
-                finished: None,
-                session: String::new(),
-                usage: None,
-            },
-        );
+            }),
+        )
+        .into_event();
+        up_a.ts = now - chrono::Duration::minutes(60);
+        let ses_a = up_a.id.clone();
+        s.apply(&up_a);
         // l1: idle — the real ordering is send → lead working (the ring) → delivered →
         // lead idle again; the ring's own working turn is no reaction.
         s.agents.insert(
@@ -13142,29 +13169,47 @@ profile = "devin"
                 usage: None,
             },
         );
+        let mut classified = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentStuck(crate::event::AgentStuck {
+                agent: "agent:h/s/a".into(),
+                cause: Some(StuckCause::Waiting),
+                detail: "idle".into(),
+                until: None,
+                session: Some(ses_a.clone()),
+            }),
+        )
+        .into_event();
+        classified.ts = now - min - chrono::Duration::minutes(5);
+        s.apply(&classified);
         let mut send = Envelope::new(
-            actor(),
+            host_actor(),
             "p",
             Known::MsgSent(MsgSent {
                 to: "agent:h/s/l1".into(),
                 kind: "STALLED".into(),
-                reference: "a".into(),
+                reference: "agent:h/s/a".into(),
                 text: "idle for 20m".into(),
                 closes: Vec::new(),
                 group: None,
             }),
         )
+        .re(&ses_a)
         .into_event();
         send.ts = now - min - chrono::Duration::minutes(2);
+        s.apply(&send);
+        // Undelivered push does not escalate yet.
+        assert_eq!(next_escalation(&s, "agent:h/s/a", min, now), None);
         let mut del = Envelope::new(
-            actor(),
+            host_actor(),
             "p",
             Known::MsgDelivered(MsgDelivered {
                 to: "agent:h/s/l1".into(),
                 observed: AgentState::Working,
                 rung: None,
-                attempts: None,
-                ack: false,
+                attempts: Some(1),
+                ack: true,
                 session: None,
             }),
         )
@@ -13172,55 +13217,108 @@ profile = "devin"
         .into_event();
         del.ts = now - min - chrono::Duration::minutes(1);
         let del_ts = del.ts;
-        let a = s.agents["agent:h/s/a"].clone();
-        let evs = [send, del];
-        let (sends, dels) = esc_idx(&evs);
+        s.apply(&del);
         // l1's delivery turn predates the delivery event; nothing since — escalate to l2
         assert_eq!(
-            next_escalation(&s, &sends, &dels, "agent:h/s/a", a.since, min, now),
+            next_escalation(&s, "agent:h/s/a", min, now),
             Some("agent:h/s/l2".to_string())
         );
         // inside the stall window, nobody is escalated to
         assert_eq!(
             next_escalation(
                 &s,
-                &sends,
-                &dels,
                 "agent:h/s/a",
-                a.since,
                 min,
                 del_ts + min - chrono::Duration::seconds(1)
             ),
             None,
             "the lead still has time to react"
         );
-        // a delivery from an earlier episode does not count
-        assert_eq!(
-            next_escalation(
-                &s,
-                &sends,
-                &dels,
-                "agent:h/s/a",
-                now - chrono::Duration::seconds(30),
-                min,
-                now
-            ),
-            None,
-            "the delivery predates this state"
-        );
         // a lead that worked after the delivery reacted: no escalation
         s.agents.get_mut("agent:h/s/l1").unwrap().worked = Some(now);
-        assert_eq!(
-            next_escalation(&s, &sends, &dels, "agent:h/s/a", a.since, min, now),
-            None
-        );
+        assert_eq!(next_escalation(&s, "agent:h/s/a", min, now), None);
         // the next hop must be up: l2 down ends it
-        s.agents.remove("agent:h/s/l2");
+        let l2 = s.agents.remove("agent:h/s/l2").unwrap();
         s.agents.get_mut("agent:h/s/l1").unwrap().worked = None;
         assert_eq!(
-            next_escalation(&s, &sends, &dels, "agent:h/s/a", a.since, min, now),
+            next_escalation(&s, "agent:h/s/a", min, now),
             None,
             "l2 is down"
+        );
+        // Re-insert l2 so the next check cannot pass vacuously on a missing hop.
+        s.agents.insert("agent:h/s/l2".into(), l2);
+        // a new episode (agent worked -> idle -> classified -> pushed) refuses a late delivery of the old push
+        let mut working = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentState(crate::event::AgentStateChanged {
+                agent: "agent:h/s/a".into(),
+                state: AgentState::Working,
+                session: Some(ses_a.clone()),
+            }),
+        )
+        .into_event();
+        working.ts = now - chrono::Duration::minutes(10);
+        s.apply(&working);
+        let mut idle = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentState(crate::event::AgentStateChanged {
+                agent: "agent:h/s/a".into(),
+                state: AgentState::Idle,
+                session: Some(ses_a.clone()),
+            }),
+        )
+        .into_event();
+        idle.ts = now - chrono::Duration::minutes(9);
+        s.apply(&idle);
+        let mut classified2 = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentStuck(crate::event::AgentStuck {
+                agent: "agent:h/s/a".into(),
+                cause: Some(StuckCause::Waiting),
+                detail: "idle again".into(),
+                until: None,
+                session: Some(ses_a.clone()),
+            }),
+        )
+        .into_event();
+        classified2.ts = now - chrono::Duration::minutes(8);
+        s.apply(&classified2);
+        let mut send2 = Envelope::new(
+            host_actor(),
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/l1".into(),
+                kind: "STALLED".into(),
+                reference: "agent:h/s/a".into(),
+                text: "idle again".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .re(&ses_a)
+        .into_event();
+        send2.ts = now - chrono::Duration::minutes(1);
+        s.apply(&send2);
+        assert!(matches!(
+            s.stalls.get("agent:h/s/a"),
+            Some(crate::stall::Ladder::Pushed {
+                msg_id,
+                delivered: None,
+                ..
+            }) if msg_id == &send2.id
+        ));
+        // Re-delivering the OLD push's msg_id does not mark send2 delivered or re-open escalation.
+        let mut late_del = del;
+        late_del.ts = now - chrono::Duration::seconds(10);
+        s.apply(&late_del);
+        assert_eq!(s.stalls["agent:h/s/a"].current_delivery(), None);
+        assert_eq!(
+            next_escalation(&s, "agent:h/s/a", min, now + min),
+            None,
+            "a late delivery of an older episode's push is refused"
         );
     }
 
@@ -14260,8 +14358,11 @@ profile = "devin"
                 .any(|m| m.kind == "SPAWN-FAILED" && m.to == "agent:h/s/x"),
             "the requester is told too: {got:?}"
         );
-        // the log dedupes a second pass of the same episode
+        // folding the emitted tells into State dedupes a second pass of the same episode
         let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        for e in &events {
+            s.apply(e);
+        }
         handoffs(&host, &s, &events, &mut HashSet::new()).await;
         assert_eq!(msgs(&host).len(), got.len());
     }
@@ -14375,8 +14476,11 @@ profile = "devin"
                 .any(|m| m.kind == "SPAWN-FAILED" && m.to == "agent:h/s/x"),
             "the requester is told too: {got:?}"
         );
-        // the log dedupes a second pass of the same episode
+        // folding the emitted tells into State dedupes a second pass of the same episode
         let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        for e in &events {
+            s.apply(e);
+        }
         handoffs(&host, &s, &events, &mut HashSet::new()).await;
         assert_eq!(msgs(&host).len(), got.len());
     }
@@ -14486,8 +14590,11 @@ profile = "devin"
                 && m.text.contains("--stuck-act")),
             "one would-be tell: {got:?}"
         );
-        // deduped through the log on the next pass
+        // folding the emitted tell into State dedupes the next pass
         let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        for e in &events {
+            s.apply(e);
+        }
         handoffs(&host, &s, &events, &mut HashSet::new()).await;
         assert_eq!(msgs(&host).len(), got.len(), "the would-be tell is once");
     }
@@ -14595,6 +14702,329 @@ profile = "devin"
             got.iter()
                 .any(|m| m.kind == "CONTEXT_FULL" && m.text.contains("context nearly full")),
             "the lead is told: {got:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_agents_with_same_short_name_on_two_hosts_do_not_suppress_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let now = Utc::now();
+
+        // Both agent:other/s/a and agent:h/s/a share short name "a" and report to one lead.
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.agents.insert(
+            "agent:other/s/a".into(),
+            crate::state::Agent {
+                life: String::new(),
+                host: "other".into(),
+                kind: Some("devin".into()),
+                pane: None,
+                state: AgentState::Idle,
+                since: now - chrono::Duration::minutes(25),
+                worked: Some(now - chrono::Duration::minutes(40)),
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        s.stalls.insert(
+            "agent:other/s/a".into(),
+            crate::stall::Ladder::Classified {
+                session: String::new(),
+                cause: StuckCause::Waiting,
+                since: now - chrono::Duration::minutes(20),
+            },
+        );
+        // The other host already pushed STALLED for its `a` to the shared lead.
+        let other_push = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:other".into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: "STALLED".into(),
+                reference: "agent:other/s/a".into(),
+                text: "idle for 25m".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        s.apply(&other_push);
+
+        // Host `h` still pushes STALLED for its own `agent:h/s/a`.
+        stuck(&host, &s, &[other_push], &mut crate::stuck::Seen::default()).await;
+        let got = msgs(&host);
+        assert!(
+            got.iter()
+                .any(|m| m.kind == "STALLED" && m.reference == "agent:h/s/a"),
+            "other host's push must not suppress this host's agent: {got:?}"
+        );
+
+        // Same isolation for never_started: other host's NEVER_STARTED does not suppress `h`'s.
+        let dir2 = tempfile::tempdir().unwrap();
+        let _co2 = checkout(dir2.path());
+        let (host2, _stub2) = run_act(dir2.path(), &[]).await;
+        let mut s2 = stalled_state(Some("agent:h/s/lead"));
+        s2.agents.get_mut("agent:h/s/a").unwrap().worked = None;
+        s2.agents.insert(
+            "agent:other/s/a".into(),
+            crate::state::Agent {
+                life: String::new(),
+                host: "other".into(),
+                kind: Some("devin".into()),
+                pane: None,
+                state: AgentState::Idle,
+                since: now - chrono::Duration::minutes(20),
+                worked: None,
+                finished: None,
+                session: String::new(),
+                usage: None,
+            },
+        );
+        let mut r = req(None);
+        r.agent = "agent:h/s/a".into();
+        r.name = "a".into();
+        let req_ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+        let mut res_ev = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/a".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: Some("/w/a".into()),
+                error: None,
+            }),
+        )
+        .re(&req_ev.id)
+        .into_event();
+        res_ev.ts = now - chrono::Duration::minutes(10);
+        let other_ns = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:other".into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: "NEVER_STARTED".into(),
+                reference: "agent:other/s/a".into(),
+                text: "a never reached working".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        let evs = [req_ev, res_ev, other_ns];
+        for e in &evs {
+            s2.apply(e);
+        }
+        handoffs(&host2, &s2, &evs, &mut HashSet::new()).await;
+        let got2 = msgs(&host2);
+        assert!(
+            got2.iter()
+                .any(|m| m.kind == "NEVER_STARTED" && m.reference == "agent:h/s/a"),
+            "other host's NEVER_STARTED must not suppress this host's agent: {got2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unwritten_stall_push_retries_until_folded_and_a_partial_never_started_retries_the_missing_tell()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        let mut seen = crate::stuck::Seen::default();
+
+        // Pass 1 publishes STALLED; without folding it (simulating an unwritten push),
+        // Pass 2 retries instead of being trapped by a process-local set.
+        stuck(&host, &s, &[], &mut seen).await;
+        assert_eq!(msgs(&host).len(), 1);
+        stuck(&host, &s, &[], &mut seen).await;
+        assert_eq!(msgs(&host).len(), 2, "unfolded push retries on next pass");
+        for e in host.replica.lock().unwrap().all().unwrap() {
+            s.apply(&e);
+        }
+        stuck(&host, &s, &[], &mut seen).await;
+        assert_eq!(msgs(&host).len(), 2, "folded push does not repeat");
+
+        // Partial never_started: fold ONLY SPAWN-FAILED (as if NEVER_STARTED failed to publish).
+        let dir2 = tempfile::tempdir().unwrap();
+        let _co2 = checkout(dir2.path());
+        let (host2, _stub2) = run_act(dir2.path(), &[]).await;
+        let mut s2 = stalled_state(Some("agent:h/s/lead"));
+        s2.agents.get_mut("agent:h/s/a").unwrap().worked = None;
+        let mut r = req(None);
+        r.agent = "agent:h/s/a".into();
+        r.name = "a".into();
+        let req_ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+        let mut res_ev = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnResult(SpawnResult {
+                agent: "agent:h/s/a".into(),
+                ok: true,
+                pane: Some("w:1".into()),
+                worktree: Some("/w/a".into()),
+                error: None,
+            }),
+        )
+        .re(&req_ev.id)
+        .into_event();
+        res_ev.ts = Utc::now() - chrono::Duration::minutes(10);
+        let partial = Envelope::new(
+            host_actor(),
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/x".into(),
+                kind: "SPAWN-FAILED".into(),
+                reference: "agent:h/s/a".into(),
+                text: "a never reached working within 5m".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        let evs = [req_ev, res_ev, partial];
+        for e in &evs {
+            s2.apply(e);
+        }
+        assert!(matches!(
+            s2.never_started.get("agent:h/s/a"),
+            Some(crate::stall::NeverStarted::RequesterTold { .. })
+        ));
+        handoffs(&host2, &s2, &evs, &mut HashSet::new()).await;
+        let got = msgs(&host2);
+        assert_eq!(
+            got.len(),
+            1,
+            "only the missing lead tell is retried: {got:?}"
+        );
+        assert_eq!(got[0].kind, "NEVER_STARTED");
+        assert_eq!(got[0].to, "agent:h/s/lead");
+        for e in host2.replica.lock().unwrap().all().unwrap() {
+            s2.apply(&e);
+        }
+        assert!(matches!(
+            s2.never_started.get("agent:h/s/a"),
+            Some(crate::stall::NeverStarted::Reported { .. })
+        ));
+        handoffs(&host2, &s2, &evs, &mut HashSet::new()).await;
+        assert_eq!(msgs(&host2).len(), 1, "Reported sends nothing more");
+    }
+
+    #[tokio::test]
+    async fn a_reset_stall_ladder_reclassifies_even_when_episode_is_already_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run(dir.path(), &[]).await;
+        // `episodes` is already recorded:true (e.g. after a Blocked -> Idle transition or a
+        // pre-#659 snapshot), while `stalls` is reset/floored None.
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.stalls.insert(
+            "agent:h/s/a".into(),
+            crate::stall::Ladder::None {
+                session: String::new(),
+                floor: Some(Utc::now() - chrono::Duration::minutes(1)),
+            },
+        );
+        // Pass 1: stuck::check must republish agent.stuck so the ladder re-enters Classified.
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        assert!(
+            msgs(&host).is_empty(),
+            "reclassification pass does not push"
+        );
+        let pass1 = host.replica.lock().unwrap().all().unwrap().to_vec();
+        assert!(
+            pass1.iter().any(|e| matches!(
+                &e.body,
+                Body::Known(Known::AgentStuck(st))
+                    if st.agent == "agent:h/s/a" && st.cause == Some(StuckCause::Waiting)
+            )),
+            "agent.stuck must be republished when stalls is inactive: {pass1:?}"
+        );
+        for e in &pass1 {
+            s.apply(e);
+        }
+        assert!(matches!(
+            s.stalls.get("agent:h/s/a"),
+            Some(crate::stall::Ladder::Classified { .. })
+        ));
+        // Pass 2: now classified, the lead is told STALLED.
+        stuck(&host, &s, &[], &mut crate::stuck::Seen::default()).await;
+        let got = msgs(&host);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].kind, "STALLED");
+        assert_eq!(got[0].reference, "agent:h/s/a");
+    }
+
+    #[tokio::test]
+    async fn stuck_tell_dedupes_full_id_quota_and_does_not_suppress_across_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let _co = checkout(dir.path());
+        let (host, _stub) = run_act(dir.path(), &[]).await;
+        let now = Utc::now();
+        let mut s = stalled_state(Some("agent:h/s/lead"));
+        s.quotas.insert(
+            "h:devin".into(),
+            crate::state::Quota {
+                windows: vec![QuotaWindow {
+                    name: "cycle".into(),
+                    used_pct: 100.0,
+                    resets_at: Some(now + chrono::Duration::minutes(10)),
+                }],
+                plan: None,
+                exhausted: true,
+                read_at: now,
+                ts: now,
+                exhausted_since: Some(now - chrono::Duration::minutes(30)),
+            },
+        );
+        // Another host's QUOTA tell for its own `a` to the same lead must NOT suppress `h`'s `a`.
+        let other_quota = Envelope::new(
+            Actor {
+                kind: ActorKind::Host,
+                id: "host:other".into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: "agent:h/s/lead".into(),
+                kind: "QUOTA".into(),
+                reference: "agent:other/s/a".into(),
+                text: "a is out of quota".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        stuck(
+            &host,
+            &s,
+            &[other_quota],
+            &mut crate::stuck::Seen::default(),
+        )
+        .await;
+        let got = msgs(&host);
+        assert_eq!(
+            got.iter()
+                .filter(|m| m.kind == "QUOTA" && m.reference == "agent:h/s/a")
+                .count(),
+            1,
+            "other host's QUOTA must not suppress this host's agent: {got:?}"
+        );
+        // A full-id QUOTA tell already in the log (e.g. from handoffs()) IS recognized by stuck::run.
+        let events: Vec<Event> = host.replica.lock().unwrap().all().unwrap().to_vec();
+        stuck(&host, &s, &events, &mut crate::stuck::Seen::default()).await;
+        assert_eq!(
+            msgs(&host).iter().filter(|m| m.kind == "QUOTA").count(),
+            1,
+            "existing full-id QUOTA tell prevents duplicate"
         );
     }
 }

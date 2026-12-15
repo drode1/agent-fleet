@@ -859,13 +859,21 @@ how many worktrees may hold any of a set of resources at once.
 | `build` | hosts that sent `host.health` in the last 10 min report different commits (or one reports none); each such host, with the others' commits. When they all agree: each one whose `behind_since` is 15 min old or more (the fleet is on a commit binary-affecting `origin/main` commits have left; its self-update did not take), with how long |
 
 `hung` and `stalled` are also pushed, not only read: the host writes one `msg.sent` per episode
-— `HUNG` or `STALLED`, ref the agent's name, the finding's own detail for text — to the agent's
-declared lead, else to an up `root-coordinator` (from `state.roles`), else nobody; it never
-messages an agent about itself. A hand-started agent has no role and no lead, so its notices go
-to the root coordinator. An episode is the stretch since the agent's current state began (for a
-deaf agent, below: since the unread tell),
-deduped against `msg.sent` already in the log — a restart does not re-report — and each
-finding's detail says who was told, or that nobody was.
+— `HUNG` or `STALLED`, `ref` the agent's full id, `re` its `agent.up` session, the finding's own
+detail for text — to the agent's declared lead, else to an up `root-coordinator` (from
+`state.roles`), else nobody; it never messages an agent about itself. A hand-started agent has no
+role and no lead, so its notices go to the root coordinator. The reducer folds each up agent's
+notification ladder in `state.stalls` (`classified` from `agent.stuck`, `pushed` when `HUNG` or
+`STALLED` folds, `escalated` when `ESCALATED` folds, with `delivered` set from the recipient host's
+first `msg.delivered` matching the standing `msg.sent` id) keyed by full agent id and guarded by
+session: a restart does not re-report (a re-up of the same pane and program keeps the ladder under
+the new session), an unwritten push retries on the next pass, same-short-name agents on different
+hosts never suppress each other, and a late push, escalation, classification, or delivery from an
+older session or episode is refused. Working (except a deaf non-queuing pane's ring blip while its
+unread tell stands), another state change, or `agent.stuck` clear resets the ladder to `none` with
+a floor timestamp (so a late `agent.stuck` from before the reset cannot resurrect it); a new
+incarnation or `agent.down` drops the row. Each finding's detail says who was told, or that nobody
+was.
 
 A deaf agent is `STALLED` too, whatever its state's age: not `working`, with a tell (not a status
 report, an informational tell, a `DEADLETTER`/`UNREAD` or its own) rung at least twice and still
@@ -973,10 +981,11 @@ pass:
   once it works.
 
 When a stalled agent's tell got no reaction — the lead stayed idle/done for `--stall-min`
-after the `HUNG`/`STALLED` push, an escalation, or the agent's own message was delivered —
-the host sends ONE `ESCALATED` `msg.sent` to the lead's own lead, and so on up the
-`agent.role` chain to an up root-coordinator, never past it. Each hop waits its own
-`--stall-min` and dedupes like every tell: once per episode, by the log.
+after the standing `HUNG`/`STALLED` push or `ESCALATED` notice was delivered (`msg.delivered`
+matched by that notice's event id) — the host sends ONE `ESCALATED` `msg.sent` (`ref` the agent's
+full id, `re` its `agent.up` session) to the lead's own lead, and so on up the `agent.role` chain
+to an up root-coordinator, never past it and never twice to the same lead in one episode. Each hop
+waits its own `--stall-min`, driven by the folded `state.stalls` ladder.
 
 A `BLOCKED` or `QUESTION` an agent sends is tracked (`State.waiting`) until its lead sends that agent
 any tell written after it, or the agent works again. Past `--waiting-min` (default 10) with the agent not working, the
@@ -2204,8 +2213,12 @@ when it still does not move the task the `HANDOFF` tell says so and the replaced
 then the host answers `spawn.result` and closes a fully replaced agent's pane and workspace —
 never its worktree. A failed or expired `spawn.result` sends `SPAWN-FAILED <name>: <reason>` to the requester and
 the agent's lead (the coordinator when neither is an agent). An agent that never reaches `working`
-sends the requester `SPAWN-FAILED` and the lead `NEVER_STARTED` (one message when they are the same
-agent). `retire` runs (5 min) when an agent's
+tracks its lifecycle in `state.never_started` (`waiting` -> `quota_told` | `requester_told` |
+`lead_told` -> `reported`, or terminal `started` once it reaches `working`, keyed by full agent id
+and guarded by its `agent.up` session): it sends the requester `SPAWN-FAILED` and the lead
+`NEVER_STARTED` (or `QUOTA` on a quota stop, `ref` the agent's full id, `re` its session; one
+message when requester and lead are the same agent), retrying only a missing notice if one publish
+failed. `retire` runs (5 min) when an agent's
 last pane is closed (`pane.closed`, `pane.exited`, `workspace.closed`; not an agent that left its
 pane, not a herdr listing gap), and on a failed spawn's new worktree before it is removed; only for
 a worktree a spawn made, and not while another agent holds it (a handoff, a reviewer). A closed pane's

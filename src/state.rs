@@ -174,6 +174,16 @@ pub struct State {
     /// `agent.down` or another incarnation ends the episode.
     #[serde(default)]
     pub episodes: BTreeMap<String, Stop>,
+    /// Each up agent's stall push/escalation ladder (`Classified -> Pushed -> Escalated`),
+    /// keyed by full agent id and guarded by its `agent.up` session; absent is `Ladder::None`.
+    /// `crate::stall::next_ladder` is its only transition table (#659).
+    #[serde(default)]
+    pub stalls: BTreeMap<String, crate::stall::Ladder>,
+    /// Each up agent's never-started lifecycle (`Waiting -> QuotaTold | RequesterTold | LeadTold
+    /// -> Reported`, or terminal `Started`), keyed by full agent id and guarded by its `agent.up`
+    /// session. `crate::stall::next_never_started` is its only transition table (#659).
+    #[serde(default)]
+    pub never_started: BTreeMap<String, crate::stall::NeverStarted>,
     /// `episodes` in the shape served before it, so an older `ps`, `tui` or board still reads
     /// this hub. Written by `episode_move` only; nothing here reads them.
     #[serde(default)]
@@ -2991,6 +3001,226 @@ impl State {
         self.serve_old_shape(agent);
     }
 
+    /// Move one agent's stall push/escalation ladder through `stall::next_ladder`; a refused
+    /// move changes nothing. `Ladder::None` with no floor (`Gone`) drops the row; one with a
+    /// floor stays in `stalls` for the incarnation so a late `agent.stuck` is refused.
+    fn stall_move(&mut self, agent: &str, input: crate::stall::LadderInput) {
+        let from = self
+            .stalls
+            .get(agent)
+            .cloned()
+            .unwrap_or_else(crate::stall::Ladder::empty);
+        match crate::stall::next_ladder(&from, &input) {
+            Some(crate::stall::Ladder::None { floor: None, .. }) => {
+                self.stalls.remove(agent);
+            }
+            Some(to) => {
+                self.stalls.insert(agent.to_string(), to);
+            }
+            None => {}
+        }
+    }
+
+    /// Move one agent's never-started lifecycle through `stall::next_never_started`; a refused
+    /// move changes nothing. When an up agent has no row yet (a pre-upgrade `/state` or
+    /// synthetic test), seed from `Agent` (or `was_started`, captured before `Agent` mutated on
+    /// `Working`) before checking the table.
+    fn never_started_move(
+        &mut self,
+        agent: &str,
+        was_started: Option<bool>,
+        input: crate::stall::NeverStartedInput,
+    ) {
+        use crate::stall::{NeverStarted, NeverStartedInput};
+        let seeded = !self.never_started.contains_key(agent);
+        let from = self.never_started.get(agent).cloned().or_else(|| {
+            if matches!(
+                input,
+                NeverStartedInput::Up { .. } | NeverStartedInput::Gone
+            ) {
+                return None;
+            }
+            let a = self.agents.get(agent)?;
+            let started =
+                was_started.unwrap_or_else(|| a.worked.is_some() || a.state == AgentState::Working);
+            Some(if started {
+                NeverStarted::Started {
+                    session: a.session.clone(),
+                }
+            } else {
+                NeverStarted::Waiting {
+                    session: a.session.clone(),
+                }
+            })
+        });
+        match crate::stall::next_never_started(from.as_ref(), &input) {
+            Some(Some(to)) => {
+                self.never_started.insert(agent.to_string(), to);
+            }
+            Some(None) => {
+                self.never_started.remove(agent);
+            }
+            None => {
+                // Persist a seeded terminal `Started` row when a pre-upgrade `/state` receives
+                // another `Working` event for an agent that already worked.
+                if seeded
+                    && matches!(input, NeverStartedInput::Worked { .. })
+                    && let Some(s @ NeverStarted::Started { .. }) = from
+                {
+                    self.never_started.insert(agent.to_string(), s);
+                }
+            }
+        }
+    }
+
+    /// Whether `agent` is a non-queuing pane with an unread tell rung at least twice: a ring's
+    /// brief `working`→`done` flip (#348) must not restart its stall ladder episode.
+    fn deaf_flip(&self, agent: &str) -> bool {
+        let Some(a) = self.agents.get(agent) else {
+            return false;
+        };
+        if queues_input(a.kind.as_deref()) {
+            return false;
+        }
+        self.unread().into_values().any(|u| {
+            u.rings >= 2
+                && self.recipient(&u.msg.to) == Some(agent)
+                && u.msg.from != agent
+                && ![DEADLETTER, UNREAD].contains(&u.msg.kind.as_str())
+                && !STATUS_KINDS.contains(&u.msg.kind.as_str())
+                && !INFORMATIONAL_KINDS.contains(&u.msg.kind.as_str())
+        })
+    }
+
+    /// Resolve the up agent on `actor_id`'s host that a host stall/never-started notice names.
+    /// New writers carry the full agent id in `reference`; legacy events without `re` carry the
+    /// short name and match only when unique among up agents on the writer's own host.
+    fn host_notice_agent(
+        &self,
+        actor_id: &str,
+        reference: &str,
+        re: Option<&str>,
+    ) -> Option<String> {
+        if reference.starts_with("agent:") {
+            return self
+                .agents
+                .get(reference)
+                .filter(|a| actor_id == format!("host:{}", a.host))
+                .map(|_| reference.to_string());
+        }
+        if re.is_some() {
+            return None;
+        }
+        let host = actor_id.strip_prefix("host:")?;
+        let mut matches = self
+            .agents
+            .iter()
+            .filter(|(id, a)| a.host == host && crate::host::short(id) == reference)
+            .map(|(id, _)| id.clone());
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
+    }
+
+    /// Fold a host's `HUNG`/`STALLED`/`ESCALATED`/`QUOTA`/`SPAWN-FAILED`/`NEVER_STARTED` tell
+    /// into the stall ladder or never-started state machine.
+    fn host_stall_notice(
+        &mut self,
+        actor_id: &str,
+        msg_id: &str,
+        d: &MsgSent,
+        re: Option<&str>,
+        ts: DateTime<Utc>,
+    ) {
+        if d.kind == "SPAWN-FAILED"
+            && !d.reference.starts_with("agent:")
+            && !(re.is_none() && d.text.contains("never reached working"))
+        {
+            return;
+        }
+        let Some(agent) = self.host_notice_agent(actor_id, &d.reference, re) else {
+            return;
+        };
+        let to = self.recipient(&d.to).unwrap_or(&d.to).to_string();
+        let session = re.map(str::to_string);
+        match d.kind.as_str() {
+            "HUNG" | "STALLED" => self.stall_move(
+                &agent,
+                crate::stall::LadderInput::Push {
+                    session,
+                    to,
+                    at: ts,
+                    msg_id: msg_id.to_string(),
+                },
+            ),
+            "ESCALATED" => self.stall_move(
+                &agent,
+                crate::stall::LadderInput::Escalate {
+                    session,
+                    to,
+                    at: ts,
+                    msg_id: msg_id.to_string(),
+                },
+            ),
+            "QUOTA" => self.never_started_move(
+                &agent,
+                None,
+                crate::stall::NeverStartedInput::QuotaTold {
+                    session,
+                    notice: crate::stall::Notice {
+                        to,
+                        at: ts,
+                        msg_id: msg_id.to_string(),
+                    },
+                },
+            ),
+            "SPAWN-FAILED" => self.never_started_move(
+                &agent,
+                None,
+                crate::stall::NeverStartedInput::RequesterTold {
+                    session,
+                    notice: crate::stall::Notice {
+                        to,
+                        at: ts,
+                        msg_id: msg_id.to_string(),
+                    },
+                },
+            ),
+            "NEVER_STARTED" => self.never_started_move(
+                &agent,
+                None,
+                crate::stall::NeverStartedInput::LeadTold {
+                    session,
+                    notice: crate::stall::Notice {
+                        to,
+                        at: ts,
+                        msg_id: msg_id.to_string(),
+                    },
+                },
+            ),
+            _ => {}
+        }
+    }
+
+    /// Record the recipient host's first `msg.delivered` against the standing stall push or
+    /// escalation that matches `msg_id`.
+    fn stall_delivered(&mut self, msg_id: &str, to: &str, at: DateTime<Utc>) {
+        let Some(agent) = self
+            .stalls
+            .iter()
+            .find_map(|(id, l)| (l.current_msg_id() == Some(msg_id)).then(|| id.clone()))
+        else {
+            return;
+        };
+        self.stall_move(
+            &agent,
+            crate::stall::LadderInput::Delivered {
+                msg_id: msg_id.to_string(),
+                to: to.to_string(),
+                at,
+            },
+        );
+    }
+
     fn serve_old_shape(&mut self, agent: &str) {
         let stop = self.episodes.get(agent);
         match stop.filter(|s| s.recorded) {
@@ -4840,6 +5070,10 @@ impl State {
         ts: DateTime<Utc>,
     ) {
         let was = self.agents.get(agent).map(|a| a.state);
+        let was_started = self
+            .agents
+            .get(agent)
+            .is_some_and(|a| a.worked.is_some() || a.state == AgentState::Working);
         let run = Move::Run {
             session,
             state,
@@ -4851,9 +5085,20 @@ impl State {
         if state == AgentState::Working {
             clear_asks(&mut self.waiting, &mut self.idle, agent);
             self.episode_move(agent, EpisodeInput::Working);
+            let cur_session = self.agents.get(agent).map(|a| a.session.clone());
+            self.never_started_move(
+                agent,
+                Some(was_started),
+                crate::stall::NeverStartedInput::Worked {
+                    session: cur_session,
+                },
+            );
         }
         if was != Some(state) {
             reset_ring(&mut self.idle, agent);
+            if !self.deaf_flip(agent) {
+                self.stall_move(agent, crate::stall::LadderInput::Reset { at: ts });
+            }
         }
     }
 
@@ -4940,10 +5185,40 @@ impl State {
                     self.waiting.remove(&d.agent);
                 }
                 let life = self.agents.get(&d.agent).map(|a| &a.life);
-                if old.as_ref().is_none_or(|a| Some(&a.life) != life) {
+                let new_incarnation = old.as_ref().is_none_or(|a| Some(&a.life) != life);
+                if new_incarnation {
                     self.idle.remove(&d.agent);
-                } else if old.as_ref().is_some_and(|a| a.state != d.state) {
-                    reset_ring(&mut self.idle, &d.agent);
+                    self.stall_move(&d.agent, crate::stall::LadderInput::Gone);
+                    self.never_started_move(
+                        &d.agent,
+                        None,
+                        crate::stall::NeverStartedInput::Up {
+                            session: e.id.clone(),
+                            working: d.state == AgentState::Working,
+                        },
+                    );
+                } else {
+                    if old.as_ref().is_some_and(|a| a.state != d.state) {
+                        reset_ring(&mut self.idle, &d.agent);
+                    }
+                    self.stall_move(
+                        &d.agent,
+                        crate::stall::LadderInput::ReUp {
+                            session: e.id.clone(),
+                        },
+                    );
+                    if old.as_ref().is_some_and(|a| a.state != d.state) && !self.deaf_flip(&d.agent)
+                    {
+                        self.stall_move(&d.agent, crate::stall::LadderInput::Reset { at: ts });
+                    }
+                    self.never_started_move(
+                        &d.agent,
+                        None,
+                        crate::stall::NeverStartedInput::ReUp {
+                            session: e.id.clone(),
+                            working: d.state == AgentState::Working,
+                        },
+                    );
                 }
                 // Another pane or program: the previous one's stopped episode ends with it
                 // (#455). A host restart re-ups the same program in the same pane, whose
@@ -5184,6 +5459,8 @@ impl State {
                 self.first_cwd.remove(&d.agent);
                 self.job_sessions.retain(|_, j| j.agent != d.agent);
                 self.episode_move(&d.agent, EpisodeInput::Gone);
+                self.stall_move(&d.agent, crate::stall::LadderInput::Gone);
+                self.never_started_move(&d.agent, None, crate::stall::NeverStartedInput::Gone);
                 self.release_tasks_of_gone(&d.agent);
                 let left = crate::doctor::workers(self);
                 for (key, ids) in worked {
@@ -5273,16 +5550,35 @@ impl State {
                     .map(|a| a.session.clone())
                     .unwrap_or_default();
                 match &d.cause {
-                    Some(cause) => self.episode_move(
-                        &d.agent,
-                        EpisodeInput::Stuck {
-                            cause: EpisodeCause::of(*cause, d.until),
-                            detail: d.detail.clone(),
-                            session,
-                            at: ts,
-                        },
-                    ),
-                    None => self.episode_move(&d.agent, EpisodeInput::Unstuck { at: ts }),
+                    Some(cause) => {
+                        self.episode_move(
+                            &d.agent,
+                            EpisodeInput::Stuck {
+                                cause: EpisodeCause::of(*cause, d.until),
+                                detail: d.detail.clone(),
+                                session: session.clone(),
+                                at: ts,
+                            },
+                        );
+                        self.stall_move(
+                            &d.agent,
+                            crate::stall::LadderInput::Classify {
+                                session,
+                                cause: *cause,
+                                at: ts,
+                            },
+                        );
+                    }
+                    None => {
+                        self.episode_move(&d.agent, EpisodeInput::Unstuck { at: ts });
+                        self.stall_move(
+                            &d.agent,
+                            crate::stall::LadderInput::Clear {
+                                session: d.session.clone(),
+                                at: ts,
+                            },
+                        );
+                    }
                 }
             }
             Known::AgentQuota(d) => {
@@ -5577,6 +5873,19 @@ impl State {
                     ActorKind::Host if ["IDLE", "HELD", "UNMANAGED"].contains(&d.kind.as_str()) => {
                         self.host_ring(d, e.re.as_deref(), ts);
                     }
+                    ActorKind::Host
+                        if [
+                            "HUNG",
+                            "STALLED",
+                            "ESCALATED",
+                            "QUOTA",
+                            "SPAWN-FAILED",
+                            "NEVER_STARTED",
+                        ]
+                        .contains(&d.kind.as_str()) =>
+                    {
+                        self.host_stall_notice(&e.actor.id, &e.id, d, e.re.as_deref(), ts);
+                    }
                     _ => {}
                 }
                 // A host's coordinator digest moves every tell it names into `digested`: the
@@ -5684,6 +5993,12 @@ impl State {
                         for a in self.answers.values_mut().filter(|a| &a.msg == re) {
                             a.acked.get_or_insert(ts);
                         }
+                        if d.attempts != Some(0) {
+                            self.stall_delivered(re, &d.to, ts);
+                            for batched in self.batched(re) {
+                                self.stall_delivered(&batched, &d.to, ts);
+                            }
+                        }
                     }
                 }
             }
@@ -5698,9 +6013,22 @@ impl State {
                         by: &e.actor.id,
                         at: ts,
                     };
-                    if self.move_mail(re, read) && digest {
-                        for id in self.batched(re) {
-                            self.move_mail(&id, read);
+                    if self.move_mail(re, read) {
+                        if digest {
+                            for id in self.batched(re) {
+                                self.move_mail(&id, read);
+                            }
+                        }
+                        if self
+                            .agents
+                            .get(&e.actor.id)
+                            .is_some_and(|a| a.state == AgentState::Working)
+                            && !self.deaf_flip(&e.actor.id)
+                        {
+                            self.stall_move(
+                                &e.actor.id,
+                                crate::stall::LadderInput::Reset { at: ts },
+                            );
                         }
                     }
                 }
@@ -19202,5 +19530,1013 @@ mod tests {
         assert!(
             matches!(&s.spawns[first].handoff, Handoff::Replaced { by, .. } if by == "agent:h/s/a-2")
         );
+    }
+
+    #[test]
+    fn stall_ladder_folds_classified_pushed_delivered_escalated_and_resets() {
+        use crate::stall::Ladder;
+
+        let t0: DateTime<Utc> = "2026-12-01T10:00:00Z".parse().unwrap();
+        let at = |m: i64| t0 + chrono::Duration::minutes(m);
+        let host_ev = |host: &str, m: i64, re: Option<&str>, body: Known| {
+            let mut env = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: format!("host:{host}"),
+                },
+                "p",
+                body,
+            );
+            if let Some(r) = re {
+                env = env.re(r);
+            }
+            let mut e = env.into_event();
+            e.ts = at(m);
+            e
+        };
+        let a = "agent:h/s/a";
+        let l1 = "agent:h/s/l1";
+        let l2 = "agent:h/s/l2";
+        let root = "agent:h/s/root";
+
+        let mut s = State::default();
+        let up1 = host_ev(
+            "h",
+            0,
+            None,
+            Known::AgentUp(AgentUp {
+                agent: a.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                pane: Some("w:1".into()),
+                state: AgentState::Idle,
+            }),
+        );
+        let s1 = up1.id.clone();
+        s.apply(&up1);
+        for id in [l1, l2, root] {
+            s.apply(&host_ev(
+                "h",
+                0,
+                None,
+                Known::AgentUp(AgentUp {
+                    agent: id.into(),
+                    host: "h".into(),
+                    kind: Some("claude".into()),
+                    pane: Some(format!("w:{id}")),
+                    state: AgentState::Idle,
+                }),
+            ));
+        }
+        assert!(s.stalls.is_empty());
+
+        // Classify -> Classified
+        s.apply(&host_ev(
+            "h",
+            10,
+            None,
+            Known::AgentStuck(AgentStuck {
+                agent: a.into(),
+                cause: Some(StuckCause::Waiting),
+                detail: "idle".into(),
+                until: None,
+                session: Some(s1.clone()),
+            }),
+        ));
+        assert!(matches!(
+            s.stalls.get(a),
+            Some(Ladder::Classified {
+                session,
+                cause: StuckCause::Waiting,
+                ..
+            }) if session == &s1
+        ));
+
+        // Push -> Pushed
+        let push1 = host_ev(
+            "h",
+            20,
+            Some(&s1),
+            Known::MsgSent(MsgSent {
+                to: l1.into(),
+                kind: "STALLED".into(),
+                reference: a.into(),
+                text: "idle for 20m".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        s.apply(&push1);
+        assert!(matches!(
+            s.stalls.get(a),
+            Some(Ladder::Pushed {
+                to,
+                msg_id,
+                delivered: None,
+                ..
+            }) if to == l1 && msg_id == &push1.id
+        ));
+
+        // Duplicate push is refused.
+        let push_dup = host_ev(
+            "h",
+            21,
+            Some(&s1),
+            Known::MsgSent(MsgSent {
+                to: l1.into(),
+                kind: "STALLED".into(),
+                reference: a.into(),
+                text: "dup".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        s.apply(&push_dup);
+        assert_eq!(
+            s.stalls[a].current_msg_id(),
+            Some(push1.id.as_str()),
+            "second push in one episode is refused"
+        );
+
+        // Delivery records first delivered timestamp; second delivery (re-ring) keeps the first.
+        s.apply(&host_ev(
+            "h",
+            22,
+            Some(&push1.id),
+            Known::MsgDelivered(MsgDelivered {
+                to: l1.into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+                session: None,
+            }),
+        ));
+        assert_eq!(s.stalls[a].current_delivery(), Some((l1, at(22))));
+        s.apply(&host_ev(
+            "h",
+            25,
+            Some(&push1.id),
+            Known::MsgDelivered(MsgDelivered {
+                to: l1.into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: Some(2),
+                ack: true,
+                session: None,
+            }),
+        ));
+        assert_eq!(s.stalls[a].current_delivery(), Some((l1, at(22))));
+
+        // Escalating back to l1 (already told) is refused.
+        s.apply(&host_ev(
+            "h",
+            37,
+            Some(&s1),
+            Known::MsgSent(MsgSent {
+                to: l1.into(),
+                kind: "ESCALATED".into(),
+                reference: a.into(),
+                text: "esc".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        assert!(matches!(s.stalls.get(a), Some(Ladder::Pushed { .. })));
+
+        // Escalate to l2 -> Escalated
+        let esc1 = host_ev(
+            "h",
+            38,
+            Some(&s1),
+            Known::MsgSent(MsgSent {
+                to: l2.into(),
+                kind: "ESCALATED".into(),
+                reference: a.into(),
+                text: "esc to l2".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        s.apply(&esc1);
+        assert!(matches!(
+            s.stalls.get(a),
+            Some(Ladder::Escalated {
+                to,
+                msg_id,
+                delivered: None,
+                ..
+            }) if to == l2 && msg_id == &esc1.id
+        ));
+        assert!(s.stalls[a].already_told(l1));
+        assert!(s.stalls[a].already_told(l2));
+
+        // Late delivery for push1 does NOT mark esc1 delivered.
+        s.apply(&host_ev(
+            "h",
+            39,
+            Some(&push1.id),
+            Known::MsgDelivered(MsgDelivered {
+                to: l1.into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: Some(3),
+                ack: true,
+                session: None,
+            }),
+        ));
+        assert_eq!(s.stalls[a].current_delivery(), None);
+
+        // Delivery for esc1 succeeds.
+        s.apply(&host_ev(
+            "h",
+            40,
+            Some(&esc1.id),
+            Known::MsgDelivered(MsgDelivered {
+                to: l2.into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+                session: None,
+            }),
+        ));
+        assert_eq!(s.stalls[a].current_delivery(), Some((l2, at(40))));
+
+        // Escalate to root -> Escalated; escalating back to l1 or l2 is refused.
+        let esc2 = host_ev(
+            "h",
+            56,
+            Some(&s1),
+            Known::MsgSent(MsgSent {
+                to: root.into(),
+                kind: "ESCALATED".into(),
+                reference: a.into(),
+                text: "esc to root".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        s.apply(&esc2);
+        assert_eq!(s.stalls[a].current_msg_id(), Some(esc2.id.as_str()));
+        for prev in [l1, l2, root] {
+            s.apply(&host_ev(
+                "h",
+                57,
+                Some(&s1),
+                Known::MsgSent(MsgSent {
+                    to: prev.into(),
+                    kind: "ESCALATED".into(),
+                    reference: a.into(),
+                    text: "dup".into(),
+                    closes: Vec::new(),
+                    group: None,
+                }),
+            ));
+        }
+        assert_eq!(s.stalls[a].current_msg_id(), Some(esc2.id.as_str()));
+
+        // Re-up (host restart, same pane/program/state): keeps Escalated and updates session.
+        let reup = host_ev(
+            "h",
+            58,
+            None,
+            Known::AgentUp(AgentUp {
+                agent: a.into(),
+                host: "h".into(),
+                kind: Some("claude".into()),
+                pane: Some("w:1".into()),
+                state: AgentState::Idle,
+            }),
+        );
+        let s2 = reup.id.clone();
+        s.apply(&reup);
+        assert!(matches!(
+            s.stalls.get(a),
+            Some(Ladder::Escalated { session, to, .. }) if session == &s2 && to == root
+        ));
+
+        // Agent works -> resets ladder to floored None (not active).
+        s.apply(&host_ev(
+            "h",
+            60,
+            None,
+            Known::AgentState(AgentStateChanged {
+                agent: a.into(),
+                state: AgentState::Working,
+                session: Some(s2.clone()),
+            }),
+        ));
+        assert!(matches!(
+            s.stalls.get(a),
+            Some(Ladder::None { floor: Some(_), .. })
+        ));
+        assert!(!s.stalls[a].is_active());
+
+        // New episode in s2: a late push from s1 is refused, and a stale-ts push in s2 is refused.
+        s.apply(&host_ev(
+            "h",
+            65,
+            None,
+            Known::AgentState(AgentStateChanged {
+                agent: a.into(),
+                state: AgentState::Idle,
+                session: Some(s2.clone()),
+            }),
+        ));
+        s.apply(&host_ev(
+            "h",
+            70,
+            None,
+            Known::AgentStuck(AgentStuck {
+                agent: a.into(),
+                cause: Some(StuckCause::Waiting),
+                detail: "idle".into(),
+                until: None,
+                session: Some(s2.clone()),
+            }),
+        ));
+        s.apply(&host_ev(
+            "h",
+            75,
+            Some(&s1),
+            Known::MsgSent(MsgSent {
+                to: l1.into(),
+                kind: "STALLED".into(),
+                reference: a.into(),
+                text: "late".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        assert!(matches!(s.stalls.get(a), Some(Ladder::Classified { .. })));
+        s.apply(&host_ev(
+            "h",
+            68,
+            Some(&s2),
+            Known::MsgSent(MsgSent {
+                to: l1.into(),
+                kind: "STALLED".into(),
+                reference: a.into(),
+                text: "stale same-session push".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        assert!(matches!(s.stalls.get(a), Some(Ladder::Classified { .. })));
+
+        // agent.stuck clear -> None (floored at 80); a late AgentStuck at 78 cannot resurrect it.
+        s.apply(&host_ev(
+            "h",
+            80,
+            None,
+            Known::AgentStuck(AgentStuck {
+                agent: a.into(),
+                cause: None,
+                detail: "back".into(),
+                until: None,
+                session: Some(s2.clone()),
+            }),
+        ));
+        assert!(!s.stalls.get(a).is_some_and(Ladder::is_active));
+        s.apply(&host_ev(
+            "h",
+            78,
+            None,
+            Known::AgentStuck(AgentStuck {
+                agent: a.into(),
+                cause: Some(StuckCause::Waiting),
+                detail: "late".into(),
+                until: None,
+                session: Some(s2.clone()),
+            }),
+        ));
+        assert!(
+            !s.stalls.get(a).is_some_and(Ladder::is_active),
+            "late AgentStuck cannot resurrect a cleared episode"
+        );
+        // TELL-DIGEST delivery marks a batched STALLED push delivered too.
+        s.apply(&host_ev(
+            "h",
+            85,
+            None,
+            Known::AgentStuck(AgentStuck {
+                agent: a.into(),
+                cause: Some(StuckCause::Waiting),
+                detail: "idle again".into(),
+                until: None,
+                session: Some(s2.clone()),
+            }),
+        ));
+        let push_dig = host_ev(
+            "h",
+            90,
+            Some(&s2),
+            Known::MsgSent(MsgSent {
+                to: root.into(),
+                kind: "STALLED".into(),
+                reference: a.into(),
+                text: "idle".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        s.apply(&push_dig);
+        let digest = host_ev(
+            "h",
+            91,
+            None,
+            Known::MsgSent(MsgSent {
+                to: root.into(),
+                kind: TELL_DIGEST.into(),
+                reference: "digest".into(),
+                text: "batched".into(),
+                closes: vec![push_dig.id.clone()],
+                group: None,
+            }),
+        );
+        s.apply(&digest);
+        s.apply(&host_ev(
+            "h",
+            92,
+            Some(&digest.id),
+            Known::MsgDelivered(MsgDelivered {
+                to: root.into(),
+                observed: AgentState::Working,
+                rung: None,
+                attempts: Some(1),
+                ack: true,
+                session: None,
+            }),
+        ));
+        assert_eq!(s.stalls[a].current_delivery(), Some((root, at(92))));
+        // Down drops the ladder row completely.
+        s.apply(&host_ev(
+            "h",
+            95,
+            None,
+            Known::AgentDown(AgentDown {
+                agent: a.into(),
+                reason: Some("closed".into()),
+                session: Some(s2),
+            }),
+        ));
+        assert!(!s.stalls.contains_key(a));
+    }
+
+    #[test]
+    fn stall_ladder_does_not_collide_across_hosts_with_same_short_name() {
+        use crate::stall::Ladder;
+
+        let t0: DateTime<Utc> = "2026-12-01T10:00:00Z".parse().unwrap();
+        let at = |m: i64| t0 + chrono::Duration::minutes(m);
+        let host_ev = |host: &str, m: i64, re: Option<&str>, body: Known| {
+            let mut env = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: format!("host:{host}"),
+                },
+                "p",
+                body,
+            );
+            if let Some(r) = re {
+                env = env.re(r);
+            }
+            let mut e = env.into_event();
+            e.ts = at(m);
+            e
+        };
+        let a1 = "agent:h1/s/a";
+        let a2 = "agent:h2/s/a";
+        let lead = "agent:h1/s/lead";
+
+        let mut s = State::default();
+        let up1 = host_ev(
+            "h1",
+            0,
+            None,
+            Known::AgentUp(AgentUp {
+                agent: a1.into(),
+                host: "h1".into(),
+                kind: Some("claude".into()),
+                pane: Some("w:1".into()),
+                state: AgentState::Idle,
+            }),
+        );
+        let up2 = host_ev(
+            "h2",
+            0,
+            None,
+            Known::AgentUp(AgentUp {
+                agent: a2.into(),
+                host: "h2".into(),
+                kind: Some("claude".into()),
+                pane: Some("w:1".into()),
+                state: AgentState::Idle,
+            }),
+        );
+        s.apply(&up1);
+        s.apply(&up2);
+        for (h, a, ses) in [("h1", a1, &up1.id), ("h2", a2, &up2.id)] {
+            s.apply(&host_ev(
+                h,
+                10,
+                None,
+                Known::AgentStuck(AgentStuck {
+                    agent: a.into(),
+                    cause: Some(StuckCause::Waiting),
+                    detail: "idle".into(),
+                    until: None,
+                    session: Some(ses.clone()),
+                }),
+            ));
+        }
+
+        // h1 pushes STALLED for its `a` -> only h1's agent moves to Pushed; h2's stays Classified.
+        s.apply(&host_ev(
+            "h1",
+            20,
+            Some(&up1.id),
+            Known::MsgSent(MsgSent {
+                to: lead.into(),
+                kind: "STALLED".into(),
+                reference: a1.into(),
+                text: "idle".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        assert!(matches!(s.stalls.get(a1), Some(Ladder::Pushed { .. })));
+        assert!(matches!(s.stalls.get(a2), Some(Ladder::Classified { .. })));
+
+        // Even a legacy short-name push from h1 never touches h2's agent.
+        s.apply(&host_ev(
+            "h1",
+            21,
+            None,
+            Known::MsgSent(MsgSent {
+                to: lead.into(),
+                kind: "STALLED".into(),
+                reference: "a".into(),
+                text: "legacy".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        assert!(matches!(s.stalls.get(a2), Some(Ladder::Classified { .. })));
+    }
+
+    #[test]
+    fn stall_ladder_survives_hung_heartbeat_and_deaf_flip() {
+        use crate::stall::Ladder;
+
+        let t0: DateTime<Utc> = "2026-12-01T10:00:00Z".parse().unwrap();
+        let at = |m: i64| t0 + chrono::Duration::minutes(m);
+        let host_ev = |m: i64, re: Option<&str>, body: Known| {
+            let mut env = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                body,
+            );
+            if let Some(r) = re {
+                env = env.re(r);
+            }
+            let mut e = env.into_event();
+            e.ts = at(m);
+            e
+        };
+        let a = "agent:h/s/a";
+        let lead = "agent:h/s/lead";
+
+        let mut s = State::default();
+        let up = host_ev(
+            0,
+            None,
+            Known::AgentUp(AgentUp {
+                agent: a.into(),
+                host: "h".into(),
+                kind: Some("codex".into()),
+                pane: Some("w:1".into()),
+                state: AgentState::Working,
+            }),
+        );
+        let ses = up.id.clone();
+        s.apply(&up);
+
+        // HUNG while Working: agent.seen Working heartbeat must NOT reset Pushed.
+        s.apply(&host_ev(
+            30,
+            None,
+            Known::AgentStuck(AgentStuck {
+                agent: a.into(),
+                cause: Some(StuckCause::Unknown),
+                detail: "hung".into(),
+                until: None,
+                session: Some(ses.clone()),
+            }),
+        ));
+        s.apply(&host_ev(
+            31,
+            Some(&ses),
+            Known::MsgSent(MsgSent {
+                to: lead.into(),
+                kind: "HUNG".into(),
+                reference: a.into(),
+                text: "hung".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        s.apply(&host_ev(
+            32,
+            None,
+            Known::AgentSeen(AgentSeen {
+                agent: a.into(),
+                session: ses.clone(),
+                state: AgentState::Working,
+            }),
+        ));
+        assert!(
+            matches!(s.stalls.get(a), Some(Ladder::Pushed { .. })),
+            "Working heartbeat keeps HUNG ladder intact"
+        );
+
+        // Leaving Working (turning Done) resets the HUNG ladder to inactive None.
+        s.apply(&host_ev(
+            35,
+            None,
+            Known::AgentState(AgentStateChanged {
+                agent: a.into(),
+                state: AgentState::Done,
+                session: Some(ses.clone()),
+            }),
+        ));
+        assert!(!s.stalls.get(a).is_some_and(Ladder::is_active));
+
+        // Deaf codex flip (#348): unread tell rung >= 2 times survives Done -> Working -> Done.
+        let mut ask = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: lead.into(),
+            },
+            "p",
+            Known::MsgSent(MsgSent {
+                to: a.into(),
+                kind: "ASK".into(),
+                reference: "1".into(),
+                text: "status?".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        )
+        .into_event();
+        ask.ts = at(40);
+        s.apply(&ask);
+        for (m, n) in [(41, 1), (45, 2)] {
+            s.apply(&host_ev(
+                m,
+                Some(&ask.id),
+                Known::MsgDelivered(MsgDelivered {
+                    to: a.into(),
+                    observed: AgentState::Working,
+                    rung: None,
+                    attempts: Some(n),
+                    ack: true,
+                    session: Some(ses.clone()),
+                }),
+            ));
+        }
+        s.apply(&host_ev(
+            55,
+            None,
+            Known::AgentStuck(AgentStuck {
+                agent: a.into(),
+                cause: Some(StuckCause::Waiting),
+                detail: "deaf".into(),
+                until: None,
+                session: Some(ses.clone()),
+            }),
+        ));
+        s.apply(&host_ev(
+            56,
+            Some(&ses),
+            Known::MsgSent(MsgSent {
+                to: lead.into(),
+                kind: "STALLED".into(),
+                reference: a.into(),
+                text: "deaf".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        // Ring flips codex Done -> Working -> Done.
+        s.apply(&host_ev(
+            57,
+            None,
+            Known::AgentState(AgentStateChanged {
+                agent: a.into(),
+                state: AgentState::Working,
+                session: Some(ses.clone()),
+            }),
+        ));
+        assert!(
+            matches!(s.stalls.get(a), Some(Ladder::Pushed { .. })),
+            "deaf Working blip preserves Pushed"
+        );
+        s.apply(&host_ev(
+            58,
+            None,
+            Known::AgentState(AgentStateChanged {
+                agent: a.into(),
+                state: AgentState::Done,
+                session: Some(ses.clone()),
+            }),
+        ));
+        assert!(
+            matches!(s.stalls.get(a), Some(Ladder::Pushed { .. })),
+            "deaf Working->Done preserves Pushed"
+        );
+
+        // Agent finally reads the tell and works -> ladder resets.
+        let mut read = Envelope::new(
+            Actor {
+                kind: ActorKind::Agent,
+                id: a.into(),
+            },
+            "p",
+            Known::MsgRead(MsgRead {}),
+        )
+        .re(&ask.id)
+        .into_event();
+        read.ts = at(59);
+        s.apply(&read);
+        s.apply(&host_ev(
+            60,
+            None,
+            Known::AgentState(AgentStateChanged {
+                agent: a.into(),
+                state: AgentState::Working,
+                session: Some(ses),
+            }),
+        ));
+        assert!(!s.stalls.get(a).is_some_and(Ladder::is_active));
+    }
+
+    #[test]
+    fn never_started_folds_notices_and_started_and_refuses_late_events() {
+        use crate::stall::NeverStarted;
+
+        let t0: DateTime<Utc> = "2026-12-01T10:00:00Z".parse().unwrap();
+        let at = |m: i64| t0 + chrono::Duration::minutes(m);
+        let host_ev = |m: i64, re: Option<&str>, body: Known| {
+            let mut env = Envelope::new(
+                Actor {
+                    kind: ActorKind::Host,
+                    id: "host:h".into(),
+                },
+                "p",
+                body,
+            );
+            if let Some(r) = re {
+                env = env.re(r);
+            }
+            let mut e = env.into_event();
+            e.ts = at(m);
+            e
+        };
+        let a = "agent:h/s/a";
+        let req = "agent:h/s/req";
+        let lead = "agent:h/s/lead";
+
+        let mut s = State::default();
+        let up1 = host_ev(
+            0,
+            None,
+            Known::AgentUp(AgentUp {
+                agent: a.into(),
+                host: "h".into(),
+                kind: Some("devin".into()),
+                pane: Some("w:1".into()),
+                state: AgentState::Idle,
+            }),
+        );
+        let s1 = up1.id.clone();
+        s.apply(&up1);
+        assert!(matches!(
+            s.never_started.get(a),
+            Some(NeverStarted::Waiting { session }) if session == &s1
+        ));
+
+        // A spawn-reject SPAWN-FAILED (short name, error text) must NOT mark an up agent told.
+        s.apply(&host_ev(
+            1,
+            None,
+            Known::MsgSent(MsgSent {
+                to: req.into(),
+                kind: "SPAWN-FAILED".into(),
+                reference: "a".into(),
+                text: "agent already up".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        assert!(matches!(
+            s.never_started.get(a),
+            Some(NeverStarted::Waiting { .. })
+        ));
+
+        // QUOTA -> QuotaTold; duplicate refused (first msg_id stands).
+        let q1 = host_ev(
+            5,
+            Some(&s1),
+            Known::MsgSent(MsgSent {
+                to: lead.into(),
+                kind: "QUOTA".into(),
+                reference: a.into(),
+                text: "a is out of quota".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        s.apply(&q1);
+        let q2 = host_ev(
+            6,
+            Some(&s1),
+            Known::MsgSent(MsgSent {
+                to: lead.into(),
+                kind: "QUOTA".into(),
+                reference: a.into(),
+                text: "dup".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        );
+        s.apply(&q2);
+        assert!(matches!(
+            s.never_started.get(a),
+            Some(NeverStarted::QuotaTold { notice, .. }) if notice.msg_id == q1.id
+        ));
+
+        // SPAWN-FAILED (full id) -> RequesterTold; NEVER_STARTED -> Reported.
+        s.apply(&host_ev(
+            10,
+            Some(&s1),
+            Known::MsgSent(MsgSent {
+                to: req.into(),
+                kind: "SPAWN-FAILED".into(),
+                reference: a.into(),
+                text: "a never reached working".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        assert!(matches!(
+            s.never_started.get(a),
+            Some(NeverStarted::RequesterTold { .. })
+        ));
+        s.apply(&host_ev(
+            11,
+            Some(&s1),
+            Known::MsgSent(MsgSent {
+                to: lead.into(),
+                kind: "NEVER_STARTED".into(),
+                reference: a.into(),
+                text: "a never reached working".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        assert!(matches!(
+            s.never_started.get(a),
+            Some(NeverStarted::Reported { .. })
+        ));
+
+        // Re-up (host restart, same pane/program, Idle): preserves Reported with new session.
+        let reup = host_ev(
+            12,
+            None,
+            Known::AgentUp(AgentUp {
+                agent: a.into(),
+                host: "h".into(),
+                kind: Some("devin".into()),
+                pane: Some("w:1".into()),
+                state: AgentState::Idle,
+            }),
+        );
+        let s2 = reup.id.clone();
+        s.apply(&reup);
+        assert!(matches!(
+            s.never_started.get(a),
+            Some(NeverStarted::Reported { session, .. }) if session == &s2
+        ));
+
+        // Reaching Working moves to terminal Started; notices after Started are refused.
+        s.apply(&host_ev(
+            15,
+            None,
+            Known::AgentState(AgentStateChanged {
+                agent: a.into(),
+                state: AgentState::Working,
+                session: Some(s2.clone()),
+            }),
+        ));
+        assert!(matches!(
+            s.never_started.get(a),
+            Some(NeverStarted::Started { session }) if session == &s2
+        ));
+        s.apply(&host_ev(
+            16,
+            Some(&s2),
+            Known::MsgSent(MsgSent {
+                to: lead.into(),
+                kind: "NEVER_STARTED".into(),
+                reference: a.into(),
+                text: "late".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        assert!(matches!(
+            s.never_started.get(a),
+            Some(NeverStarted::Started { .. })
+        ));
+
+        // Down drops the row; new incarnation starts Waiting and refuses notices of old session s1.
+        s.apply(&host_ev(
+            20,
+            None,
+            Known::AgentDown(AgentDown {
+                agent: a.into(),
+                reason: Some("closed".into()),
+                session: Some(s2),
+            }),
+        ));
+        assert!(!s.never_started.contains_key(a));
+        let up3 = host_ev(
+            25,
+            None,
+            Known::AgentUp(AgentUp {
+                agent: a.into(),
+                host: "h".into(),
+                kind: Some("devin".into()),
+                pane: Some("w:2".into()),
+                state: AgentState::Idle,
+            }),
+        );
+        let s3 = up3.id.clone();
+        s.apply(&up3);
+        s.apply(&host_ev(
+            26,
+            Some(&s1),
+            Known::MsgSent(MsgSent {
+                to: req.into(),
+                kind: "SPAWN-FAILED".into(),
+                reference: a.into(),
+                text: "late".into(),
+                closes: Vec::new(),
+                group: None,
+            }),
+        ));
+        assert!(matches!(
+            s.never_started.get(a),
+            Some(NeverStarted::Waiting { session }) if session == &s3
+        ));
+        // Replacing pane without an intervening agent.down still starts fresh Waiting.
+        let up4 = host_ev(
+            30,
+            None,
+            Known::AgentUp(AgentUp {
+                agent: a.into(),
+                host: "h".into(),
+                kind: Some("devin".into()),
+                pane: Some("w:3".into()),
+                state: AgentState::Idle,
+            }),
+        );
+        let s4 = up4.id.clone();
+        s.apply(&up4);
+        assert!(matches!(
+            s.never_started.get(a),
+            Some(NeverStarted::Waiting { session }) if session == &s4
+        ));
+        // Pre-upgrade `/state` snapshot (agent up, `never_started` empty) receiving `Working`
+        // persists `NeverStarted::Started`.
+        s.never_started.clear();
+        s.apply(&host_ev(
+            35,
+            None,
+            Known::AgentState(AgentStateChanged {
+                agent: a.into(),
+                state: AgentState::Working,
+                session: Some(s4.clone()),
+            }),
+        ));
+        assert!(matches!(
+            s.never_started.get(a),
+            Some(NeverStarted::Started { session }) if session == &s4
+        ));
     }
 }

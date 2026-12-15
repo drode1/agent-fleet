@@ -34,6 +34,7 @@ mod setup;
 mod signal;
 mod slow;
 mod spawn;
+mod stall;
 mod state;
 mod stats;
 mod store;

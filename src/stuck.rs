@@ -3,7 +3,7 @@
 //! and `step` picks the single action a cause gets per episode — a `continue`, a key, a
 //! handoff or a word to the lead — logged as events.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Datelike, Duration, Utc};
@@ -1276,10 +1276,9 @@ fn tell_or_fail(
 
 // ---------- the host side ----------
 
-/// The pushes (`HUNG`/`STALLED`) already reported and each agent's episode state.
+/// Each agent's per-episode stuck-act state.
 #[derive(Default)]
 pub struct Seen {
-    pub reported: HashSet<String>,
     pub episodes: HashMap<String, Episode>,
 }
 
@@ -1759,13 +1758,18 @@ pub async fn check(
     {
         cause.until = prev.cause.until().or(cause.until);
     }
-    // A signal-written stop still owes the host's classified record (`recorded` unset):
-    // it publishes once — the fold then sets `recorded` — not every pass.
+    // A signal-written stop still owes the host's classified record (`recorded` unset), and a
+    // reset stall ladder (`!stalls[id].is_active()`) needs `agent.stuck` republished so the
+    // push/escalation ladder re-enters `Classified`.
     if s.episodes.get(id).is_none_or(|w| {
         !w.recorded
             || w.cause.kind() != cause.kind
             || minute(w.cause.until()) != minute(cause.until)
-    }) {
+    }) || !s
+        .stalls
+        .get(id)
+        .is_some_and(crate::stall::Ladder::is_active)
+    {
         host.publish(host.presence(Known::AgentStuck(AgentStuck {
             agent: id.to_string(),
             cause: Some(cause.kind),
@@ -1935,23 +1939,35 @@ async fn run(
         }
         Act::Tell { to, kind, text } => {
             // The log is the dedupe across restarts: one tell of this kind per episode.
+            // Match full agent id, or a legacy short-name tell from this host (no `re`), so
+            // same-short-name agents on two hosts never suppress each other and `handoffs()`'s
+            // full-id `QUOTA` tell is recognized here too.
+            let host_actor_id = host.actor().id;
             if events.iter().any(|e| {
                 e.ts > a.since
                     && matches!(&e.body,
                         Body::Known(Known::MsgSent(m))
-                            if m.kind == *kind && m.reference == name && m.to == *to)
+                            if m.kind == *kind
+                                && m.to == *to
+                                && (m.reference == id
+                                    || (m.reference == name
+                                        && e.actor.id == host_actor_id
+                                        && e.re.is_none())))
             }) {
                 return true;
             }
-            host.publish(host.presence(Known::MsgSent(MsgSent {
+            let mut env = host.presence(Known::MsgSent(MsgSent {
                 to: to.clone(),
                 kind: kind.clone(),
-                reference: name.to_string(),
+                reference: id.to_string(),
                 text: text.clone(),
                 closes: Vec::new(),
                 group: None,
-            })))
-            .await
+            }));
+            if let Some(session) = s.session_of(id) {
+                env = env.re(session);
+            }
+            host.publish(env).await
         }
         Act::Handoff { to, extra } => {
             let Some((old_spawn, sp)) = s.spawn_entry_of(id) else {
