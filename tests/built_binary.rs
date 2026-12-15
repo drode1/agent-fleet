@@ -185,7 +185,7 @@ fn hub_check_reads_a_log_from_a_build_before_the_at_column_and_refuses_garbage()
 }
 
 #[test]
-fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_other_programs() {
+fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_unknown_programs() {
     let home = tempfile::tempdir().unwrap();
     let bin = home.path().join("bin");
     std::fs::create_dir(&bin).unwrap();
@@ -227,6 +227,51 @@ fn coordinator_claude_execs_claude_with_the_prompt_and_refuses_other_programs() 
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("not supported"));
     assert!(!go(&["coordinator", "--pane", "p1"]).status.success());
+}
+
+#[test]
+fn coordinator_omp_execs_with_the_layered_prompt_as_one_argument_and_no_claude_flags() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path();
+    write_script(&dir.join("omp"), "#!/bin/sh\nprintf '%s\\000' \"$@\"\n");
+    let go = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_agent-fleet"))
+            .args(args)
+            .env("HOME", dir)
+            .env("AGENT_FLEET_CONFIG_DIR", dir)
+            .env("PATH", dir)
+            .env_remove("AGENT_FLEET_INSTANCE")
+            .output()
+            .unwrap()
+    };
+    let init = go(&["init"]);
+    assert!(init.status.success(), "{init:?}");
+    let config = dir.join("fleet.toml");
+    let src = std::fs::read_to_string(&config).unwrap();
+    let fleet: toml::Table = toml::from_str(&src).unwrap();
+    assert_eq!(fleet["profiles"]["omp"]["kind"].as_str(), Some("omp"));
+    assert_eq!(fleet["profiles"].as_table().unwrap().len(), 1);
+    std::fs::write(&config, format!("{src}\n[coordinator]\nmodel = \"opus\"\n")).unwrap();
+    std::fs::write(dir.join("coordinator.md"), "First line\n`quoted` '$HOME'").unwrap();
+    let printed = go(&["coordinator"]);
+    assert!(printed.status.success(), "{printed:?}");
+    let prompt = String::from_utf8(printed.stdout).unwrap();
+    assert!(prompt.contains("Connected repositories"));
+    let out = go(&["coordinator", "omp"]);
+    assert!(out.status.success(), "{out:?}");
+    let argv = String::from_utf8(out.stdout).unwrap();
+    let mut args = argv.split_terminator('\0');
+    assert_eq!(args.next(), Some("--append-system-prompt"));
+    assert_eq!(args.next(), Some(prompt.as_str()));
+    let opening = args.next().unwrap();
+    assert!(opening.contains("agent-fleet role me root-coordinator"));
+    assert!(opening.contains("agent-fleet repo ls"));
+    assert_eq!(args.next(), None);
+    assert!(!dir.join("coordinator-prompt.md").exists());
+
+    let refused = go(&["coordinator", "omp", "--pane", "p1"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--pane is not supported"));
 }
 
 /// One HTTP exchange with the hub: (status line, body).

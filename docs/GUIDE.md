@@ -95,10 +95,14 @@ agent-fleet init
 (`~/.config/agent-fleet` on Linux, `instances/<name>` under it for an instance other than
 `default`; `AGENT_FLEET_CONFIG_DIR` overrides it). They are the rules
 `spawn` uses for every repository: the reference routing a production fleet settled on — devin,
-sonnet, haiku, codex, agy and opus profiles chained by fallback, a `label:<profile>` rule pinning
-each program, research and review routed to opus, and implementation to the least-loaded of the
-implementers — reduced to the programs found on `PATH` (a mention of a missing one resolves down
-the fallback chain), and a comment on every key. It never overwrites a file. It also
+sonnet, haiku, codex and agy chained by fallback, label rules pinning specific profiles, research
+and review routed to opus, and implementation to the least-loaded of the implementers — reduced
+to the programs found on `PATH` (a mention of a missing one resolves down the fallback chain).
+If `omp` (Oh My Pi) is on `PATH`, `init` adds a separate `omp` profile. It is the default only
+when no other supported program is found. Otherwise use `agent-fleet spawn owner/repo#123
+--profile omp`; installing OMP does not change the other profiles' routing or fallbacks. The
+target host's herdr must support `agent.start` with kind `omp` for that spawn to work.
+`init` never overwrites a file. It also
 lists your Claude and Codex skills that drive terminals (herdr, tmux, cmux): in a fleet, agents
 talk through `agent-fleet tell` and `spawn`, so check that those skills do not tell them to type
 into each other's panes. Edit the two files, then start the hub and the host as in the quick
@@ -407,12 +411,15 @@ with that prompt:
 
 ```sh
 agent-fleet coordinator claude              # in this terminal
+agent-fleet coordinator omp                 # Oh My Pi, in this terminal
 agent-fleet coordinator claude --pane <id>  # in a herdr pane at a shell prompt
 ```
 
 Its first message has it run `agent-fleet role me root-coordinator`. With no connected repository
-it still starts and tells you to `agent-fleet repo add`. Only `claude` takes a system prompt for now.
-The session is named `coordinator` (claude's `--name`), so `/resume` and the Claude app list it
+it still starts and tells you to `agent-fleet repo add`. OMP receives the prompt as text via
+`--append-system-prompt` and uses its own model settings. The prompt is visible in the process
+arguments, so keep secrets out of it. Only Claude supports `--pane` and `coordinator rotate`.
+Its session is named `coordinator` (claude's `--name`), so `/resume` and the Claude app list it
 by that name.
 
 To have the hub run it for you, spawn it: `agent-fleet spawn owner/repo --title coordinator
@@ -506,7 +513,7 @@ schedule to rebuild. An old session still in the pane an hour after `/exit` with
 reported at once (a `BLOCKED` tell to the standing leads; the rotation is still in flight, so no
 `rotate.failed`), and the swap waits up to 24 h more: when that session leaves, the new one
 starts, as rotate exists to make sure a coordinator runs. `[coordinator] model` in the machine's
-fleet.toml is the model every coordinator session starts on (`--model`, by hand or by a rotation);
+fleet.toml is the model every Claude coordinator starts on (`--model`, by hand or by a rotation);
 unset, claude's own default, which the operator's settings may point elsewhere. The role and the
 unread tells belong to the name, so both carry over; the swap's progress goes to
 `coordinator-rotate.log` in the config dir. `coordinator-rotation.json` beside it is the rotation
@@ -790,7 +797,7 @@ From `agent-fleet --help`; every command has its own `--help`.
 | `sweep` | Every host that is up (or only `--host`) runs its disk sweep now, with the same proofs as its own, past its timers and pressure triggers (stale target caches go even with room; Docker prune and repo cleans keep their gates), and prints its report: the space freed on each filesystem, what it removed, and what it kept and why |
 | `instances` | The agent-fleet instances on this machine and the hub each one uses |
 | `init` | Write this machine's fleet.toml, brief.md and coordinator.md into the instance's config dir (`AGENT_FLEET_CONFIG_DIR` overrides it): commented templates with a profile for each agent program on PATH and one default rule. Never overwrites an existing file. Lists the user-level Claude and Codex skills that drive terminals (herdr, tmux, cmux) |
-| `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. Start the one coordinator with it, e.g. `claude --append-system-prompt "$(agent-fleet coordinator)"`, then `agent-fleet role me root-coordinator`. With a program (`claude`) it starts that program with the prompt loaded, in this terminal or in the herdr pane named by `--pane`; its first message has it take the root-coordinator role. `tick` snapshots host pressure, quota, PRs and probes and wakes it only on change; `rotate` hands the role to a fresh session |
+| `coordinator` | Print the coordinator prompt for this machine's hub: the generic coordinator agent (`coordinator.md` in the config dir, written by `init`), then each connected repository with the project rules to read for it. With `claude` or `omp`, start that program in this terminal with the prompt loaded; its first message has it take the root-coordinator role. Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs and probes and wakes the coordinator only on change |
 | `repo` | Connect a repository to the fleet on this machine: `add` records its checkout in the machine's fleet.toml, `ls` lists, `rm` disconnects. The host picks changes up without a restart |
 | `dev` | Per-worktree dev environments from the repository's `.agent-fleet/dev.toml` (`up`, `down`, `status` …: each worktree gets a slot with its own ports and values, runs its own services, and shares the infra; `db`, `test`), the worktrees of the connected repositories (`ls`, `clean`), and the agents and PRs on them (`agents`, `prs`) |
 | `tui` | The fleet on one screen, live: agents, hosts, worktrees, tasks, findings, resources, asks; `:` runs any command from it. `--all`: every instance on this machine |

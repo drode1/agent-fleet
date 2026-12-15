@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-/// The agent programs `agent.start` knows, as profile kinds.
-pub const KINDS: [&str; 4] = ["claude", "codex", "devin", "agy"];
+/// The agent programs `init` looks for, as profile kinds.
+pub const KINDS: [&str; 5] = ["claude", "codex", "devin", "agy", "omp"];
 
 /// The reference config is the template: what init writes is what the docs explain.
 const FLEET: &str = include_str!("../docs/fleet.example.toml");
@@ -66,8 +66,8 @@ fn blocks(src: &str) -> Vec<Vec<&str>> {
 /// The reference routing reduced to the agent programs in `found`: a profile whose kind is not
 /// there is dropped with its block, and every mention of it — a profile's `fallback`, a rule's
 /// `profile` — resolves down the fallback chain to the first program that is there. A mention
-/// with no installed substitute drops its rule; a fallback line with none is removed. None
-/// found: the template ships verbatim.
+/// with no installed substitute drops its rule; a fallback line with none is removed. If the
+/// whole default chain is missing, use the standalone omp profile. None found: ship verbatim.
 pub fn fleet_toml(found: &[&str]) -> String {
     // Pass 1: the profiles' kinds and the fallback chain, from the template's live blocks.
     let mut kind_of: BTreeMap<String, String> = BTreeMap::new();
@@ -172,7 +172,11 @@ pub fn fleet_toml(found: &[&str]) -> String {
                 }
             }
             if resolved.is_empty() {
-                // Nothing this rule routes to is installed: the default rule takes its work.
+                // Keep omp out of the fallback chain, even when another program runs out
+                // of quota. Only replace the default rule when its whole chain is absent.
+                if kept("omp") && !block.iter().any(|l| l.starts_with("match = ")) {
+                    out.push_str("[[rules]]\nprofile = \"omp\"\n\n");
+                }
                 continue;
             }
             for line in &block[..i] {
@@ -427,7 +431,7 @@ pub struct CoordinatorConfig {
     /// coordinator prompt still asks for a rotation at about 150k, but nothing enforces it.
     #[serde(default)]
     pub rotate_at_tokens: Option<u64>,
-    /// The model every coordinator session starts on (`--model`), by hand or by a rotation.
+    /// The model every Claude coordinator starts on (`--model`), by hand or by a rotation.
     /// Absent: the program's own default, which the operator's settings may set to another.
     #[serde(default)]
     pub model: Option<String>,
@@ -862,21 +866,43 @@ pub fn write_prompt(cfg_dir: &Path, file: &str, prompt: &str) -> Result<PathBuf>
     Ok(p)
 }
 
-/// The command that starts the coordinator on `program` with the system prompt in
-/// `prompt_file` and `opening` (one line) as its first message: in the current terminal, or
-/// (with `pane`, as a pane id and the agent's name) typed into that herdr pane's shell prompt.
+/// Start a coordinator with the layered prompt and the same first assignment on either program.
 pub fn coordinator_argv(
     program: &str,
+    cfg_dir: &Path,
+    prompt: String,
+    pane: Option<(&str, &str)>,
+) -> Result<Vec<String>> {
+    match program {
+        "claude" => Ok(claude_argv(
+            &write_prompt(cfg_dir, PROMPT_FILE, &prompt)?,
+            pane,
+            COORDINATOR_OPENING,
+            coordinator_model(cfg_dir)?.as_deref(),
+        )),
+        "omp" if pane.is_some() => {
+            bail!("coordinator omp: --pane is not supported; run it in the current terminal")
+        }
+        "omp" => Ok(vec![
+            program.into(),
+            "--append-system-prompt".into(),
+            prompt,
+            COORDINATOR_OPENING.into(),
+        ]),
+        _ => bail!("coordinator: `{program}` is not supported; use `claude` or `omp`"),
+    }
+}
+
+/// Claude takes the prompt by file, including for a rotation. In a pane, herdr types the
+/// command into a shell, so `opening` must be one line.
+pub fn claude_argv(
     prompt_file: &Path,
     pane: Option<(&str, &str)>,
     opening: &str,
     model: Option<&str>,
-) -> Result<Vec<String>> {
-    if program != "claude" {
-        bail!("coordinator: `{program}` is not supported yet; only `claude` takes a system prompt");
-    }
+) -> Vec<String> {
     let file = prompt_file.to_string_lossy();
-    // The session's display name (#466): every coordinator session is `coordinator`.
+    // The session's display name (#466): every Claude coordinator session is `coordinator`.
     let mut args: Vec<String> = [
         "--name",
         "coordinator",
@@ -891,14 +917,14 @@ pub fn coordinator_argv(
     args.push(opening.into());
     let mut argv: Vec<String> = match pane {
         Some((p, name)) => [
-            "herdr", "agent", "start", name, "--kind", program, "--pane", p, "--",
+            "herdr", "agent", "start", name, "--kind", "claude", "--pane", p, "--",
         ]
         .map(String::from)
         .into(),
-        None => vec![program.to_string()],
+        None => vec!["claude".into()],
     };
     argv.extend(args);
-    Ok(argv)
+    argv
 }
 
 /// The brief a spawn at `level` gets: a root-coordinator's is the coordinator prompt over every
@@ -1035,9 +1061,9 @@ mod tests {
         let model = coordinator_model(dir.path()).unwrap();
         assert_eq!(model.as_deref(), Some("opus"));
         let f = Path::new("/cfg/coordinator-prompt.md");
-        let a = coordinator_argv("claude", f, Some(("p1", "c")), "GO", model.as_deref()).unwrap();
+        let a = claude_argv(f, Some(("p1", "c")), "GO", model.as_deref());
         assert_eq!(a[a.len() - 3..], ["--model", "opus", "GO"]);
-        let a = coordinator_argv("claude", f, None, "GO", None).unwrap();
+        let a = claude_argv(f, None, "GO", None);
         assert!(!a.iter().any(|x| x == "--model"), "{a:?}");
     }
 
@@ -1200,6 +1226,7 @@ digest_sec = 0
             ("haiku", "claude"),
             ("codex", "codex"),
             ("agy", "agy"),
+            ("omp", "omp"),
             ("opus", "claude"),
         ] {
             assert_eq!(cfg.profiles[p].kind, kind, "{p}");
@@ -1280,7 +1307,7 @@ digest_sec = 0
 
     #[test]
     fn init_writes_a_valid_fleet_toml_for_every_set_of_programs_on_path() {
-        for mask in 0..=0b1111u8 {
+        for mask in 0..(1usize << KINDS.len()) {
             let found: Vec<&str> = KINDS
                 .into_iter()
                 .enumerate()
@@ -1466,9 +1493,9 @@ digest_sec = 0
     }
 
     #[test]
-    fn coordinator_argv_passes_the_prompt_by_file_and_in_a_pane_through_herdr() {
+    fn claude_takes_the_prompt_by_file_and_in_a_pane_through_herdr() {
         let f = Path::new("/cfg/coordinator-prompt.md");
-        let a = coordinator_argv("claude", f, None, COORDINATOR_OPENING, None).unwrap();
+        let a = claude_argv(f, None, COORDINATOR_OPENING, None);
         // Every coordinator session is named `coordinator` (#466): /resume and the app list it so.
         let file = [
             "--name",
@@ -1479,7 +1506,7 @@ digest_sec = 0
         assert_eq!(a[0], "claude");
         assert_eq!(a[1..5], file);
         assert_eq!(a[5], COORDINATOR_OPENING);
-        let a = coordinator_argv("claude", f, Some(("p1", "coordinator")), "GO", None).unwrap();
+        let a = claude_argv(f, Some(("p1", "coordinator")), "GO", None);
         let head = [
             "herdr",
             "agent",
@@ -1494,11 +1521,10 @@ digest_sec = 0
         assert_eq!(a[..9], head);
         assert_eq!(a[9..13], file);
         assert_eq!(a[13..], ["GO"]);
-        assert!(coordinator_argv("codex", f, None, "GO", None).is_err());
         // herdr 0.9.5 refuses an agent argument with a newline (#402); tried live, it takes
         // quotes, backticks, `;` and spaces. No argument may carry one.
         for opening in [COORDINATOR_OPENING, crate::rotate::ROTATED_OPENING] {
-            let a = coordinator_argv("claude", f, Some(("p1", "c")), opening, None).unwrap();
+            let a = claude_argv(f, Some(("p1", "c")), opening, None);
             assert!(a.iter().all(|x| !x.contains('\n')), "{a:?}");
         }
     }
@@ -1796,8 +1822,9 @@ digest_sec = 0
         std::fs::create_dir(a.path().join("claude")).unwrap(); // a dir, not a program
         file(b.path(), "claude", 0o700);
         file(b.path(), "agy", 0o755);
+        file(b.path(), "omp", 0o755);
         let path = std::env::join_paths([a.path(), Path::new("/no/such/dir"), b.path()]).unwrap();
-        assert_eq!(kinds_in(&path), ["claude", "codex", "agy"]);
+        assert_eq!(kinds_in(&path), ["claude", "codex", "agy", "omp"]);
         assert!(kinds_in(std::ffi::OsStr::new("")).is_empty());
     }
 

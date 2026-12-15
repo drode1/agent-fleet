@@ -185,19 +185,17 @@ enum Cmd {
     Init,
     /// Print the coordinator prompt for this machine's hub: the generic coordinator agent
     /// (`coordinator.md` in the config dir, written by `init`), then each connected repository
-    /// with the project rules to read for it. Start the one coordinator with it, e.g.
-    /// `claude --append-system-prompt "$(agent-fleet coordinator)"`, then
-    /// `agent-fleet role me root-coordinator`. With a program (`claude`) it starts that program
-    /// with the prompt loaded, in this terminal or in the herdr pane named by `--pane`; its first
-    /// message has it take the root-coordinator role. `tick` snapshots host pressure, quota,
-    /// PRs and probes and wakes it only on change; `rotate` hands the role to a fresh session.
+    /// with the project rules to read for it. With `claude` or `omp`, start that program in this
+    /// terminal with the prompt loaded; its first message has it take the root-coordinator role.
+    /// Only `claude` supports `--pane` and `rotate`. `tick` snapshots host pressure, quota, PRs
+    /// and probes and wakes the coordinator only on change.
     #[command(args_conflicts_with_subcommands = true)]
     Coordinator {
         #[command(subcommand)]
         cmd: Option<CoordinatorCmd>,
-        /// The agent program to start (only `claude`). Omit to print the prompt.
+        /// The agent program to start (`claude` or `omp`). Omit to print the prompt.
         program: Option<String>,
-        /// Start it in this herdr pane (at a shell prompt) instead of this terminal.
+        /// Start Claude in this herdr pane (at a shell prompt) instead of this terminal.
         #[arg(long, requires = "program")]
         pane: Option<String>,
     },
@@ -751,7 +749,7 @@ enum ApiCmd {
 
 #[derive(Subcommand)]
 enum CoordinatorCmd {
-    /// Hand the root-coordinator role to a fresh session in this herdr pane, under the same
+    /// Hand the root-coordinator role to a fresh Claude session in this herdr pane, under the same
     /// name, so its role and unread tells carry over. Run it as the coordinator, after writing
     /// the handover (open asks, in-flight work, decisions pending, standing leads) to
     /// `coordinator-handover.md` in the config dir. Then end the turn: once this session is
@@ -1503,10 +1501,9 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
             };
             let argv = setup::coordinator_argv(
                 program,
-                &setup::write_prompt(&dir, setup::PROMPT_FILE, &prompt)?,
+                &dir,
+                prompt,
                 pane.as_deref().map(|p| (p, COORDINATOR)),
-                setup::COORDINATOR_OPENING,
-                setup::coordinator_model(&dir)?.as_deref(),
             )?;
             if setup::registered(&dir)?.is_empty() {
                 eprintln!(
@@ -2106,13 +2103,12 @@ async fn main() -> Result<()> {
                     // Its own file: a `coordinator claude` meanwhile must not drop the handover
                     // from the command a failure reports.
                     let file = setup::write_prompt(&dir, rotate::PROMPT_FILE, &prompt)?;
-                    let argv = setup::coordinator_argv(
-                        "claude",
+                    let argv = setup::claude_argv(
                         &file,
                         Some((pane, &name)),
                         rotate::ROTATED_OPENING,
                         setup::coordinator_model(&dir)?.as_deref(),
-                    )?;
+                    );
                     Ok((name, argv))
                 };
                 let (name, argv) = match prep() {

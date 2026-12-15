@@ -68,7 +68,7 @@ your report.
 
 ## Your own context
 
-When your context passes about 150k tokens, rotate: write the handover (open asks, in-flight
+Claude coordinators only: when your context passes about 150k tokens, rotate. Write the handover (open asks, in-flight
 work, decisions pending, standing leads) to `coordinator-handover.md` in the config dir, run
 `agent-fleet coordinator rotate`, and end the turn. A fresh session takes your pane, your name
 and your role; unread tells wait for it.

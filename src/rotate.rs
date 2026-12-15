@@ -901,11 +901,14 @@ pub fn read_handover(cfg_dir: &Path, now: SystemTime) -> Result<String> {
     Ok(text)
 }
 
-/// Only the agent that holds the root-coordinator role rotates it.
+/// The swap exits a Claude session and starts another. Never replace a different program.
 pub fn refuse_unless_coordinator(s: &State, me: &str) -> Result<()> {
     match s.coordinator() {
-        Some(holder) if holder == me => Ok(()),
-        Some(holder) => bail!("{holder} holds the coordinator role, not {me}"),
+        Some(holder) if holder != me => bail!("{holder} holds the coordinator role, not {me}"),
+        Some(_) if s.agents[me].kind.as_deref() != Some("claude") => {
+            bail!("coordinator rotate requires a Claude coordinator")
+        }
+        Some(_) => Ok(()),
         None => bail!(
             "nobody holds the coordinator role: no agent that is up declared root-coordinator"
         ),
@@ -2551,7 +2554,7 @@ mod tests {
             s.apply(&ev(Known::AgentUp(AgentUp {
                 agent: id(n),
                 host: "h".into(),
-                kind: None,
+                kind: Some("claude".into()),
                 state: AgentState::Idle,
                 pane: None,
             })));
@@ -2567,6 +2570,15 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains(&id("coordinator")), "names the holder: {err}");
+    }
+
+    #[test]
+    fn rotate_never_replaces_an_omp_or_unidentified_coordinator_with_claude() {
+        for kind in [Some("omp"), None] {
+            let s = coordinator_state("h", kind);
+            let err = refuse_unless_coordinator(&s, "agent:h/s/coordinator").unwrap_err();
+            assert!(err.to_string().contains("Claude"), "{err}");
+        }
     }
 
     #[test]

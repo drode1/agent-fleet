@@ -62,7 +62,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # [coordinator]                  # the root coordinator's own upkeep; only this machine file sets it
 # rotate_at_tokens = 150000      # context tokens at which the host tells the coordinator to rotate
 #                                # (once per claude session); off when absent
-# model = "opus"                 # the model every coordinator session starts on (--model);
+# model = "opus"                 # the model every Claude coordinator starts on (--model);
 #                                # claude's own default when absent
 
 # [coordinator_tick]             # the scheduler-run probe that wakes the coordinator only on change
@@ -81,7 +81,7 @@ brief = "brief.md"               # brief template next to this file; @@KEY@@ pla
 # ORG = "example"
 
 # Profiles: how to start one agent program. Keys:
-#   kind        the program: claude, codex, devin or agy (agent.start's kind)
+#   kind        the program: claude, codex, devin, agy or omp (agent.start's kind)
 #   args        extra arguments for the program, e.g. ["--model", "opus"]; an agy profile may
 #               not choose --log-file, because the host assigns one it can watch
 #               (a codex spawn always gets -c projects=... trusting its worktree)
@@ -157,6 +157,12 @@ cap = 2                             # the chain's end: a shared account, so few 
 # agy (Google Antigravity CLI) asks "Do you trust this folder?" in every new folder and stays
 # blocked until answered: a `ready` script can add the worktree path to the
 # `trustedWorkspaces` list in its settings.json.
+
+[profiles.omp]
+kind = "omp"
+prefix = "omp-"
+# Oh My Pi uses its own settings. Select it with --profile omp; it is outside the fallback
+# chain. When omp is the only program on PATH, init makes it the default.
 
 [profiles.opus]
 kind = "claude"

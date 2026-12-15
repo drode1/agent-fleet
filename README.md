@@ -1,7 +1,7 @@
 # agent-fleet
 
 agent-fleet helps you run several AI coding agents at the same time. The agents (Claude Code,
-Codex, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
+Codex, OMP, Devin CLI and others) run in [herdr](https://herdr.dev) terminal panes, on one machine or a
 few. agent-fleet starts each agent on a GitHub issue in its own worktree, shows what every agent
 is doing, gives each task one owner, delivers messages, and finds stuck agents, stray processes
 and forgotten worktrees. One Rust binary, no runtime. Linux and macOS.
@@ -19,6 +19,10 @@ cd agent-fleet
 cargo install --locked --path .        # puts agent-fleet in ~/.cargo/bin
 agent-fleet init                       # this machine's fleet.toml, brief.md and coordinator.md
 ```
+
+Using Herdr App without the herdr TUI? The optional [local adapter](contrib/herdr-app/README.md)
+runs a separate hub and host and can start a managed [OMP](https://github.com/can1357/oh-my-pi)
+research team in an existing checkout. The normal CLI does not need the adapter or Python.
 
 ## Quick start
 

@@ -5265,6 +5265,27 @@ digest_sec = 0
     }
 
     #[test]
+    fn omp_is_the_default_only_when_it_is_the_only_program() {
+        let pick = |found: &[&str], profile: Option<&str>| {
+            let c = cfg(&crate::setup::fleet_toml(found)).unwrap();
+            let overrides = Overrides {
+                profile,
+                ..Overrides::default()
+            };
+            decide(&c, &issue("x", &[]), &overrides, &State::default(), "h")
+                .unwrap()
+                .profile
+        };
+        assert_eq!(pick(&["omp"], None), "omp");
+        let mixed = ["claude", "omp"];
+        assert_eq!(pick(&mixed, None), pick(&["claude"], None));
+        assert_eq!(pick(&mixed, Some("omp")), "omp");
+        let c = cfg(&crate::setup::fleet_toml(&mixed)).unwrap();
+        assert_eq!(c.profiles["haiku"].fallback, None);
+        assert_eq!(c.profiles["omp"].fallback, None);
+    }
+
+    #[test]
     fn machine_pressure_refuses_or_reroutes_a_spawn_host() {
         let host = |load5, cores, disk_free| crate::state::Host {
             disk_free,
