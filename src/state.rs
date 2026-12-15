@@ -12,10 +12,10 @@ use crate::proof::{self, ProofWrite};
 pub use crate::proof::{Kept, Orphan, ProcProof, Service};
 
 use crate::event::{
-    ActorKind, AgentState, Body, COORDINATOR, Event, Known, Level, MergeRequested, MergeResult,
-    MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit, SpawnRequested,
-    SpawnResult, StuckCause, SweepResult, TYPE_VERSION, TaskState, TreesRequested, TreesResult,
-    Unqueued, UpdateResult, WorktreeProcs, WorktreeState,
+    ActorKind, AgentQuota, AgentState, Body, COORDINATOR, Event, Known, Level, MergeRequested,
+    MergeResult, MsgSent, ProcessHog, ProcessHung, QuotaWindow, ResourceHold, ResourceLimit,
+    SpawnRequested, SpawnResult, StuckCause, SweepResult, TYPE_VERSION, TaskState, TreesRequested,
+    TreesResult, Unqueued, UpdateResult, WorktreeProcs, WorktreeState,
 };
 use crate::presence::{Agents, Move};
 pub use crate::retire_state::Retire;
@@ -542,8 +542,9 @@ pub struct Quota {
     pub read_at: DateTime<Utc>,
     /// When the report was folded in.
     pub ts: DateTime<Utc>,
-    /// When the reports first showed the account out; kept while it stays out, absent
-    /// while it does not.
+    /// When the reports first showed the account out. Kept while the previous row was still out
+    /// when the next report was read (`Quota::next`), absent while the account is not out. Read
+    /// it through `Quota::state_at`: it can outlive the outage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exhausted_since: Option<DateTime<Utc>>,
 }
@@ -551,14 +552,80 @@ pub struct Quota {
 /// An `exhausted` read stays believed this long — claude/codex only refresh while used.
 pub const QUOTA_STALE: chrono::Duration = chrono::Duration::minutes(30);
 
+/// Whether a quota row's account is out at a given time. Derived, never stored: the clock alone
+/// moves an outage to `Ok` or `Stale`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaState {
+    Ok,
+    /// A 100% window whose reset is still ahead. `since`: when this outage was first reported,
+    /// unknown in a row stored without it.
+    OutByWindow {
+        since: Option<DateTime<Utc>>,
+    },
+    /// A fresh `exhausted` read with no window running out.
+    OutByFlag {
+        since: Option<DateTime<Utc>>,
+    },
+    /// An `exhausted` read too old to believe: claude/codex refresh only while used, so it
+    /// must not block spawning forever.
+    Stale,
+}
+
 impl Quota {
-    /// Out of quota at `now`: a 100% window whose reset is still ahead, or a fresh `exhausted`
-    /// read. A stale exhausted flag does not block spawning forever.
-    pub fn exhausted_at(&self, now: DateTime<Utc>) -> bool {
-        self.windows
+    pub fn state_at(&self, now: DateTime<Utc>) -> QuotaState {
+        let since = self.exhausted_since;
+        if self
+            .windows
             .iter()
             .any(|w| w.used_pct >= 100.0 && w.resets_at.is_some_and(|r| r > now))
-            || (self.exhausted && now - self.read_at <= QUOTA_STALE)
+        {
+            QuotaState::OutByWindow { since }
+        } else if !self.exhausted {
+            QuotaState::Ok
+        } else if now - self.read_at <= QUOTA_STALE {
+            QuotaState::OutByFlag { since }
+        } else {
+            QuotaState::Stale
+        }
+    }
+
+    pub fn exhausted_at(&self, now: DateTime<Utc>) -> bool {
+        matches!(
+            self.state_at(now),
+            QuotaState::OutByWindow { .. } | QuotaState::OutByFlag { .. }
+        )
+    }
+
+    /// Whether an agent idle since `idle_since` stopped inside the outage running at `now`.
+    pub fn stopped_by_outage(&self, idle_since: DateTime<Utc>, now: DateTime<Utc>) -> bool {
+        match self.state_at(now) {
+            QuotaState::OutByWindow { since } | QuotaState::OutByFlag { since } => {
+                since.is_none_or(|t| idle_since >= t)
+            }
+            QuotaState::Ok | QuotaState::Stale => false,
+        }
+    }
+
+    /// The one transition: the row after report `d`, or `None` to refuse a read older than the
+    /// kept one (quota events cross network and spool boundaries). `since` carries over only
+    /// while the previous outage had not lapsed when `d` was read.
+    fn next(prev: Option<&Quota>, d: &AgentQuota, ts: DateTime<Utc>) -> Option<Quota> {
+        if prev.is_some_and(|q| q.read_at > d.read_at) {
+            return None;
+        }
+        let out = d.exhausted || d.windows.iter().any(|w| w.used_pct >= 100.0);
+        Some(Quota {
+            windows: d.windows.clone(),
+            plan: d.plan.clone(),
+            exhausted: d.exhausted,
+            read_at: d.read_at,
+            ts,
+            exhausted_since: out.then(|| {
+                prev.filter(|q| q.exhausted_at(d.read_at))
+                    .and_then(|q| q.exhausted_since)
+                    .unwrap_or(ts)
+            }),
+        })
     }
 }
 
@@ -5173,28 +5240,8 @@ impl State {
             }
             Known::AgentQuota(d) => {
                 let key = worktree_key(&d.host, &d.kind);
-                // Quota events cross network and spool boundaries: an older measurement that
-                // arrives late must not overwrite the newer one (a cap line may have spent the
-                // account after that measurement was taken).
-                let stale = self.quotas.get(&key).is_some_and(|q| q.read_at > d.read_at);
-                if !stale {
-                    let out = d.exhausted || d.windows.iter().any(|w| w.used_pct >= 100.0);
-                    self.quotas.insert(
-                        key.clone(),
-                        Quota {
-                            windows: d.windows.clone(),
-                            plan: d.plan.clone(),
-                            exhausted: d.exhausted,
-                            read_at: d.read_at,
-                            ts,
-                            exhausted_since: out.then(|| {
-                                self.quotas
-                                    .get(&key)
-                                    .and_then(|q| q.exhausted_since)
-                                    .unwrap_or(ts)
-                            }),
-                        },
-                    );
+                if let Some(q) = Quota::next(self.quotas.get(&key), d, ts) {
+                    self.quotas.insert(key, q);
                 }
             }
             Known::AgentRole(d) => {
@@ -8746,6 +8793,121 @@ mod tests {
             .into_event(),
         );
         assert!(s.episodes.is_empty());
+    }
+
+    #[test]
+    fn a_new_outage_after_a_lapsed_one_starts_a_new_since() {
+        use chrono::Duration as D;
+        let t0 = Utc::now();
+        let report = |exhausted: bool, resets: Option<i64>, at: i64| {
+            let at = t0 + D::minutes(at);
+            let mut e = ev(
+                ActorKind::Host,
+                Known::AgentQuota(AgentQuota {
+                    host: "h".into(),
+                    kind: "devin".into(),
+                    windows: resets
+                        .map(|r| QuotaWindow {
+                            name: "day".into(),
+                            used_pct: 100.0,
+                            resets_at: Some(t0 + D::minutes(r)),
+                        })
+                        .into_iter()
+                        .collect(),
+                    plan: None,
+                    exhausted,
+                    read_at: at,
+                }),
+            )
+            .into_event();
+            e.ts = at;
+            e
+        };
+        // A window still running keeps the outage's start.
+        let mut s = State::default();
+        s.apply(&report(false, Some(300), 0));
+        s.apply(&report(false, Some(300), 120));
+        assert_eq!(s.quotas["h:devin"].exhausted_since, Some(t0));
+        // The lapse is judged when the report was read, not when it was folded.
+        let mut s = State::default();
+        s.apply(&report(true, None, 0));
+        let mut late = report(true, None, 20);
+        late.ts = t0 + D::minutes(40);
+        s.apply(&late);
+        assert_eq!(s.quotas["h:devin"].exhausted_since, Some(t0));
+        // A window reset that no report saw: the next outage is a new one.
+        let mut s = State::default();
+        s.apply(&report(false, Some(60), 0));
+        s.apply(&report(false, Some(300), 120));
+        assert_eq!(
+            s.quotas["h:devin"].exhausted_since,
+            Some(t0 + D::minutes(120))
+        );
+        // A flag-only stop that went stale before the next report, likewise.
+        let mut s = State::default();
+        s.apply(&report(true, None, 0));
+        s.apply(&report(true, None, 31));
+        assert_eq!(
+            s.quotas["h:devin"].exhausted_since,
+            Some(t0 + D::minutes(31))
+        );
+        // Still out at the next report: the same outage.
+        s.apply(&report(true, None, 61));
+        assert_eq!(
+            s.quotas["h:devin"].exhausted_since,
+            Some(t0 + D::minutes(31))
+        );
+    }
+
+    #[test]
+    fn a_quota_is_in_one_state_at_a_time() {
+        use chrono::Duration as D;
+        let now = Utc::now();
+        let since = Some(now - D::hours(1));
+        let q = |exhausted: bool, pct: f64, resets: Option<i64>, age: i64| Quota {
+            windows: vec![QuotaWindow {
+                name: "day".into(),
+                used_pct: pct,
+                resets_at: resets.map(|m| now + D::minutes(m)),
+            }],
+            plan: None,
+            exhausted,
+            read_at: now - D::minutes(age),
+            ts: now,
+            exhausted_since: since,
+        };
+        use QuotaState::*;
+        for (exhausted, pct, resets, age, want) in [
+            (false, 50.0, None, 0, Ok),
+            (false, 100.0, Some(5), 600, OutByWindow { since }),
+            (true, 100.0, Some(5), 0, OutByWindow { since }),
+            (false, 100.0, Some(-5), 0, Ok),
+            (false, 100.0, None, 0, Ok),
+            (true, 50.0, None, 30, OutByFlag { since }),
+            (true, 50.0, None, 31, Stale),
+            (true, 100.0, Some(-5), 31, Stale),
+        ] {
+            assert_eq!(
+                q(exhausted, pct, resets, age).state_at(now),
+                want,
+                "{exhausted} {pct} {resets:?} {age}"
+            );
+        }
+    }
+
+    /// The stored shape is unchanged: a `State` from the previous release still reads and
+    /// writes back the same.
+    #[test]
+    fn a_quota_keeps_its_stored_shape() {
+        let old = serde_json::json!({
+            "windows": [], "plan": null, "exhausted": true,
+            "read_at": "2026-01-01T00:00:00Z", "ts": "2026-01-01T00:00:00Z",
+        });
+        let q: Quota = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(q.exhausted_since, None);
+        // Out with no known start: any idle agent counts as stopped by it.
+        assert!(q.stopped_by_outage(q.read_at, q.read_at));
+        assert_eq!(serde_json::to_value(&q).unwrap(), old);
     }
 
     #[test]

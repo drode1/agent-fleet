@@ -548,9 +548,9 @@ fn signal_cause(s: &State, id: &str, a: &Agent, now: DateTime<Utc>) -> Option<Ca
             // at or after the account ran out can be stuck on it: an agent already idle
             // (finished, waiting) when the outage started is just idle.
             if a.kind.as_deref() == Some("devin")
-                && s.quotas.get(&format!("{}:devin", a.host)).is_some_and(|q| {
-                    q.exhausted_at(now) && q.exhausted_since.is_none_or(|t| a.since >= t)
-                })
+                && s.quotas
+                    .get(&format!("{}:devin", a.host))
+                    .is_some_and(|q| q.stopped_by_outage(a.since, now))
                 && !task_closed(s, id)
             {
                 return Some(Cause {

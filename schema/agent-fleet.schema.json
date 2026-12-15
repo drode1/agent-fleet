@@ -6059,7 +6059,7 @@
               "type": "boolean"
             },
             "exhausted_since": {
-              "description": "When the reports first showed the account out; kept while it stays out, absent\nwhile it does not.",
+              "description": "When the reports first showed the account out. Kept while the previous row was still out\nwhen the next report was read (`Quota::next`), absent while the account is not out. Read\nit through `Quota::state_at`: it can outlive the outage.",
               "format": "date-time",
               "type": [
                 "string",

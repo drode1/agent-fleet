@@ -3938,7 +3938,7 @@ fn never_started(
     if let Some(q) = state
         .quotas
         .get(&format!("{host}:{}", quota_kind(prof)))
-        .filter(|q| q.exhausted_at(now) && q.exhausted_since.is_none_or(|t| a.since >= t))
+        .filter(|q| q.stopped_by_outage(a.since, now))
     {
         let until = q
             .windows

@@ -268,7 +268,15 @@ bucket has not started and are omitted. An authentication failure is a report wi
 numbers are unchanged: its `read_at` is the probe time and is the freshness fact spawn routing
 uses. `read_at` stamps the data itself, not the scan, so the views can say how stale the numbers
 are; a quota event whose `read_at` is older than the folded row does not overwrite it, however
-late the event arrives. agy checkpoints its own context, so there is no context-full footer to
+late the event arrives.
+
+A folded row is in one state at a time, read against the clock: **out by window** (a 100% window
+whose reset is still ahead), **out by flag** (else, an `exhausted` read at most 30 min old),
+**stale** (an older `exhausted` read, not believed) or **ok**. `exhausted_since` is the start of
+the current outage: a report that finds the account out keeps it only if the previous row was
+still out when that report was read, so a reset no report saw starts a new outage.
+
+agy checkpoints its own context, so there is no context-full footer to
 read, and `agy` is a native binary, so `ps` shows `agy`.
 
 ## Rules the hub enforces
