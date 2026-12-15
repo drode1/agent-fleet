@@ -74,7 +74,7 @@ fn tree_at(
     for sp in s.spawns.values().filter(|sp| sp.request.host == host) {
         let named = |w: Option<&str>| w.is_some_and(|w| crate::scan::real(w) == path);
         if (named(sp.request.worktree.as_deref())
-            || named(sp.result.as_ref().and_then(|r| r.worktree.as_deref())))
+            || named(sp.result().and_then(|r| r.worktree.as_deref())))
             && !owners.contains(&sp.request.agent)
         {
             owners.push(sp.request.agent.clone());

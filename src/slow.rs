@@ -665,22 +665,21 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
     for sp in s.spawns.values() {
         let r = &sp.request;
         let Some(kind) = sp
-            .result
-            .as_ref()
+            .result()
             .filter(|x| !x.ok)
             .and_then(|x| x.error.as_deref())
             .and_then(dialog)
         else {
             continue;
         };
-        let since = sp.answered.unwrap_or(sp.since);
+        let since = sp.answered().unwrap_or(sp.since);
         // A later spawn that started in the same repository on that host proves it cleared.
         let later_ok = || {
             s.spawns.values().any(|o| {
                 o.request.host == r.host
                     && o.request.repo == r.repo
                     && o.since > sp.since
-                    && o.result.as_ref().is_some_and(|x| x.ok)
+                    && o.result().is_some_and(|x| x.ok)
             })
         };
         if s.agents.contains_key(&r.agent)
@@ -707,7 +706,7 @@ fn cards(s: &State, now: DateTime<Utc>) -> BTreeMap<String, Card<'_>> {
         let fallback = || {
             s.spawns.values().any(|sp| {
                 sp.request.replaces.as_deref() == Some(id.as_str())
-                    && sp.result.as_ref().is_none_or(|x| x.ok)
+                    && sp.result().is_none_or(|x| x.ok)
             })
         };
         let key = match (st.cause, dialog(&st.detail)) {

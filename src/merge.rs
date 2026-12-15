@@ -504,8 +504,7 @@ fn reviewer_candidate(
         .unwrap_or(repo);
     let tree = sp.and_then(|sp| {
         (!sp.request.in_place).then_some(())?;
-        sp.result
-            .as_ref()
+        sp.result()
             .filter(|r| r.ok)
             .and_then(|r| r.worktree.as_deref())
     });
@@ -2285,7 +2284,8 @@ esac
         for sp in state.spawns.values_mut() {
             if sp.request.name == "dv-7" {
                 sp.request.repo = "o/super".into();
-                sp.result.as_mut().unwrap().worktree = Some(tree.to_string_lossy().into_owned());
+                sp.result_mut_for_test().unwrap().worktree =
+                    Some(tree.to_string_lossy().into_owned());
             }
         }
         let open = state.prs.remove("o/r#7").unwrap();
@@ -2306,25 +2306,27 @@ esac
         let worker = "agent:h/s/dv-7";
         state.spawns.insert(
             "worker-spawn".into(),
-            crate::state::Spawn {
-                request: serde_json::from_value(json!({
+            crate::state::Spawn::requested(
+                serde_json::from_value(json!({
                     "name": "dv-7", "agent": worker, "host": "h", "session": "s",
                     "repo": "o/r", "branch": "dv-7", "profile": "devin", "brief": "",
                     "why": "issue"
                 }))
                 .unwrap(),
-                by: "agent:h/s/lead".into(),
-                project: "r".into(),
-                result: Some(crate::event::SpawnResult {
+                "agent:h/s/lead".into(),
+                "r".into(),
+                chrono::Utc::now(),
+            )
+            .with_answer_for_test(
+                Some(crate::event::SpawnResult {
                     agent: worker.into(),
                     ok: true,
                     pane: None,
                     worktree: Some("/w/dv-7".into()),
                     error: None,
                 }),
-                since: chrono::Utc::now(),
-                answered: Some(chrono::Utc::now()),
-            },
+                Some(chrono::Utc::now()),
+            ),
         );
         state.hosts.insert(
             "h".into(),
@@ -2619,8 +2621,8 @@ esac
         let sha8 = &sha[..8];
         let name = format!("s-rv7-{sha8}");
         let agent = format!("agent:h/s/{name}");
-        crate::state::Spawn {
-            request: crate::event::SpawnRequested {
+        crate::state::Spawn::requested(
+            crate::event::SpawnRequested {
                 name: name.clone(),
                 agent,
                 host: "h".into(),
@@ -2640,23 +2642,22 @@ esac
                     "agent:h/s/dv-7 READY o/r#7 at {sha8}; profile devin has review = \"sonnet\""
                 ),
             },
-            by: "host:h".into(),
-            project: "r".into(),
-            result,
-            since: chrono::Utc::now() - chrono::Duration::minutes(7),
-            answered: None,
-        }
+            "host:h".into(),
+            "r".into(),
+            chrono::Utc::now() - chrono::Duration::minutes(7),
+        )
+        .with_answer_for_test(result, None)
     }
 
     fn reviewer_running(sha: &str) -> crate::state::Spawn {
         let mut sp = reviewer_spawn(sha, None);
-        sp.result = Some(crate::event::SpawnResult {
+        sp.set_result_for_test(Some(crate::event::SpawnResult {
             agent: sp.request.agent.clone(),
             ok: true,
             pane: Some("w:rv".into()),
             worktree: None,
             error: None,
-        });
+        }));
         sp
     }
 
@@ -2665,7 +2666,7 @@ esac
         use crate::pr_lifecycle::ReviewState;
         let task = crate::review::task_of(sp);
         let reviewer = sp.request.agent.clone();
-        match &sp.result {
+        match sp.result() {
             None => ReviewState::Requested {
                 sha: sha.into(),
                 worker: "agent:h/s/dv-7".into(),
@@ -2912,13 +2913,13 @@ esac
     async fn a_failed_reviewer_spawn_merges_with_the_missing_note() {
         let f = Fake::new();
         let mut sp = reviewer_spawn(H, None);
-        sp.result = Some(crate::event::SpawnResult {
+        sp.set_result_for_test(Some(crate::event::SpawnResult {
             agent: sp.request.agent.clone(),
             ok: false,
             pane: None,
             worktree: None,
             error: Some("no pane".into()),
-        });
+        }));
         let state = with_spawn(sp);
         let (r, said) = f.run_review(H, None, None, Some(&state)).await;
         assert!(r.is_ok(), "{r:?}");
@@ -3343,7 +3344,7 @@ kind = \"devin\"
         );
         for sp in state.spawns.values_mut() {
             if sp.request.name == "dv-7" {
-                sp.result = None;
+                sp.set_result_for_test(None);
             }
         }
         let (r, said) = f.run_review(H, None, None, Some(&state)).await;

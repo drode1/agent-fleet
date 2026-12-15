@@ -60,7 +60,7 @@ impl Audience {
 /// agent first reported.
 fn tree_of<'a>(s: &'a State, agent: &str) -> Option<&'a str> {
     s.spawn_of(agent)
-        .and_then(|sp| sp.result.as_ref()?.worktree.as_deref())
+        .and_then(|sp| sp.result()?.worktree.as_deref())
         .filter(|w| !w.is_empty())
         .or_else(|| s.first_cwd.get(agent).map(String::as_str))
 }
@@ -406,14 +406,8 @@ mod tests {
             .unwrap();
             s.spawns.insert(
                 id.into(),
-                crate::state::Spawn {
-                    request: req,
-                    by: "x".into(),
-                    project: "p".into(),
-                    result: Some(res),
-                    since: now(),
-                    answered: Some(now()),
-                },
+                crate::state::Spawn::requested(req, "x".into(), "p".into(), now())
+                    .with_answer_for_test(Some(res), Some(now())),
             );
         }
     }

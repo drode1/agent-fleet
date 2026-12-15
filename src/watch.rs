@@ -2402,24 +2402,26 @@ mod tests {
         // cwd against it.
         s.spawns.insert(
             "e1".into(),
-            crate::state::Spawn {
-                request: serde_json::from_value(serde_json::json!({
+            crate::state::Spawn::requested(
+                serde_json::from_value(serde_json::json!({
                     "name": "r-1", "agent": "agent:h/s/r-1", "host": "h", "session": "s",
                     "repo": "o/r", "branch": "b", "profile": "p", "brief": "x", "why": "t"
                 }))
                 .unwrap(),
-                by: "agent:h/s/lead".into(),
-                project: "p".into(),
-                result: Some(crate::event::SpawnResult {
+                "agent:h/s/lead".into(),
+                "p".into(),
+                at(0),
+            )
+            .with_answer_for_test(
+                Some(crate::event::SpawnResult {
                     agent: "agent:h/s/r-1".into(),
                     ok: true,
                     pane: None,
                     worktree: Some("/repo/wt-1".into()),
                     error: None,
                 }),
-                since: at(0),
-                answered: Some(at(0)),
-            },
+                Some(at(0)),
+            ),
         );
         // 40: recorded, still reads its job mark → walked. 41: recorded, but its leader's
         // env no longer reads the agent's mark → not walked.

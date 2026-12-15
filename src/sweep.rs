@@ -126,8 +126,8 @@ fn up_since(
                 .values()
                 .filter(|sp| sp.request.agent == agent)
                 .filter_map(|sp| {
-                    sp.answered
-                        .or(sp.result.as_ref().filter(|r| r.ok).map(|_| sp.since))
+                    sp.answered()
+                        .or(sp.result().filter(|r| r.ok).map(|_| sp.since))
                 })
                 .max()?;
             (up, s.agents.away_since(agent).unwrap_or(now))
@@ -260,7 +260,7 @@ fn retired_at(s: &State, agent: &str, now: chrono::DateTime<chrono::Utc>) -> boo
     s.retires
         .values()
         .any(|r| r.request.agent == agent && r.removed() && since.is_none_or(|t| r.since >= t))
-        || (spawn.is_some_and(|sp| sp.result.is_some())
+        || (spawn.is_some_and(|sp| sp.result().is_some())
             && s.agents.away_since(agent).is_some()
             && crate::tree::may_retire(
                 &crate::tree::tree_of(s, &[agent.to_string()], now),
@@ -2175,8 +2175,8 @@ mod tests {
         );
         // A down agent's up stretch is its spawn's landing to its `gone`.
         let mut s = State::default();
-        let mut sp = spawn_of("agent:h/s/x-1", now - chrono::Duration::hours(2));
-        sp.answered = Some(now - chrono::Duration::hours(2));
+        let at = now - chrono::Duration::hours(2);
+        let sp = landed(spawn_of("agent:h/s/x-1", at), at);
         s.spawns.insert("p".into(), sp);
         s.agents
             .insert_away("agent:h/s/x-1".into(), now + chrono::Duration::hours(1));
@@ -2211,8 +2211,8 @@ mod tests {
         );
         assert_eq!(claim(&s, "h", &t, None, now), None, "up only later");
         let mut s = State::default();
-        let mut sp = spawn_of("agent:h/s/x-1", now + chrono::Duration::hours(2));
-        sp.answered = Some(now + chrono::Duration::hours(2));
+        let at = now + chrono::Duration::hours(2);
+        let sp = landed(spawn_of("agent:h/s/x-1", at), at);
         s.spawns.insert("p".into(), sp);
         s.agents
             .insert_away("agent:h/s/x-1".into(), now + chrono::Duration::hours(3));
@@ -3194,7 +3194,7 @@ mod tests {
         assert!(!retired(&up, a), "up again");
         let mut respawn = s.clone();
         let mut sp = crate::cache::tests::spawn(a, "h", true);
-        sp.result = None;
+        sp.set_result_for_test(None);
         respawn.spawns.insert("p".into(), sp);
         assert!(!retired(&respawn, a), "spawn in flight");
         let mut down = State::default();
@@ -3211,7 +3211,7 @@ mod tests {
         let mut open = State::default();
         open.agents.insert_away(a.into(), chrono::Utc::now());
         let mut sp = crate::cache::tests::spawn(a, "h", true);
-        sp.result = None;
+        sp.set_result_for_test(None);
         open.spawns.insert("p".into(), sp);
         assert!(
             !retired_at(&open, a, later),
@@ -3930,8 +3930,8 @@ mod tests {
     }
 
     fn spawn_of(agent: &str, since: chrono::DateTime<chrono::Utc>) -> crate::state::Spawn {
-        crate::state::Spawn {
-            request: crate::event::SpawnRequested {
+        crate::state::Spawn::requested(
+            crate::event::SpawnRequested {
                 name: "x".into(),
                 agent: agent.into(),
                 host: "h".into(),
@@ -3949,12 +3949,27 @@ mod tests {
                 expect: None,
                 why: String::new(),
             },
-            by: "agent:h/s/q".into(),
-            project: "p".into(),
-            result: None,
+            "agent:h/s/q".into(),
+            "p".into(),
             since,
-            answered: None,
-        }
+        )
+    }
+
+    fn landed(
+        mut sp: crate::state::Spawn,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> crate::state::Spawn {
+        sp.set_answer_for_test(
+            Some(crate::event::SpawnResult {
+                agent: sp.request.agent.clone(),
+                ok: true,
+                pane: None,
+                worktree: None,
+                error: None,
+            }),
+            Some(at),
+        );
+        sp
     }
 
     #[test]

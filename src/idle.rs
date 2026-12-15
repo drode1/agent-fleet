@@ -279,14 +279,7 @@ mod tests {
         .unwrap();
         s.spawns.insert(
             "sp".into(),
-            crate::state::Spawn {
-                request: req,
-                by: "agent:h/s/lead".into(),
-                project: "p".into(),
-                result: None,
-                since: t0(),
-                answered: None,
-            },
+            crate::state::Spawn::requested(req, "agent:h/s/lead".into(), "p".into(), t0()),
         );
     }
 

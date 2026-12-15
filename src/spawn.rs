@@ -1268,7 +1268,7 @@ pub fn decide(
             .spawns
             .values()
             .filter(|s| {
-                s.result.is_none()
+                s.result().is_none()
                     && s.request.profile == profile
                     && s.request.repo == issue.repo
                     && Utc::now() - s.since <= REQUEST_MAX_AGE
@@ -1650,8 +1650,7 @@ pub fn handoff_request(
         .filter(|l| is_agent_id(l))
         .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()));
     let worktree = sp
-        .result
-        .as_ref()
+        .result()
         .and_then(|r| r.worktree.clone())
         .or_else(|| old.worktree.clone())
         .context("the agent has no worktree to hand over")?;
@@ -1778,7 +1777,7 @@ pub async fn wait_result(client: &crate::client::Client, id: &str) -> Result<()>
     loop {
         match client.state().await {
             Ok(s) => {
-                if let Some(r) = s.spawns.get(id).and_then(|s| s.result.clone()) {
+                if let Some(r) = s.spawns.get(id).and_then(|s| s.result().cloned()) {
                     if r.ok {
                         println!(
                             "{} is up (pane {}, {})",
@@ -3486,6 +3485,117 @@ async fn reject(host: &Host, id: &str, sp: &Spawn, error: &str, s: &State) {
     }
 }
 
+/// Unanswered spawns this host started whose agent is already up: the old run's result was
+/// lost, so the new run adopts the live pane instead of calling the start lost.
+fn adoptable(state: &State, host: &str, session: &str, run: &str) -> Vec<String> {
+    state
+        .spawns
+        .iter()
+        .filter(|(id, sp)| {
+            sp.request.host == host
+                && sp.request.session == session
+                && state.spawn_phase(id) == crate::state::SpawnPhaseKind::Running
+                && sp.start().is_some_and(|started| started.run != run)
+                && state.agents.contains_key(&sp.request.agent)
+        })
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// The tree an up agent's lost spawn result should name: the tree the request itself names, or
+/// the one git still holds on the request's branch for a fresh spawn. Never the pane's current
+/// cwd: the agent may have moved after the spawn.
+async fn adopted_worktree(host: &Host, r: &SpawnRequested) -> Option<String> {
+    if let Some(w) = &r.worktree {
+        return Some(crate::scan::real(w));
+    }
+    let checkout = host.cfg.checkouts_now().ok()?.remove(&r.repo)?;
+    if r.in_place {
+        return Some(crate::scan::real(&checkout.to_string_lossy()));
+    }
+    let list = git(&checkout, &["worktree", "list", "--porcelain"])
+        .await
+        .ok()?;
+    crate::scan::parse_worktrees(&list)
+        .into_iter()
+        .find(|(_, _, branch)| branch.as_deref() == Some(r.branch.as_str()))
+        .map(|(path, _, _)| crate::scan::real(&path))
+}
+
+/// The pane the request's agent is up in, from herdr's own record: the replica may still name
+/// a pane that died while the host was down.
+async fn adopted_pane(host: &Host, r: &SpawnRequested) -> Option<String> {
+    let got = herdr_call(
+        &host.cfg.herdr_socket,
+        "agent.get",
+        json!({ "target": r.name }),
+    )
+    .await
+    .ok()?;
+    let agent = crate::host::running_agent(&got)?;
+    if agent["name"].as_str().is_some_and(|n| n != r.name) {
+        return None;
+    }
+    agent["pane_id"].as_str().map(str::to_string)
+}
+
+/// Answers a started spawn whose pane is already up. The pane alone proves nothing: a host that
+/// died between `agent.start` and the brief left an agent at an empty prompt, so adoption also
+/// needs the agent seen `working` since the start. What cannot be proved within
+/// `REQUEST_MAX_AGE` of the start is answered failed once, and no agent is touched.
+async fn adopt_started(host: &Host, id: &str, sp: &Spawn, state: &State, events: &[Event]) -> bool {
+    let r = &sp.request;
+    let Some(start) = sp.start() else {
+        return false;
+    };
+    let proof = if reached_working(events, &r.agent, start.at) {
+        (adopted_pane(host, r).await, adopted_worktree(host, r).await)
+    } else {
+        (None, None)
+    };
+    let (Some(pane), Some(worktree)) = proof else {
+        if Utc::now() - start.at > REQUEST_MAX_AGE {
+            let why =
+                "host restarted: the agent is up, but its brief, pane or worktree is unproven";
+            eprintln!("agent-fleet host: spawn {id}: {why}");
+            reject(host, id, sp, why, state).await;
+        }
+        return false;
+    };
+    // The fold refuses a success for a tree a retire owns (#505): wait for that retire to end,
+    // never send it every tick, and never undo a live agent.
+    if crate::state::retire_owns_landed(&state.retiring, r, Some(&worktree)) {
+        return false;
+    }
+    // Held to the end of the follow-up: it is never retried, so a drain waits for it.
+    let Some(_busy) = host.busy_guard(format!("adopt {id}")) else {
+        return false;
+    };
+    let e = host
+        .presence(Known::SpawnResult(SpawnResult {
+            agent: r.agent.clone(),
+            ok: true,
+            pane: Some(pane),
+            worktree: Some(worktree),
+            error: None,
+        }))
+        .re(id);
+    // Never spooled: a success the hub has not taken must not move tasks or close an agent.
+    if let Err(err) = host.client.write_unspooled(&e).await {
+        eprintln!("agent-fleet host: spawn {id}: adoption not written: {err:#}");
+        return false;
+    }
+    if let Err(err) = host.replica.lock().unwrap().append(&e.into_event()) {
+        eprintln!("agent-fleet host: replica append: {err}");
+    }
+    let landed = success_refused(host, id);
+    if landed == Some(true) {
+        return false;
+    }
+    finish_up(host, sp, landed == Some(false)).await;
+    true
+}
+
 /// Starts one spawn this process runs (#503). The batch came from one snapshot and runs
 /// serially, so the request is read from the log again first (#536): answered meanwhile —
 /// a retire's stale-claim resolution among them — it is left alone; claimed by another run's
@@ -3505,10 +3615,10 @@ async fn start_and_run(
     match host.view() {
         Ok(v) => match v.state.spawns.get(id) {
             Some(fresh) => {
-                if fresh.result.is_some() || v.state.agents.contains_key(&fresh.request.agent) {
+                if fresh.result().is_some() || v.state.agents.contains_key(&fresh.request.agent) {
                     return;
                 }
-                if v.state.spawn_started.contains_key(id) {
+                if fresh.start().is_some() {
                     // Another run started it: the next scan takes it as `lost`.
                     seen.remove(id);
                     return;
@@ -3567,11 +3677,6 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
     let mut made = Made::default();
     match run_spawn(host, r, &mut made, state).await {
         Ok(done) => {
-            let lead = r
-                .lead
-                .clone()
-                .filter(|l| is_agent_id(l))
-                .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()));
             let result = || {
                 host.presence(Known::SpawnResult(SpawnResult {
                     agent: r.agent.clone(),
@@ -3601,51 +3706,64 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
                 // Unverified: the new agent gets its work, the old one is not closed.
                 None => false,
             };
-            if let Some(level) = r.level {
-                host.publish(host.presence(Known::AgentRole(AgentRole {
-                    agent: r.agent.clone(),
-                    level: Some(level),
-                    lead: lead.clone(),
-                    domain: None,
-                })))
-                .await;
-            }
-            // A handoff moves what the old agent still owns now, not at the request.
-            let (tasks, tasks_known): (Vec<(String, Option<String>)>, bool) =
-                match (&r.replaces, host.view()) {
-                    (None, _) => (spawn_task(r).into_iter().map(|t| (t, None)).collect(), true),
-                    (Some(_), Ok(v)) => (handoff_attempts(&v.state, r), true),
-                    (Some(_), Err(e)) => {
-                        eprintln!("agent-fleet host: handoff of {}: no view: {e:#}", r.agent);
-                        (Vec::new(), false)
-                    }
-                };
-            let mut untransferred = Vec::new();
-            for (task, attempt) in &tasks {
-                if let Err(err) = assign_task(host, sp, task, attempt.as_deref()).await {
-                    eprintln!("agent-fleet host: task.assigned for {task} not written: {err:#}");
-                    if r.replaces.is_some() {
-                        untransferred.push(task.clone());
-                    }
-                }
-            }
-            // The old agent closes only once the start is verified and all its work moved; else
-            // it stays, and the lead hears why.
-            if let Some(old) = &r.replaces {
-                if landed && tasks_known && untransferred.is_empty() {
-                    close_replaced(host, old).await;
-                }
-                if let Some(m) = lead
-                    .as_deref()
-                    .and_then(|l| handoff_tell_result(r, l, &untransferred, tasks_known, landed))
-                {
-                    host.publish(host.presence(Known::MsgSent(m))).await;
-                }
-            }
+            finish_up(host, sp, landed).await;
         }
         Err(err) => {
             undo(host, r, &made).await;
             reject(host, id, sp, &tail(&format!("{err:#}")), state).await;
+        }
+    }
+}
+
+/// What an ok answer does next: the role the request asked for, the tasks, and the close of a
+/// replaced agent. Shared by a fresh start and an adopted one (#573). `landed` is whether the
+/// log is known to hold the success.
+async fn finish_up(host: &Host, sp: &Spawn, landed: bool) {
+    let r = &sp.request;
+    let lead = r
+        .lead
+        .clone()
+        .filter(|l| is_agent_id(l))
+        .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone()));
+    if let Some(level) = r.level {
+        host.publish(host.presence(Known::AgentRole(AgentRole {
+            agent: r.agent.clone(),
+            level: Some(level),
+            lead: lead.clone(),
+            domain: None,
+        })))
+        .await;
+    }
+    // A handoff moves what the old agent still owns now, not at the request.
+    let (tasks, tasks_known): (Vec<(String, Option<String>)>, bool) =
+        match (&r.replaces, host.view()) {
+            (None, _) => (spawn_task(r).into_iter().map(|t| (t, None)).collect(), true),
+            (Some(_), Ok(v)) => (handoff_attempts(&v.state, r), true),
+            (Some(_), Err(e)) => {
+                eprintln!("agent-fleet host: handoff of {}: no view: {e:#}", r.agent);
+                (Vec::new(), false)
+            }
+        };
+    let mut untransferred = Vec::new();
+    for (task, attempt) in &tasks {
+        if let Err(err) = assign_task(host, sp, task, attempt.as_deref()).await {
+            eprintln!("agent-fleet host: task.assigned for {task} not written: {err:#}");
+            if r.replaces.is_some() {
+                untransferred.push(task.clone());
+            }
+        }
+    }
+    // The old agent closes only once the start is verified and all its work moved; else
+    // it stays, and the lead hears why.
+    if let Some(old) = &r.replaces {
+        if landed && tasks_known && untransferred.is_empty() {
+            close_replaced(host, old).await;
+        }
+        if let Some(m) = lead
+            .as_deref()
+            .and_then(|l| handoff_tell_result(r, l, &untransferred, tasks_known, landed))
+        {
+            host.publish(host.presence(Known::MsgSent(m))).await;
         }
     }
 }
@@ -3668,7 +3786,7 @@ fn success_refused(host: &Host, id: &str) -> Option<bool> {
             v.state
                 .spawns
                 .get(id)
-                .is_some_and(|s| !s.result.as_ref().is_some_and(|x| x.ok)),
+                .is_some_and(|s| !s.result().is_some_and(|x| x.ok)),
         ),
         Err(e) => {
             eprintln!("agent-fleet host: spawn {id}: its success is unverified, no view: {e:#}");
@@ -3747,7 +3865,7 @@ fn never_started(
         ));
     }
     let min = chrono::Duration::minutes(prof.handoff_min.unwrap_or(5) as i64);
-    if sp.answered.is_some_and(|t| now - t > min) {
+    if sp.answered().is_some_and(|t| now - t > min) {
         return Some((
             StuckCause::Unknown,
             None,
@@ -3764,7 +3882,13 @@ fn never_started(
 /// does not block a retry.
 pub fn replacement_open(state: &State, agent: &str) -> bool {
     state.spawns.values().any(|s| {
-        s.request.replaces.as_deref() == Some(agent) && s.result.as_ref().is_none_or(|r| r.ok)
+        s.request.replaces.as_deref() == Some(agent)
+            && matches!(
+                s.phase().kind(),
+                crate::state::SpawnPhaseKind::Requested
+                    | crate::state::SpawnPhaseKind::Running
+                    | crate::state::SpawnPhaseKind::Up
+            )
     })
 }
 
@@ -3857,7 +3981,7 @@ async fn handoffs(
         let Some(sp) = state
             .spawns
             .values()
-            .filter(|s| s.request.agent == *id && s.result.as_ref().is_some_and(|r| r.ok))
+            .filter(|s| s.request.agent == *id && s.result().is_some_and(|r| r.ok))
             .max_by_key(|s| s.since)
         else {
             continue;
@@ -4189,14 +4313,14 @@ fn select(
     let mut todo = Vec::new();
     let mut lost = Vec::new();
     for (id, sp) in &state.spawns {
-        if sp.request.host != host || sp.request.session != session || sp.result.is_some() {
+        if sp.request.host != host || sp.request.session != session || sp.result().is_some() {
             continue;
         }
         // The agent is up: the request already ran and only its result was lost.
         if state.agents.contains_key(&sp.request.agent) {
             continue;
         }
-        match state.spawn_started.get(id) {
+        match sp.start() {
             // This process began it and is running it now.
             Some(started) if started.run == run => continue,
             Some(_) => {
@@ -4453,7 +4577,7 @@ pub async fn spawn_loop(host: Arc<Host>) {
             }
         };
         let (state, events) = (&view.state, &view.events);
-        seen.retain(|id| state.spawns.get(id).is_some_and(|s| s.result.is_none()));
+        seen.retain(|id| state.spawns.get(id).is_some_and(|s| s.result().is_none()));
         let (expired, todo, lost) = select(
             state,
             &host.cfg.host,
@@ -4465,6 +4589,11 @@ pub async fn spawn_loop(host: Arc<Host>) {
         for id in expired {
             if let Some(sp) = state.spawns.get(&id) {
                 reject(&host, &id, sp, SPAWN_EXPIRED, state).await;
+            }
+        }
+        for id in adoptable(state, &host.cfg.host, &host.cfg.session, &run) {
+            if let Some(sp) = state.spawns.get(&id) {
+                adopt_started(&host, &id, sp, state, events).await;
             }
         }
         for id in lost {
@@ -5910,7 +6039,7 @@ profile = ["devin", "codex", "agy"]
         .re(&req_ev.id)
         .into_event();
         s.apply(&res);
-        assert!(s.spawns[&req_ev.id].result.as_ref().unwrap().ok);
+        assert!(s.spawns[&req_ev.id].result().unwrap().ok);
         // A later event 25 h on prunes the finished spawn.
         let mut late = Envelope::new(
             actor(),
@@ -6747,13 +6876,13 @@ profile = "devin"
         r.agent = agent.into();
         let mut s = spawn_of(r);
         s.since = Utc::now() + chrono::Duration::seconds(secs);
-        s.result = Some(SpawnResult {
+        s.set_result_for_test(Some(SpawnResult {
             agent: agent.into(),
             ok: true,
             pane: None,
             worktree: Some(wt.into()),
             error: None,
-        });
+        }));
         s
     }
     fn state_with(spawns: Vec<Spawn>) -> State {
@@ -6846,7 +6975,7 @@ profile = "devin"
     fn a_borrowing_reviewer_in_a_submodule_holds_the_author_s_tree() {
         let mut rv = borrowing_reviewer(10);
         rv.request.worktree = Some("/w/src/platform".into());
-        rv.result.as_mut().unwrap().worktree = Some("/w/src/platform".into());
+        rv.result_mut_for_test().unwrap().worktree = Some("/w/src/platform".into());
         let mut s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
         assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
         let rv = "agent:h/s/s-rv12-01234567";
@@ -6865,7 +6994,7 @@ profile = "devin"
     fn a_borrowing_reviewer_holds_the_tree_named_in_its_spawn_even_across_path_spelling() {
         let mut rv = borrowing_reviewer(10);
         rv.request.worktree = Some("/private/w/src/platform".into());
-        rv.result.as_mut().unwrap().worktree = Some("/private/w/src/platform".into());
+        rv.result_mut_for_test().unwrap().worktree = Some("/private/w/src/platform".into());
         let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
         assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
     }
@@ -6902,7 +7031,7 @@ profile = "devin"
     fn an_unanswered_borrowing_reviewer_in_a_submodule_holds_the_author_s_tree() {
         let mut rv = borrowing_reviewer(10);
         rv.request.worktree = Some("/w/src/platform".into());
-        rv.result = None;
+        rv.set_result_for_test(None);
         let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
         assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
     }
@@ -6911,7 +7040,7 @@ profile = "devin"
     #[test]
     fn an_unanswered_borrowing_reviewer_holds_the_author_s_tree() {
         let mut rv = borrowing_reviewer(10);
-        rv.result = None;
+        rv.set_result_for_test(None);
         let s = state_with(vec![answered(req(None), "agent:h/s/dv", "/w", 0), rv]);
         assert_eq!(s.retire_target("agent:h/s/dv", "h"), None);
     }
@@ -6982,13 +7111,13 @@ profile = "devin"
         let mut old = req(Some(spelling));
         old.issue = None;
         let mut sp = spawn_of(old.clone());
-        sp.result = Some(SpawnResult {
+        sp.set_result_for_test(Some(SpawnResult {
             agent: old.agent.clone(),
             ok: true,
             pane: Some("w:1".into()),
             worktree: old.worktree.clone(),
             error: None,
-        });
+        }));
 
         hand_off(&host, &State::default(), &sp, "sonnet", "")
             .await
@@ -7135,7 +7264,7 @@ profile = "devin"
             None,
             "a reviewer is in the tree"
         );
-        rv.result = None; // requested, not answered yet: the pane that dies in that window
+        rv.set_result_for_test(None); // requested, not answered yet: the pane that dies in that window
         let s = state_with(vec![answered(req(None), "agent:h/s/a", "/w", 0), rv]);
         assert_eq!(
             s.retire_target("agent:h/s/a", "h"),
@@ -7158,14 +7287,7 @@ profile = "devin"
         }
     }
     fn spawn_of(r: SpawnRequested) -> Spawn {
-        Spawn {
-            request: r,
-            by: "agent:h/s/me".into(),
-            project: "p".into(),
-            result: None,
-            since: Utc::now(),
-            answered: None,
-        }
+        crate::state::Spawn::requested(r, "agent:h/s/me".into(), "p".into(), Utc::now())
     }
 
     fn result(h: &Host) -> Option<SpawnResult> {
@@ -7194,6 +7316,22 @@ profile = "devin"
         let sock = dir.join("herdr.sock");
         tokio::spawn(stub.clone().serve(UnixListener::bind(&sock).unwrap()));
         let host = host_at(dir, sock, act);
+        (host, stub)
+    }
+
+    /// `run` against a real hub, for a write that only counts once the hub takes it.
+    async fn run_hubbed(dir: &Path, script: &[(&str, Vec<Value>)]) -> (Arc<Host>, Arc<Stub>) {
+        let (_, stub) = run(dir, script).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hub = crate::hub::Hub::new(Store::open(&dir.join("hub.db")).unwrap()).unwrap();
+        let app = crate::hub::router(hub, "t".into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let host = Arc::new(Host::new(
+            host_cfg(dir, dir.join("herdr.sock"), false),
+            Client::new(&base, "t".into(), dir.join("spool-hubbed.jsonl")),
+            Store::open(&dir.join("replica-hubbed.db")).unwrap(),
+        ));
         (host, stub)
     }
 
@@ -9360,6 +9498,199 @@ profile = "devin"
         assert!(lost.is_empty());
     }
 
+    #[test]
+    fn a_started_spawn_whose_agent_is_up_is_adopted_not_lost() {
+        let mut s = State::default();
+        let ev =
+            Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(req(None)))).into_event();
+        s.apply(&ev);
+        let mut started = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnStarted(crate::event::SpawnStarted {
+                agent: "agent:h/s/dv-7".into(),
+                run: "old-run".into(),
+            }),
+        );
+        started.re = Some(ev.id.clone());
+        s.apply(&started.into_event());
+        let mut up = live_agent();
+        up.pane = Some("w:9".into());
+        s.agents.insert("agent:h/s/dv-7".into(), up);
+        assert_eq!(
+            adoptable(&s, "h", "s", "new-run"),
+            std::slice::from_ref(&ev.id)
+        );
+        assert!(
+            adoptable(&s, "h", "s", "old-run").is_empty(),
+            "this process's own start is still executing: adoption must not answer it early"
+        );
+        assert!(adoptable(&s, "other", "s", "new-run").is_empty());
+        assert!(adoptable(&s, "h", "other", "new-run").is_empty());
+        let mut seen = HashSet::new();
+        let (_, _, lost) = select(&s, "h", "s", "new-run", &mut seen, Utc::now());
+        assert!(lost.is_empty(), "an up agent is proof the start finished");
+        s.agents.remove("agent:h/s/dv-7");
+        assert!(adoptable(&s, "h", "s", "new-run").is_empty());
+    }
+
+    /// `spawn_of(r)` started by an old run `ago` minutes back, and the log that shows its agent
+    /// `working` since.
+    fn started_and_worked(r: SpawnRequested, ago: i64) -> (Spawn, Vec<Event>) {
+        let agent = r.agent.clone();
+        let mut sp = spawn_of(r);
+        sp.set_start_for_test("old-run", Utc::now() - chrono::Duration::minutes(ago));
+        let working = Envelope::new(
+            host_actor(),
+            "p",
+            Known::AgentState(crate::event::AgentStateChanged {
+                agent,
+                state: AgentState::Working,
+                session: None,
+            }),
+        )
+        .into_event();
+        (sp, vec![working])
+    }
+
+    #[tokio::test]
+    async fn an_unproven_brief_is_never_adopted_and_fails_once_the_grace_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _stub) = run(dir.path(), &[]).await;
+        let mut r = req(None);
+        r.worktree = Some(dir.path().to_string_lossy().into_owned());
+        let mut state = State::default();
+        let mut up = live_agent();
+        up.pane = Some("w:9".into());
+        state.agents.insert(r.agent.clone(), up);
+        let (sp, _) = started_and_worked(r.clone(), 1);
+        assert!(!adopt_started(&host, "req1", &sp, &state, &[]).await);
+        assert!(result(&host).is_none(), "still inside the grace: wait");
+        let (old, _) = started_and_worked(r, 60);
+        assert!(!adopt_started(&host, "req1", &old, &state, &[]).await);
+        let got = result(&host).unwrap();
+        assert!(!got.ok, "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn adoption_publishes_the_result_from_the_pane_and_branch_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt-adopted");
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&co)
+            .args(["worktree", "add", wt.to_str().unwrap(), "-b", "dv-7"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let got = json!({ "result": { "agent": {
+            "agent": "devin",
+            "name": "dv-7",
+            "pane_id": "w:9",
+            "workspace_id": "ws9"
+        } } });
+        let (host, _stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+        let r = req(None);
+        let (sp, events) = started_and_worked(r.clone(), 1);
+        let mut state = State::default();
+        let mut up = live_agent();
+        up.kind = Some("devin".into());
+        up.pane = Some("w:9".into());
+        state.agents.insert(r.agent.clone(), up);
+        assert!(adopt_started(&host, "req1", &sp, &state, &events).await);
+        let result = result(&host).unwrap();
+        assert!(result.ok, "{result:?}");
+        assert_eq!(result.pane.as_deref(), Some("w:9"));
+        assert_eq!(
+            result.worktree.as_deref(),
+            Some(crate::scan::real(wt.to_str().unwrap()).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn adoption_does_what_a_success_does_and_waits_out_a_retire() {
+        let dir = tempfile::tempdir().unwrap();
+        let wt = checkout(dir.path()).join("wt-adopted");
+        std::fs::create_dir(&wt).unwrap();
+        let got = json!({ "result": { "agent": {
+            "agent": "devin", "name": "dv-7", "pane_id": "w:9", "workspace_id": "ws9"
+        } } });
+        let (host, _stub) = run_hubbed(dir.path(), &[("agent.get", vec![got.clone(), got])]).await;
+        let mut r = req(None);
+        r.worktree = Some(wt.to_string_lossy().into_owned());
+        r.level = Some(crate::event::Level::Implementer);
+        let (sp, events) = started_and_worked(r.clone(), 1);
+        let mut state = State::default();
+        let mut up = live_agent();
+        up.pane = Some("w:9".into());
+        state.agents.insert(r.agent.clone(), up);
+
+        let mut owned = state.clone();
+        owned.retiring.insert(
+            crate::state::worktree_key("h", &crate::scan::real(&wt.to_string_lossy())),
+            crate::state::RetiringTree {
+                by: "agent:h/s/me".into(),
+                at: Utc::now(),
+                agent: None,
+            },
+        );
+        assert!(!adopt_started(&host, "req1", &sp, &owned, &events).await);
+        assert!(result(&host).is_none(), "a success the fold would refuse");
+
+        assert!(adopt_started(&host, "req1", &sp, &state, &events).await);
+        assert!(result(&host).unwrap().ok);
+        assert!(
+            host.replica
+                .lock()
+                .unwrap()
+                .all()
+                .unwrap()
+                .iter()
+                .any(|e| matches!(
+                    &e.body,
+                    Body::Known(Known::AgentRole(d)) if d.agent == r.agent
+                )),
+            "the role the request asked for"
+        );
+    }
+
+    #[tokio::test]
+    async fn adoption_reads_the_pane_from_herdr_not_from_presence() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = checkout(dir.path());
+        let wt = co.join("wt-adopted");
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&co)
+            .args(["worktree", "add", wt.to_str().unwrap(), "-b", "dv-7"])
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let got = json!({ "result": { "agent": {
+            "agent": "devin",
+            "name": "dv-7",
+            "pane_id": "w:10",
+            "workspace_id": "ws10"
+        } } });
+        let (host, stub) = run_hubbed(dir.path(), &[("agent.get", vec![got])]).await;
+        let r = req(None);
+        let (sp, events) = started_and_worked(r.clone(), 1);
+        let mut state = State::default();
+        let mut up = live_agent();
+        up.kind = Some("devin".into());
+        up.pane = Some("w:dead".into());
+        state.agents.insert(r.agent.clone(), up);
+        assert!(adopt_started(&host, "req1", &sp, &state, &events).await);
+        assert!(stub.calls().contains(&"agent.get".to_string()));
+        let result = result(&host).unwrap();
+        assert_eq!(result.pane.as_deref(), Some("w:10"));
+        assert_eq!(
+            result.worktree.as_deref(),
+            Some(crate::scan::real(wt.to_str().unwrap()).as_str())
+        );
+    }
+
     /// The run of every `spawn.started` the replica holds.
     fn started_recorded(h: &Host) -> Vec<String> {
         h.replica
@@ -9792,6 +10123,58 @@ profile = "devin"
     }
 
     #[test]
+    fn replacement_open_reads_the_spawn_phase_not_the_answer_fields() {
+        let mut s = State::default();
+        let mut r = req(None);
+        r.replaces = Some("agent:h/s/dv-7".into());
+        let ev = Envelope::new(actor(), "p", Known::SpawnRequested(Box::new(r))).into_event();
+        s.apply(&ev);
+        assert!(
+            replacement_open(&s, "agent:h/s/dv-7"),
+            "requested is in flight"
+        );
+        let mut started = Envelope::new(
+            host_actor(),
+            "p",
+            Known::SpawnStarted(crate::event::SpawnStarted {
+                agent: "agent:h/s/dv-7".into(),
+                run: "run1".into(),
+            }),
+        );
+        started.re = Some(ev.id.clone());
+        s.apply(&started.into_event());
+        assert!(
+            replacement_open(&s, "agent:h/s/dv-7"),
+            "running is in flight"
+        );
+        let answer = |ok: bool, error: Option<&str>| {
+            Envelope::new(
+                host_actor(),
+                "p",
+                Known::SpawnResult(SpawnResult {
+                    agent: "agent:h/s/dv-7".into(),
+                    ok,
+                    pane: None,
+                    worktree: None,
+                    error: error.map(str::to_string),
+                }),
+            )
+            .re(&ev.id)
+            .into_event()
+        };
+        s.apply(&answer(false, Some("x")));
+        assert!(
+            !replacement_open(&s, "agent:h/s/dv-7"),
+            "failed is terminal"
+        );
+        s.apply(&answer(true, None));
+        assert!(
+            replacement_open(&s, "agent:h/s/dv-7"),
+            "the up correction is a successful replacement"
+        );
+    }
+
+    #[test]
     fn a_handed_off_root_coordinator_is_briefed_as_one() {
         let c = cfg(CFG).unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -9842,13 +10225,13 @@ profile = "devin"
         let mut r = req(None);
         r.in_place = true;
         let mut sp = spawn_of(r);
-        sp.result = Some(SpawnResult {
+        sp.set_result_for_test(Some(SpawnResult {
             agent: sp.request.agent.clone(),
             ok: true,
             pane: Some("w:1".into()),
             worktree: Some("/main".into()),
             error: None,
-        });
+        }));
         let out = handoff_request(
             &State::default(),
             &c,
@@ -9908,13 +10291,13 @@ profile = "devin"
         // 32 characters: the longest name a titled spawn derives.
         r.name = "dv-directory-sort-new-options-an".into();
         let mut sp = spawn_of(r);
-        sp.result = Some(SpawnResult {
+        sp.set_result_for_test(Some(SpawnResult {
             agent: sp.request.agent.clone(),
             ok: true,
             pane: Some("w:1".into()),
             worktree: Some("/w".into()),
             error: None,
-        });
+        }));
         let to = |sp: &Spawn| {
             handoff_request(
                 &State::default(),
@@ -9940,20 +10323,17 @@ profile = "devin"
         std::fs::write(dir.path().join("b.md"), "@@NAME@@").unwrap();
         let mut r = req(None);
         r.profile = "devin".into();
-        let sp = Spawn {
-            request: r,
-            by: "agent:h/s/me".into(),
-            project: "p".into(),
-            result: Some(SpawnResult {
-                agent: "agent:h/s/dv-7".into(),
-                ok: true,
-                pane: Some("w:1".into()),
-                worktree: Some("/w".into()),
-                error: None,
-            }),
-            since: Utc::now(),
-            answered: Some(Utc::now()),
-        };
+        let sp = crate::state::Spawn::requested(r, "agent:h/s/me".into(), "p".into(), Utc::now())
+            .with_answer_for_test(
+                Some(SpawnResult {
+                    agent: "agent:h/s/dv-7".into(),
+                    ok: true,
+                    pane: Some("w:1".into()),
+                    worktree: Some("/w".into()),
+                    error: None,
+                }),
+                Some(Utc::now()),
+            );
         // --to devin would regenerate dv-7, the very agent being replaced: a handoff to its own
         // profile is a fresh session of it under the next free generation (#457).
         let to_own = |state: &State, sp: &Spawn| {
@@ -10041,20 +10421,22 @@ profile = "devin"
                     usage: None,
                 },
             );
-            Spawn {
-                request: r,
-                by: "agent:h/s/me".into(),
-                project: "p".into(),
-                result: Some(SpawnResult {
+            crate::state::Spawn::requested(
+                r,
+                "agent:h/s/me".into(),
+                "p".into(),
+                Utc::now() - chrono::Duration::hours(1),
+            )
+            .with_answer_for_test(
+                Some(SpawnResult {
                     agent: "agent:h/s/dv-7".into(),
                     ok: true,
                     pane: Some("w:1".into()),
                     worktree: Some("/w".into()),
                     error: None,
                 }),
-                since: Utc::now() - chrono::Duration::hours(1),
-                answered: Some(Utc::now() - chrono::Duration::minutes(30)),
-            }
+                Some(Utc::now() - chrono::Duration::minutes(30)),
+            )
         };
         let mut s = State::default();
         s.quotas.insert(

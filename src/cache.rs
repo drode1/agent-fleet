@@ -267,7 +267,7 @@ fn names_on(s: &State, host: Option<&str>) -> BTreeMap<String, Option<String>> {
         .values()
         .filter(|sp| host.is_none_or(|h| sp.request.host == h))
     {
-        match &sp.result {
+        match sp.result() {
             Some(r) if !r.ok => continue,
             Some(_) => {
                 proven.insert(&sp.request.agent);
@@ -310,7 +310,7 @@ pub fn in_use(s: &State, agent: &str) -> bool {
 pub fn respawning(s: &State, agent: &str) -> bool {
     s.spawns
         .values()
-        .any(|sp| sp.request.agent == agent && sp.result.is_none())
+        .any(|sp| sp.request.agent == agent && sp.result().is_none())
 }
 
 /// The cache dirs under `root` that `agent` alone is proven to own (`owned_in`): what a
@@ -384,8 +384,8 @@ pub(crate) mod tests {
     pub(crate) fn spawn(agent: &str, host: &str, ok: bool) -> Spawn {
         let name = agent.rsplit('/').next().unwrap().to_string();
         let session = agent.rsplit('/').nth(1).unwrap().to_string();
-        Spawn {
-            request: SpawnRequested {
+        crate::state::Spawn::requested(
+            SpawnRequested {
                 name,
                 agent: agent.into(),
                 host: host.into(),
@@ -403,18 +403,20 @@ pub(crate) mod tests {
                 expect: None,
                 why: "test".into(),
             },
-            by: "agent:h/s/coord".into(),
-            project: "default".into(),
-            result: Some(SpawnResult {
+            "agent:h/s/coord".into(),
+            "default".into(),
+            Utc::now(),
+        )
+        .with_answer_for_test(
+            Some(SpawnResult {
                 agent: agent.into(),
                 ok,
                 pane: Some("1:1".into()),
                 worktree: Some("/w".into()),
                 error: None,
             }),
-            since: Utc::now(),
-            answered: Some(Utc::now()),
-        }
+            Some(Utc::now()),
+        )
     }
 
     #[test]
@@ -645,7 +647,7 @@ pub(crate) mod tests {
         s.agents.clear();
         // A spawn of an overlapping name, not yet answered.
         let mut sp = spawn("agent:h/one/dv-1-shots", "h", true);
-        sp.result = None;
+        sp.set_result_for_test(None);
         s.spawns.insert("p".into(), sp);
         assert!(owned_in(&s, "h", d.path()).is_empty(), "in-flight claimant");
     }
@@ -680,7 +682,7 @@ pub(crate) mod tests {
             "the retire of the agent itself, while its pane still stands"
         );
         let mut sp = spawn(id, "h", true);
-        sp.result = None;
+        sp.set_result_for_test(None);
         s.spawns.insert("again".into(), sp);
         assert!(
             owned_by(&s, "h", d.path(), id, true).is_empty(),

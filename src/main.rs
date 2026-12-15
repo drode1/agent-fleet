@@ -3250,7 +3250,7 @@ async fn main() -> Result<()> {
                             .values()
                             .filter(|sp| sp.request.host == host)
                             .filter(|sp| {
-                                sp.result.as_ref().is_some_and(|r| {
+                                sp.result().is_some_and(|r| {
                                     r.ok && r
                                         .worktree
                                         .as_deref()
@@ -3803,7 +3803,7 @@ async fn main() -> Result<()> {
                 bail!("{agent} is already up");
             }
             if state.spawns.values().any(|s| {
-                s.result.is_none()
+                s.result().is_none()
                     && s.request.agent == agent
                     && Utc::now() - s.since <= spawn::REQUEST_MAX_AGE
             }) {

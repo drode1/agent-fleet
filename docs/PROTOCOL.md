@@ -106,7 +106,7 @@ allowed writers, ULID ids, `v: 1`, no unknown envelope keys, and a size limit.
 | | `msg.read` | — | re = the send | agent (the recipient) |
 | | `handoff` | to, next, done?, evidence[], learned? | task | agent |
 | spawn | `spawn.requested` | name, agent, host, session, repo, issue?, branch, profile, brief, level?, lead?, worktree?, in_place?, replaces?, expect? ({seconds, source}), why | re? (a `spawn.queued`: this is its retry — the request is the entry's `started` close, and one naming a `Left` entry never existed) | agent, host |
-| | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is answered `host restarted`, never run again; one no process started is run | re = the request | host |
+| | `spawn.started` | agent, run — the host began the request and will run it, written before it touches a worktree, pane or agent; `run` is the host process. Folds only from the host the request names, once, before an answer. A request an earlier host process started and that is unanswered when the host restarts is adopted and answered ok when its agent is already up and was seen `working` since the start (its pane from herdr, its worktree from the request or the request branch), and the success then does what any success does (role, tasks, closing a replaced agent); while a retire owns that tree it waits for the retire to end. An agent that is up but not provably briefed, or whose pane or tree cannot be proved, is answered failed 15 minutes after the start, and left running. With no agent up it is answered `host restarted`, never run again; one no process started is run | re = the request | host |
 | | `spawn.result` | agent, ok, pane?, worktree?, error? — folds only from the host the request names, for the agent it names; the spawn table (`spawn_next`) refuses a second answer, except that an ok after `expired` or a failure is a correction to up. Because replica order is not causal, an answer that folds before its request is held, and the held answers apply through the same table, in order, when the request lands | re = the request | host |
 | | `spawn.queued` | target, args, host, dir, reason — a spawn refused for the host's load, disk, memory or swap limit, kept for `host` to retry. The entry is one state machine: `Waiting` (tries so far) → `Trying` (the `spawn.retry` attempt) → `Left` (the outcome and whether the requester was told); a `Left` entry is kept a day, like an answered spawn | | agent, host |
 | | `spawn.retry` | attempt — the entry's host claims attempt `attempt` before it runs it; a host that stops mid-attempt leaves the entry `Trying` (retried after the claim goes stale), never an unwritten retry. An attempt no newer than the last one claimed is refused | re = the `spawn.queued` | host |
@@ -411,7 +411,8 @@ ULID that arrives late is still returned after the cursor, so a follower never m
 ## State
 
 `GET /state` returns `hosts`, `agents` (state + since), `roles` (level, lead, domain, by, since)
-keyed by agent id, `spawns` (the request, who asked, the result) keyed by `spawn.requested` id
+keyed by agent id, `spawns` (the request, who asked, the result and answer time) keyed by
+`spawn.requested` id, `spawn_started` (the run and time of each started one)
 — kept for 24 h after its answer (or its request, when unanswered), and never while the agent
 is still up — `early_spawn_results` (answers whose request has not folded yet, kept the same 24 h)
 — `spawned` (every agent a spawn answered `ok`, the compact indefinite proof cache
@@ -433,6 +434,13 @@ also carries the flat `state`, `owner` and `assigned_at` compatibility view read
 event id, every tell (`mail`, keyed by its `msg.sent` id, with one state: below), `escalated`
 (tells handed back to their sender as `UNREAD`, while queued), `gone` (when each agent not up
 went down, 24 h), the id of the `last` event folded, and the `unknown` count.
+
+A spawn is one stored phase — `requested`, `running`, `up`, `failed` or `expired` — not a set
+of independently nullable fields. Its fold moves `requested` to `running` on the one legal
+`spawn.started`; `running` to `up`, `failed` or `expired` on the one legal answer; and a
+`failed` or `expired` answer to `up` when the same host later corrects it with an ok result.
+The wire keeps the older shape (`result`, `answered`, `spawn_started`) so mixed-version peers
+can read one another, but the reducer carries each phase's data only on that phase.
 
 A tell's state, with the only moves the fold makes (any other event leaves it as it is):
 

@@ -118,6 +118,7 @@ pub struct State {
     #[serde(default)]
     pub early_spawn_results: BTreeMap<String, Vec<EarlySpawnResult>>,
     /// The `spawn.started` of each spawn its host began, by the request id; pruned with it (#503).
+    /// The wire copy of `Running` (#573): older peers read it, `read_starts` reads it back.
     #[serde(default)]
     pub spawn_started: BTreeMap<String, SpawnStart>,
     /// Spawns refused for machine pressure and waiting to start, by their `spawn.queued` id;
@@ -361,9 +362,9 @@ pub struct DiskSweep {
 }
 
 fn respawned(spawns: &BTreeMap<String, Spawn>, agent: &str, since: DateTime<Utc>) -> bool {
-    spawns.values().any(|s| {
-        s.request.agent == agent && s.since > since && s.result.as_ref().is_none_or(|r| r.ok)
-    })
+    spawns
+        .values()
+        .any(|s| s.request.agent == agent && s.since > since && s.result().is_none_or(|r| r.ok))
 }
 
 pub const UPDATE_KEPT: chrono::Duration = chrono::Duration::hours(24);
@@ -472,7 +473,7 @@ fn retire_owns_path(retiring: &BTreeMap<String, RetiringTree>, host: &str, claim
 /// Whether a retire owns the tree an ok answer is for: by the answer's spelling, or by the
 /// request's claim. A handoff request may spell its tree through a symlink; the host answers
 /// with the canonical spelling a retire's claim keys by.
-fn retire_owns_landed(
+pub(crate) fn retire_owns_landed(
     retiring: &BTreeMap<String, RetiringTree>,
     r: &SpawnRequested,
     landed: Option<&str>,
@@ -1121,10 +1122,148 @@ pub struct Unmanaged {
     pub since: DateTime<Utc>,
 }
 
-/// A `spawn.requested` and the `spawn.result` that answered it. `by` and `project` come from the
-/// request's envelope.
+/// A `spawn.requested` and the explicit phase it is in (#503, #573). `by` and `project` come
+/// from the request's envelope. The answer's result and time live together on the terminal
+/// phase, and the host run lives on `Running`: no combination the machine cannot reach is
+/// representable.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(from = "SpawnWire", into = "SpawnWire")]
+#[schemars(with = "SpawnWire")]
 pub struct Spawn {
+    pub request: SpawnRequested,
+    /// Who asked (the request's actor id).
+    pub by: String,
+    pub project: String,
+    /// The request's `ts`.
+    pub since: DateTime<Utc>,
+    phase: SpawnPhase,
+}
+
+impl Spawn {
+    pub fn requested(
+        request: SpawnRequested,
+        by: String,
+        project: String,
+        since: DateTime<Utc>,
+    ) -> Self {
+        Self {
+            request,
+            by,
+            project,
+            since,
+            phase: SpawnPhase::Requested,
+        }
+    }
+
+    /// Where this record is in its machine.
+    pub fn phase(&self) -> &SpawnPhase {
+        &self.phase
+    }
+
+    /// The answer's result, once a terminal phase carries one.
+    pub fn result(&self) -> Option<&SpawnResult> {
+        match &self.phase {
+            SpawnPhase::Up { answer }
+            | SpawnPhase::Failed { answer }
+            | SpawnPhase::Expired { answer } => Some(&answer.result),
+            SpawnPhase::Requested | SpawnPhase::Running { .. } => None,
+        }
+    }
+
+    /// The answering event's `ts`; finished spawns are pruned 24 h after it.
+    pub fn answered(&self) -> Option<DateTime<Utc>> {
+        match &self.phase {
+            SpawnPhase::Up { answer }
+            | SpawnPhase::Failed { answer }
+            | SpawnPhase::Expired { answer } => Some(answer.at),
+            SpawnPhase::Requested | SpawnPhase::Running { .. } => None,
+        }
+    }
+
+    /// The host process and time on `Running`.
+    pub fn start(&self) -> Option<&SpawnStart> {
+        match &self.phase {
+            SpawnPhase::Running { start } => Some(start),
+            _ => None,
+        }
+    }
+
+    /// Fixtures only: put the record on `Running`.
+    #[cfg(test)]
+    pub(crate) fn set_start_for_test(&mut self, run: &str, at: DateTime<Utc>) {
+        self.phase = SpawnPhase::Running {
+            start: SpawnStart {
+                run: run.into(),
+                at,
+            },
+        };
+    }
+
+    /// Fixtures only: give the record the terminal phase its answer describes.
+    #[cfg(test)]
+    pub(crate) fn with_answer_for_test(
+        mut self,
+        result: Option<SpawnResult>,
+        answered: Option<DateTime<Utc>>,
+    ) -> Self {
+        self.set_answer_for_test(result, answered);
+        self
+    }
+
+    /// Fixtures only: mutate the answer without pretending the machine took a move.
+    #[cfg(test)]
+    pub(crate) fn set_answer_for_test(
+        &mut self,
+        result: Option<SpawnResult>,
+        answered: Option<DateTime<Utc>>,
+    ) {
+        self.phase = match result {
+            Some(result) => terminal_answer(result, answered.unwrap_or(self.since)),
+            None => SpawnPhase::Requested,
+        };
+    }
+
+    /// Fixtures only: edit the terminal answer's result in place.
+    #[cfg(test)]
+    pub(crate) fn result_mut_for_test(&mut self) -> Option<&mut SpawnResult> {
+        match &mut self.phase {
+            SpawnPhase::Up { answer }
+            | SpawnPhase::Failed { answer }
+            | SpawnPhase::Expired { answer } => Some(&mut answer.result),
+            SpawnPhase::Requested | SpawnPhase::Running { .. } => None,
+        }
+    }
+
+    /// Fixtures only: replace just the answer's result, keeping its time when there is one.
+    #[cfg(test)]
+    pub(crate) fn set_result_for_test(&mut self, result: Option<SpawnResult>) {
+        let at = self.answered().unwrap_or(self.since);
+        self.set_answer_for_test(result, Some(at));
+    }
+
+    /// Fixtures only: move the answer's time when the record carries one.
+    #[cfg(test)]
+    pub(crate) fn set_answered_for_test(&mut self, at: Option<DateTime<Utc>>) {
+        if let (Some(result), Some(at)) = (self.result().cloned(), at) {
+            self.set_answer_for_test(Some(result), Some(at));
+        }
+    }
+}
+
+/// The answer a terminal spawn phase carries: one value, never a result and its time in two
+/// independent fields.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SpawnAnswer {
+    pub result: SpawnResult,
+    /// The answering event's `ts`.
+    pub at: DateTime<Utc>,
+}
+
+/// What `/state` shows: the shape older peers read and write; the start of a running spawn is
+/// `State::spawn_started`. Inside the reducer it is one phase.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[schemars(rename = "Spawn")]
+pub struct SpawnWire {
     pub request: SpawnRequested,
     /// Who asked (the request's actor id).
     pub by: String,
@@ -1136,6 +1275,54 @@ pub struct Spawn {
     /// The answering event's `ts`; finished spawns are pruned 24 h after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered: Option<DateTime<Utc>>,
+}
+
+fn terminal_answer(result: SpawnResult, at: DateTime<Utc>) -> SpawnPhase {
+    let up = result.ok;
+    let expired = result.error.as_deref() == Some(SPAWN_EXPIRED);
+    let answer = SpawnAnswer { result, at };
+    if up {
+        SpawnPhase::Up { answer }
+    } else if expired {
+        SpawnPhase::Expired { answer }
+    } else {
+        SpawnPhase::Failed { answer }
+    }
+}
+
+impl From<SpawnWire> for Spawn {
+    fn from(w: SpawnWire) -> Self {
+        let phase = match w.result {
+            Some(result) => terminal_answer(result, w.answered.unwrap_or(w.since)),
+            None => SpawnPhase::Requested,
+        };
+        Self {
+            request: w.request,
+            by: w.by,
+            project: w.project,
+            since: w.since,
+            phase,
+        }
+    }
+}
+
+impl From<Spawn> for SpawnWire {
+    fn from(s: Spawn) -> Self {
+        let (result, answered) = match s.phase {
+            SpawnPhase::Up { answer }
+            | SpawnPhase::Failed { answer }
+            | SpawnPhase::Expired { answer } => (Some(answer.result), Some(answer.at)),
+            SpawnPhase::Running { .. } | SpawnPhase::Requested => (None, None),
+        };
+        Self {
+            request: s.request,
+            by: s.by,
+            project: s.project,
+            result,
+            since: s.since,
+            answered,
+        }
+    }
 }
 
 /// A `spawn.result` that folded before the request it answers. Whether its writer may answer is
@@ -1152,10 +1339,33 @@ pub struct EarlySpawnResult {
 /// The `answered` error of a spawn that ran out of time before its host began it.
 pub const SPAWN_EXPIRED: &str = "expired";
 
-/// Where a spawn request stands (#503). Never stored beside the record it describes: `State::
-/// spawn_phase` derives it from the answer and the start.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where a spawn request stands (#503). This is the stored machine value: the data of a state
+/// exists only on that state. `SpawnPhaseKind` is its data-free projection for the transition
+/// table and readers that compare states.
+#[derive(Debug, Clone, PartialEq)]
 pub enum SpawnPhase {
+    Requested,
+    Running { start: SpawnStart },
+    Up { answer: SpawnAnswer },
+    Failed { answer: SpawnAnswer },
+    Expired { answer: SpawnAnswer },
+}
+
+impl SpawnPhase {
+    pub fn kind(&self) -> SpawnPhaseKind {
+        match self {
+            Self::Requested => SpawnPhaseKind::Requested,
+            Self::Running { .. } => SpawnPhaseKind::Running,
+            Self::Up { .. } => SpawnPhaseKind::Up,
+            Self::Failed { .. } => SpawnPhaseKind::Failed,
+            Self::Expired { .. } => SpawnPhaseKind::Expired,
+        }
+    }
+}
+
+/// The data-free spawn state the transition table matches on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnPhaseKind {
     Requested,
     Running,
     Up,
@@ -1173,8 +1383,8 @@ pub enum SpawnStep {
 }
 
 /// The spawn transition table. A pair it does not list is refused; no side effects.
-pub fn spawn_next(from: SpawnPhase, step: SpawnStep) -> Option<SpawnPhase> {
-    use SpawnPhase as P;
+pub fn spawn_next(from: SpawnPhaseKind, step: SpawnStep) -> Option<SpawnPhaseKind> {
+    use SpawnPhaseKind as P;
     use SpawnStep as T;
     match (from, step) {
         (P::Requested, T::Start) => Some(P::Running),
@@ -2168,7 +2378,7 @@ impl State {
             .filter(|sp| {
                 sp.request.replaces.as_deref() == Some(agent)
                     && sp.by == format!("host:{}", sp.request.host)
-                    && sp.result.as_ref().is_some_and(|r| r.ok)
+                    && sp.result().is_some_and(|r| r.ok)
             })
             .max_by_key(|sp| sp.since)
     }
@@ -2676,14 +2886,14 @@ impl State {
     fn reviews_pr(&self, sp: &Spawn, repo: &str, pr: u64) -> bool {
         let text = self.spawn_text(sp);
         if crate::review::made(sp) {
-            return sp.result.as_ref().is_some_and(|r| r.ok)
+            return sp.result().is_some_and(|r| r.ok)
                 && text.contains(&format!("{}#{pr}", repo.to_ascii_lowercase()));
         }
         let names = text
             .match_indices(&format!("#{pr}"))
             .any(|(i, m)| !text[i + m.len()..].starts_with(|c: char| c.is_ascii_digit()));
         sp.request.profile == "reviewer"
-            && sp.result.as_ref().is_some_and(|r| r.ok)
+            && sp.result().is_some_and(|r| r.ok)
             && sp.request.repo.eq_ignore_ascii_case(repo)
             && self.lead_or_root(&sp.by)
             && names
@@ -2757,8 +2967,8 @@ impl State {
     /// answer is timestamped no later than that, and a legacy lead/root spawn's writer already
     /// held the authorizing role then.
     fn reviews_pr_before(&self, sp: &Spawn, repo: &str, pr: u64, at: DateTime<Utc>) -> bool {
-        let proved = sp.result.as_ref().is_some_and(|r| r.ok)
-            && sp.answered.is_some_and(|answered| answered <= at);
+        let proved = sp.result().is_some_and(|r| r.ok)
+            && sp.answered().is_some_and(|answered| answered <= at);
         if !proved {
             return false;
         }
@@ -3293,7 +3503,7 @@ impl State {
                     // answered; a later tell is the old attempt's evidence, not the new head.
                     let predecessor_handoff = self
                         .successful_replacement_spawn_of(&e.actor.id)
-                        .and_then(|sp| sp.answered);
+                        .and_then(Spawn::answered);
                     let worker = self
                         .prs
                         .get(&key)
@@ -3344,14 +3554,14 @@ impl State {
                             at: ts,
                         },
                     ));
-                    if let Some(result) = sp.result.clone() {
+                    if let Some(result) = sp.result().cloned() {
                         one.push((
                             key.clone(),
                             PrEvent::ReviewerSpawnResult {
                                 spawn: e.id.clone(),
                                 ok: result.ok,
                                 error: result.error,
-                                at: sp.answered.unwrap_or(ts),
+                                at: sp.answered().unwrap_or(ts),
                             },
                         ));
                     }
@@ -3363,7 +3573,7 @@ impl State {
             Known::SpawnResult(d) => {
                 if let Some(re) = &e.re
                     && let Some(sp) = self.spawns.get(re)
-                    && sp.result.as_ref() == Some(d)
+                    && sp.result() == Some(d)
                     && crate::review::made(sp)
                     && let Some((worker, slug, pr, _sha)) =
                         crate::review::made_parts(&sp.request.why)
@@ -3709,7 +3919,7 @@ impl State {
                         continue;
                     }
                     current = advanced;
-                    if let Some(result) = sp.result.clone() {
+                    if let Some(result) = sp.result().cloned() {
                         current = crate::pr_lifecycle::next(
                             &key,
                             &current,
@@ -3717,7 +3927,7 @@ impl State {
                                 spawn: id,
                                 ok: result.ok,
                                 error: result.error,
-                                at: sp.answered.unwrap_or(sp.since),
+                                at: sp.answered().unwrap_or(sp.since),
                             },
                         );
                     }
@@ -5061,20 +5271,21 @@ impl State {
             // Only the host it names may start its spawn, for the agent it asked for, before
             // an answer (#503).
             Known::SpawnStarted(d) => {
-                if let Some(re) = &e.re
-                    && self.spawns.get(re).is_some_and(|s| {
+                let legal = e.re.as_ref().is_some_and(|re| {
+                    self.spawns.get(re).is_some_and(|s| {
                         e.actor.id == format!("host:{}", s.request.host)
                             && d.agent == s.request.agent
-                    })
-                    && spawn_next(self.spawn_phase(re), SpawnStep::Start).is_some()
-                {
-                    self.spawn_started.insert(
-                        re.clone(),
-                        SpawnStart {
-                            run: d.run.clone(),
-                            at: ts,
-                        },
-                    );
+                    }) && spawn_next(self.spawn_phase(re), SpawnStep::Start).is_some()
+                });
+                if legal && let Some(re) = &e.re {
+                    let start = SpawnStart {
+                        run: d.run.clone(),
+                        at: ts,
+                    };
+                    if let Some(s) = self.spawns.get_mut(re) {
+                        self.spawn_started.insert(re.clone(), start.clone());
+                        s.phase = SpawnPhase::Running { start };
+                    }
                 }
             }
             // Only the host it names may answer, for the agent it asked for, and only where the
@@ -5370,7 +5581,7 @@ impl State {
         self.spawns.retain(|_, s| {
             agents.contains_key(&s.request.agent)
                 || agents.returning(&s.request.agent)
-                || e.ts - s.answered.unwrap_or(s.since) <= SPAWN_KEPT
+                || e.ts - s.answered().unwrap_or(s.since) <= SPAWN_KEPT
         });
         self.spawn_started
             .retain(|id, _| self.spawns.contains_key(id));
@@ -5392,12 +5603,7 @@ impl State {
     /// therefore retires nothing until its last agent closes; a spawn into an existing
     /// directory (a main checkout) never retires anything.
     pub fn retire_target(&self, agent: &str, host: &str) -> Option<(String, String, Option<u64>)> {
-        let ok = |s: &Spawn| {
-            s.result
-                .as_ref()
-                .filter(|r| r.ok)
-                .and_then(|r| r.worktree.clone())
-        };
+        let ok = |s: &Spawn| s.result().filter(|r| r.ok).and_then(|r| r.worktree.clone());
         let (mine, tree) = self
             .spawns
             .values()
@@ -5431,8 +5637,7 @@ impl State {
             };
             let prev_spellings: HashSet<&str> = [
                 prev.request.worktree.as_deref(),
-                prev.result
-                    .as_ref()
+                prev.result()
                     .filter(|r| r.ok)
                     .and_then(|r| r.worktree.as_deref()),
             ]
@@ -5478,14 +5683,13 @@ impl State {
         names: impl Fn(&str) -> bool,
     ) -> bool {
         self.spawns.values().any(|s| {
-            let in_tree = s.result.as_ref().is_some_and(|r| r.ok)
+            let in_tree = s.result().is_some_and(|r| r.ok)
                 && (s
-                    .result
-                    .as_ref()
+                    .result()
                     .and_then(|r| r.worktree.as_deref())
                     .is_some_and(&names)
                     || s.request.worktree.as_deref().is_some_and(&names));
-            let pending = s.result.is_none() && s.request.worktree.as_deref().is_some_and(&names);
+            let pending = s.result().is_none() && s.request.worktree.as_deref().is_some_and(&names);
             let up = self.agents.contains_key(&s.request.agent);
             let borrowed_root = crate::review::borrowed_root(self, s);
             let borrows_agent = borrowed_root
@@ -5496,7 +5700,7 @@ impl State {
                     let down = self
                         .agents
                         .away_since(&s.request.agent)
-                        .is_some_and(|t| t >= s.answered.unwrap_or(s.since));
+                        .is_some_and(|t| t >= s.answered().unwrap_or(s.since));
                     pending || (in_tree || borrows_agent) && (up || !down)
                 } else {
                     in_tree && up || s.since > since && (in_tree || pending)
@@ -5528,8 +5732,7 @@ impl State {
             if d.ok {
                 self.spawned.insert(s.request.agent.clone());
             }
-            s.result = Some(d.clone());
-            s.answered = Some(at);
+            s.phase = terminal_answer(d.clone(), at);
         }
     }
 
@@ -5570,14 +5773,7 @@ impl State {
         project: String,
         at: DateTime<Utc>,
     ) {
-        let spawn = Spawn {
-            request: d,
-            by,
-            project,
-            result: None,
-            since: at,
-            answered: None,
-        };
+        let spawn = Spawn::requested(d, by, project, at);
         self.spawns.insert(id.to_string(), spawn);
         let mut early = self.early_spawn_results.remove(id).unwrap_or_default();
         early.sort_by_key(|answer| answer.at);
@@ -5670,17 +5866,23 @@ impl State {
         }
     }
 
-    pub fn spawn_phase(&self, id: &str) -> SpawnPhase {
-        let Some(s) = self.spawns.get(id) else {
-            return SpawnPhase::Requested;
-        };
-        match &s.result {
-            Some(r) if r.ok => SpawnPhase::Up,
-            Some(r) if r.error.as_deref() == Some(SPAWN_EXPIRED) => SpawnPhase::Expired,
-            Some(_) => SpawnPhase::Failed,
-            None if self.spawn_started.contains_key(id) => SpawnPhase::Running,
-            None => SpawnPhase::Requested,
+    /// Puts each unanswered spawn a received `/state` says was started back on `Running`.
+    pub fn read_starts(&mut self) {
+        for (id, start) in &self.spawn_started {
+            if let Some(s) = self.spawns.get_mut(id)
+                && s.phase == SpawnPhase::Requested
+            {
+                s.phase = SpawnPhase::Running {
+                    start: start.clone(),
+                };
+            }
         }
+    }
+
+    pub fn spawn_phase(&self, id: &str) -> SpawnPhaseKind {
+        self.spawns
+            .get(id)
+            .map_or(SpawnPhaseKind::Requested, |s| s.phase.kind())
     }
 
     /// The worktree the fleet assigned each agent at spawn on `host`, by agent id: the host's
@@ -5717,12 +5919,7 @@ impl State {
             if s.request.host != host || s.by == agent {
                 continue;
             }
-            let Some(tree) = s
-                .result
-                .as_ref()
-                .filter(|r| r.ok)
-                .and_then(|r| r.worktree.clone())
-            else {
+            let Some(tree) = s.result().filter(|r| r.ok).and_then(|r| r.worktree.clone()) else {
                 continue;
             };
             let inherited = s
@@ -5741,12 +5938,7 @@ impl State {
             if s.request.host != host || s.by == agent || !self.agents.contains_key(agent) {
                 continue;
             }
-            let Some(tree) = s
-                .result
-                .as_ref()
-                .filter(|r| r.ok)
-                .and_then(|r| r.worktree.clone())
-            else {
+            let Some(tree) = s.result().filter(|r| r.ok).and_then(|r| r.worktree.clone()) else {
                 out.entry(agent).or_insert((s.since, None, false));
                 continue;
             };
@@ -6342,7 +6534,7 @@ mod tests {
 
     #[test]
     fn the_spawn_table_moves_only_along_its_listed_edges() {
-        use SpawnPhase as P;
+        use SpawnPhaseKind as P;
         use SpawnStep as T;
         let phases = [P::Requested, P::Running, P::Up, P::Failed, P::Expired];
         let steps = [T::Start, T::Ok, T::Fail, T::Expire];
@@ -6420,6 +6612,56 @@ mod tests {
     }
 
     #[test]
+    fn the_spawn_record_carries_its_running_start_then_its_answer() {
+        let (req, re) = spawn_asked();
+        let start = spawn_started("h", &re, "run1");
+        let answer = spawn_answer("h", &re, spawn_ok("p1"));
+        let answered_at = answer.ts;
+        let running = State::fold(&[req.clone(), start.clone()]);
+        let sp = &running.spawns[&re];
+        assert!(
+            matches!(&sp.phase, SpawnPhase::Running { start } if start.run == "run1"),
+            "the start is data on Running, not a separate fact: {:?}",
+            sp.phase
+        );
+        assert!(sp.result().is_none() && sp.answered().is_none());
+        // The wire keeps the old shape, and a reader of it gets the same record back.
+        let wire = serde_json::to_value(&running).unwrap();
+        assert!(wire["spawns"][&re].get("started").is_none());
+        assert_eq!(wire["spawn_started"][&re]["run"], "run1");
+        let mut read: State = serde_json::from_value(wire).unwrap();
+        read.read_starts();
+        assert_eq!(read.spawns[&re], *sp);
+
+        let up = State::fold(&[req, start, answer]);
+        let sp = &up.spawns[&re];
+        assert!(
+            matches!(&sp.phase, SpawnPhase::Up { answer } if answer.at == answered_at),
+            "the result and its time are the one answer on Up: {:?}",
+            sp.phase
+        );
+        assert_eq!(sp.result().unwrap().pane.as_deref(), Some("p1"));
+        assert_eq!(sp.answered(), Some(answered_at));
+    }
+
+    #[test]
+    fn an_older_wire_spawn_still_folds_into_the_phase_it_describes() {
+        let (req, re) = spawn_asked();
+        let folded = State::fold(&[req]);
+        let base = folded.spawns[&re].clone();
+        let mut wire = serde_json::to_value(base).unwrap();
+        let at = Utc::now();
+        wire["result"] = serde_json::to_value(spawn_ok("p1")).unwrap();
+        wire["answered"] = serde_json::to_value(at).unwrap();
+        let sp: Spawn = serde_json::from_value(wire).unwrap();
+        assert!(
+            matches!(&sp.phase, SpawnPhase::Up { answer } if answer.at == at),
+            "legacy result+answered wire data becomes one terminal answer"
+        );
+        assert_eq!(sp.result().unwrap().pane.as_deref(), Some("p1"));
+    }
+
+    #[test]
     fn a_started_spawn_answered_ok_by_its_host_is_up() {
         let (req, re) = spawn_asked();
         let events = [
@@ -6428,8 +6670,11 @@ mod tests {
             spawn_answer("h", &re, spawn_ok("p1")),
         ];
         let s = State::fold(&events);
-        assert_eq!(s.spawn_phase(&re), SpawnPhase::Up);
-        assert_eq!(s.spawn_started[&re].run, "run1");
+        assert_eq!(s.spawn_phase(&re), SpawnPhaseKind::Up);
+        assert!(
+            s.spawns[&re].start().is_none(),
+            "the run is data of Running; Up carries only its answer"
+        );
         assert!(s.spawned.contains("agent:h/s/dv-1"));
     }
 
@@ -6438,7 +6683,7 @@ mod tests {
         let (req, re) = spawn_asked();
         let other = State::fold(&[req.clone(), spawn_started("other", &re, "r")]);
         assert!(
-            other.spawn_started.is_empty(),
+            other.spawns[&re].start().is_none(),
             "only the named host starts it"
         );
         let late = State::fold(&[
@@ -6447,7 +6692,7 @@ mod tests {
             spawn_started("h", &re, "r"),
         ]);
         assert!(
-            late.spawn_started.is_empty(),
+            late.spawns[&re].start().is_none(),
             "a late start of an answered spawn"
         );
     }
@@ -6456,14 +6701,14 @@ mod tests {
     fn a_result_from_another_host_or_a_second_ok_on_up_is_refused() {
         let (req, re) = spawn_asked();
         let other = State::fold(&[req.clone(), spawn_answer("other", &re, spawn_ok("p0"))]);
-        assert_eq!(other.spawn_phase(&re), SpawnPhase::Requested);
+        assert_eq!(other.spawn_phase(&re), SpawnPhaseKind::Requested);
         let twice = State::fold(&[
             req,
             spawn_answer("h", &re, spawn_ok("p1")),
             spawn_answer("h", &re, spawn_ok("p2")),
         ]);
         assert_eq!(
-            twice.spawns[&re].result.as_ref().unwrap().pane.as_deref(),
+            twice.spawns[&re].result().unwrap().pane.as_deref(),
             Some("p1")
         );
     }
@@ -6483,7 +6728,7 @@ mod tests {
             spawn_answer("h", &re, expired),
             spawn_answer("h", &re, spawn_ok("p1")),
         ]);
-        assert_eq!(s.spawn_phase(&re), SpawnPhase::Up);
+        assert_eq!(s.spawn_phase(&re), SpawnPhaseKind::Up);
         assert!(
             s.spawned.contains("agent:h/s/dv-1"),
             "the correction counts as spawned"
@@ -6512,8 +6757,8 @@ mod tests {
             let mut log = answers.to_vec();
             log.push(req.clone());
             let s = State::fold(&log);
-            assert_eq!(s.spawn_phase(&re), SpawnPhase::Up, "{log:?}");
-            assert_eq!(s.spawns[&re].answered, Some(t2));
+            assert_eq!(s.spawn_phase(&re), SpawnPhaseKind::Up, "{log:?}");
+            assert_eq!(s.spawns[&re].answered(), Some(t2));
             assert!(s.spawned.contains("agent:h/s/dv-1"));
             assert!(
                 s.early_spawn_results.is_empty(),
@@ -6527,7 +6772,7 @@ mod tests {
         // Logs written before the started event have no `spawn.started`.
         let (req, re) = spawn_asked();
         let s = State::fold(&[req, spawn_answer("h", &re, spawn_ok("p1"))]);
-        assert_eq!(s.spawn_phase(&re), SpawnPhase::Up);
+        assert_eq!(s.spawn_phase(&re), SpawnPhaseKind::Up);
     }
 
     #[test]
@@ -6613,14 +6858,8 @@ mod tests {
         );
         s.spawns.insert(
             "e1".into(),
-            Spawn {
-                request: req,
-                by: "x".into(),
-                project: "p".into(),
-                result: Some(res(true, Some("/w/mine"))),
-                since: now,
-                answered: Some(now),
-            },
+            crate::state::Spawn::requested(req, "x".into(), "p".into(), now)
+                .with_answer_for_test(Some(res(true, Some("/w/mine"))), Some(now)),
         );
         let want = vec![("agent:h/s/a".to_string(), Some("/w/mine".to_string()))];
         assert_eq!(
@@ -6630,25 +6869,31 @@ mod tests {
         );
         assert!(s.assigned_worktrees("elsewhere").is_empty());
         // a failed or unanswered spawn assigns nothing
-        s.spawns.get_mut("e1").unwrap().result = Some(res(false, Some("/w/mine")));
+        s.spawns
+            .get_mut("e1")
+            .unwrap()
+            .set_result_for_test(Some(res(false, Some("/w/mine"))));
         assert_eq!(s.assigned_worktrees("h")[0].1, None);
-        s.spawns.get_mut("e1").unwrap().result = None;
+        s.spawns.get_mut("e1").unwrap().set_result_for_test(None);
         assert_eq!(s.assigned_worktrees("h")[0].1, None);
         // a spawn the agent wrote for itself assigns nothing: no record, so fail closed
         s.spawns.get_mut("e1").unwrap().by = "agent:h/s/a".into();
-        s.spawns.get_mut("e1").unwrap().result = Some(res(true, Some("/w/foreign")));
+        s.spawns
+            .get_mut("e1")
+            .unwrap()
+            .set_result_for_test(Some(res(true, Some("/w/foreign"))));
         assert!(s.assigned_worktrees("h").is_empty(), "self-spawn ignored");
         // a coordinator spawn stands; the agent's later self-spawn does not displace it
         let mut w1 = s.spawns["e1"].clone();
         w1.by = "agent:h/s/coord".into();
         w1.since = now - chrono::Duration::minutes(10);
-        w1.result = Some(res(true, Some("/w/mine")));
+        w1.set_result_for_test(Some(res(true, Some("/w/mine"))));
         s.spawns.insert("e0".into(), w1.clone());
         assert_eq!(s.assigned_worktrees("h"), want);
         // re-spawned into a new worktree: the most recent successful spawn wins
         let mut w2 = w1.clone();
         w2.since = now - chrono::Duration::minutes(5);
-        w2.result = Some(res(true, Some("/w/second")));
+        w2.set_result_for_test(Some(res(true, Some("/w/second"))));
         s.spawns.insert("e00".into(), w2.clone());
         let second = vec![("agent:h/s/a".to_string(), Some("/w/second".to_string()))];
         assert_eq!(
@@ -6659,7 +6904,7 @@ mod tests {
         // a later failed spawn does not displace it
         let mut w3 = w2;
         w3.since = now - chrono::Duration::minutes(1);
-        w3.result = Some(res(false, None));
+        w3.set_result_for_test(Some(res(false, None)));
         s.spawns.insert("e000".into(), w3);
         assert_eq!(s.assigned_worktrees("h"), second);
         // an agent that is down has no root
@@ -6695,19 +6940,18 @@ mod tests {
                 usage: None,
             },
         );
-        let spawn = |request: SpawnRequested, since| Spawn {
-            request,
-            by: "agent:h/s/coord".into(),
-            project: "p".into(),
-            result: Some(SpawnResult {
-                agent: "agent:h/s/a".into(),
-                ok: true,
-                pane: None,
-                worktree: Some("/checkout/main".into()),
-                error: None,
-            }),
-            since,
-            answered: None,
+        let spawn = |request: SpawnRequested, since| {
+            crate::state::Spawn::requested(request, "agent:h/s/coord".into(), "p".into(), since)
+                .with_answer_for_test(
+                    Some(SpawnResult {
+                        agent: "agent:h/s/a".into(),
+                        ok: true,
+                        pane: None,
+                        worktree: Some("/checkout/main".into()),
+                        error: None,
+                    }),
+                    None,
+                )
         };
         s.spawns.insert("e1".into(), spawn(req.clone(), now));
         assert_eq!(
@@ -6740,20 +6984,17 @@ mod tests {
         let now = Utc::now();
         let spawn = |request: SpawnRequested, since, tree: &str| {
             let agent = request.agent.clone();
-            Spawn {
-                request,
-                by: "agent:h/s/coord".into(),
-                project: "p".into(),
-                result: Some(SpawnResult {
-                    agent,
-                    ok: true,
-                    pane: None,
-                    worktree: Some(tree.into()),
-                    error: None,
-                }),
-                since,
-                answered: None,
-            }
+            crate::state::Spawn::requested(request, "agent:h/s/coord".into(), "p".into(), since)
+                .with_answer_for_test(
+                    Some(SpawnResult {
+                        agent,
+                        ok: true,
+                        pane: None,
+                        worktree: Some(tree.into()),
+                        error: None,
+                    }),
+                    None,
+                )
         };
         let live = || Agent {
             life: String::new(),
@@ -6869,19 +7110,23 @@ mod tests {
             "branch": "b", "profile": "p", "brief": "x", "why": "t"
         }))
         .unwrap();
-        let spawn = |ok| Spawn {
-            request: req.clone(),
-            by: "agent:h/s/coord".into(),
-            project: "p".into(),
-            result: Some(SpawnResult {
-                agent: a.clone(),
-                ok,
-                pane: None,
-                worktree: Some("/w/spawned".into()),
-                error: None,
-            }),
-            since: Utc::now(),
-            answered: None,
+        let spawn = |ok| {
+            crate::state::Spawn::requested(
+                req.clone(),
+                "agent:h/s/coord".into(),
+                "p".into(),
+                Utc::now(),
+            )
+            .with_answer_for_test(
+                Some(SpawnResult {
+                    agent: a.clone(),
+                    ok,
+                    pane: None,
+                    worktree: Some("/w/spawned".into()),
+                    error: None,
+                }),
+                None,
+            )
         };
         s.spawns.insert("e1".into(), spawn(true));
         assert_eq!(
@@ -7708,19 +7953,19 @@ mod tests {
                 .re(&id)
                 .into_event(),
         );
-        assert!(s.spawns[&id].result.is_none(), "another host");
+        assert!(s.spawns[&id].result().is_none(), "another host");
         s.apply(
             &from("host:h", result("agent:h/s/dv-2"))
                 .re(&id)
                 .into_event(),
         );
-        assert!(s.spawns[&id].result.is_none(), "another agent");
+        assert!(s.spawns[&id].result().is_none(), "another agent");
         s.apply(
             &from("host:h", result("agent:h/s/dv-1"))
                 .re(&id)
                 .into_event(),
         );
-        assert!(s.spawns[&id].result.as_ref().is_some_and(|r| r.ok));
+        assert!(s.spawns[&id].result().is_some_and(|r| r.ok));
         assert!(s.spawned.contains("agent:h/s/dv-1"));
     }
 
@@ -9846,7 +10091,7 @@ mod tests {
         s.apply(&result);
         s.apply(&spawn);
         assert_eq!(
-            s.spawns[&spawn.id].result.as_ref().map(|r| r.ok),
+            s.spawns[&spawn.id].result().map(|r| r.ok),
             Some(true),
             "a replica order that answers before the request must not drop the answer"
         );
@@ -12123,14 +12368,8 @@ mod tests {
             .unwrap();
             s.spawns.insert(
                 "sp".into(),
-                Spawn {
-                    request: req,
-                    by: "x".into(),
-                    project: "p".into(),
-                    result: None,
-                    since: t0,
-                    answered: Some(t0),
-                },
+                crate::state::Spawn::requested(req, "x".into(), "p".into(), t0)
+                    .with_answer_for_test(None, Some(t0)),
             );
         };
         let mut s = State::default();
@@ -16721,7 +16960,7 @@ mod tests {
         };
         let answered = |evs: Vec<Envelope<Known>>| {
             let evs: Vec<Event> = evs.into_iter().map(Envelope::into_event).collect();
-            State::fold(&evs).spawns[&id].result.is_some()
+            State::fold(&evs).spawns[&id].result().is_some()
         };
         assert!(
             answered(vec![request.clone(), result()]),
@@ -16818,7 +17057,7 @@ mod tests {
         );
         let folded = State::fold(&[request, retiring, result]);
         assert!(
-            folded.spawns[&id].result.is_none(),
+            folded.spawns[&id].result().is_none(),
             "the retire owns the tree the success reports"
         );
     }
@@ -16833,7 +17072,7 @@ mod tests {
             ok_answer(&id),
         ]);
         assert!(
-            folded.spawns[&id].result.is_none(),
+            folded.spawns[&id].result().is_none(),
             "the answer itself says which tree the spawn landed in"
         );
     }
@@ -16904,7 +17143,7 @@ mod tests {
         let ask = spawn_ask(worktree);
         let id = ask.id.clone();
         fold_all(vec![ask, retire, ok_answer(&id)]).spawns[&id]
-            .result
+            .result()
             .is_some()
     }
 

@@ -568,7 +568,9 @@ impl Client {
     }
 
     pub async fn state(&self) -> Result<State> {
-        Ok(self.get("/state").await?.json().await?)
+        let mut state: State = self.get("/state").await?.json().await?;
+        state.read_starts();
+        Ok(state)
     }
 
     /// Answers an Inbox ask as the board does (`POST /board/answer`, the shared token only).

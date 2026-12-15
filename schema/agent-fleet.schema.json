@@ -6566,7 +6566,7 @@
           "type": "object"
         },
         "Spawn": {
-          "description": "A `spawn.requested` and the `spawn.result` that answered it. `by` and `project` come from the\nrequest's envelope.",
+          "description": "A `spawn.requested` and the explicit phase it is in (#503, #573). `by` and `project` come\nfrom the request's envelope. The answer's result and time live together on the terminal\nphase, and the host run lives on `Running`: no combination the machine cannot reach is\nrepresentable.",
           "properties": {
             "answered": {
               "description": "The answering event's `ts`; finished spawns are pruned 24 h after it.",
@@ -8070,7 +8070,7 @@
             "$ref": "#/$defs/SpawnStart"
           },
           "default": {},
-          "description": "The `spawn.started` of each spawn its host began, by the request id; pruned with it (#503).",
+          "description": "The `spawn.started` of each spawn its host began, by the request id; pruned with it (#503).\nThe wire copy of `Running` (#573): older peers read it, `read_starts` reads it back.",
           "type": "object"
         },
         "spawned": {

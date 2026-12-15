@@ -825,7 +825,7 @@ pub fn extras(s: &crate::state::State, clones: &[PathBuf], own: &str, agent: &st
     let recorded: std::collections::HashSet<String> = s
         .spawns
         .values()
-        .filter_map(|sp| sp.result.as_ref()?.worktree.as_deref())
+        .filter_map(|sp| sp.result()?.worktree.as_deref())
         .map(crate::scan::real)
         .collect();
     let mains: Vec<String> = clones
@@ -1525,7 +1525,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     // agent's own marked processes wherever they detached (#449: never an unmarked one).
     // A READY reviewer in its author's tree (#569) retires the same way: the tree is the author's.
     let borrowed = crate::review::borrowed(h.state, sp);
-    if borrowed && sp.result.is_none() && sp.request.host == h.host {
+    if borrowed && sp.result().is_none() && sp.request.host == h.host {
         return Ok(done(
             RetireOutcome::Refused,
             format!("{agent}: its spawn is not answered yet; nothing closed, retire it once it is"),
@@ -1533,7 +1533,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
     }
     if (sp.request.in_place || borrowed) && sp.request.host == h.host {
         let up = h.state.agents.contains_key(&sp.request.agent);
-        let pane = sp.result.as_ref().and_then(|r| r.pane.clone());
+        let pane = sp.result().and_then(|r| r.pane.clone());
         let step = pane_step(up, pane.as_deref(), h.sock.as_deref())
             .map_err(|e| anyhow::anyhow!("{agent}: {e}; nothing closed"))?;
         let mut stopped = Vec::new();
@@ -1658,7 +1658,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
         Ready::Kept => (Outcome::Kept, Clean::default()),
         Ready::Refused(why) => (Outcome::Refused(why), Clean::default()),
         Ready::Go => {
-            let pane = sp.result.as_ref().and_then(|r| r.pane.clone());
+            let pane = sp.result().and_then(|r| r.pane.clone());
             let up = h.state.agents.contains_key(&sp.request.agent);
             let step = pane_step(up, pane.as_deref(), h.sock.as_deref())
                 .map_err(|e| anyhow::anyhow!("refusing to retire {wt}: {e}; nothing removed"))?;
@@ -1718,7 +1718,7 @@ async fn try_here(h: &Here<'_>) -> Result<Done> {
 /// retired.
 async fn gone(h: &Here<'_>, wt: &str) -> Result<Done> {
     let agent = &h.sp.request.agent;
-    let pane = h.sp.result.as_ref().and_then(|r| r.pane.clone());
+    let pane = h.sp.result().and_then(|r| r.pane.clone());
     let step = pane_step(
         h.state.agents.contains_key(agent),
         pane.as_deref(),
@@ -1857,7 +1857,7 @@ fn handed_to(state: &crate::state::State, agent: &str, host: &str, tree: &str) -
         .spawns
         .values()
         .filter(|s| s.request.host == host && s.request.agent == agent)
-        .filter(|s| s.result.as_ref().is_some_and(|r| r.ok))
+        .filter(|s| s.result().is_some_and(|r| r.ok))
         .max_by_key(|s| s.since)
     else {
         return false;
@@ -1866,7 +1866,7 @@ fn handed_to(state: &crate::state::State, agent: &str, host: &str, tree: &str) -
         && !mine.request.in_place
         // A handed-on reviewer works in its author's tree (#569): never its own.
         && !crate::review::borrowed(state, mine)
-        && mine.result.as_ref().and_then(|r| r.worktree.as_deref()).is_some_and(names)
+        && mine.result().and_then(|r| r.worktree.as_deref()).is_some_and(names)
         && !state.held_by_another(agent, mine.since, names)
 }
 
@@ -2002,9 +2002,9 @@ async fn try_path(
         h.state
             .agents
             .away_since(&s.request.agent)
-            .is_some_and(|t| t >= s.answered.unwrap_or(s.since))
+            .is_some_and(|t| t >= s.answered().unwrap_or(s.since))
     };
-    if let Some(s) = h.state.spawns.values().find(|s| match &s.result {
+    if let Some(s) = h.state.spawns.values().find(|s| match s.result() {
         None => {
             !dead(s)
                 && (s
@@ -2034,8 +2034,7 @@ async fn try_path(
     // On a worktree nobody spawned — the user's own — a retire would still stop his
     // reparented dev servers: refuse before any check that could clear the way.
     let spawned = h.state.spawns.values().any(|s| {
-        s.result
-            .as_ref()
+        s.result()
             .and_then(|r| r.worktree.as_deref())
             .is_some_and(|w| crate::scan::real(w) == wt)
     });
@@ -2083,8 +2082,7 @@ async fn try_path(
         .values()
         .filter(|s| {
             !crate::review::borrowed(h.state, s)
-                && s.result
-                    .as_ref()
+                && s.result()
                     .and_then(|r| r.worktree.as_deref())
                     .is_some_and(|w| crate::scan::real(w) == wt)
         })
@@ -2531,20 +2529,18 @@ mod tests {
 
     #[tokio::test]
     async fn retire_of_an_in_place_agent_succeeds_and_touches_no_tree() {
-        use crate::state::{Spawn, State};
+        use crate::state::State;
         let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
             "name": "r-1", "agent": "agent:h/s/r-1", "host": "h", "session": "s", "repo": "o/r",
             "branch": "r-1", "profile": "p", "brief": "x", "why": "t", "in_place": true
         }))
         .unwrap();
-        let sp = Spawn {
+        let sp = crate::state::Spawn::requested(
             request,
-            by: "agent:h/s/me".into(),
-            project: "p".into(),
-            result: None,
-            since: chrono::Utc::now(),
-            answered: None,
-        };
+            "agent:h/s/me".into(),
+            "p".into(),
+            chrono::Utc::now(),
+        );
         let state = State::default(); // agent not up: nothing to close
         let data = std::env::temp_dir();
         let here = Here {
@@ -2568,7 +2564,7 @@ mod tests {
     /// with the author down, where the tree would otherwise look like the reviewer's own.
     #[tokio::test]
     async fn retire_of_a_reviewer_in_its_author_s_tree_closes_the_pane_and_keeps_the_tree() {
-        use crate::state::{Spawn, State};
+        use crate::state::State;
         let tree = tempfile::tempdir().unwrap();
         let wt = tree.path().to_string_lossy().into_owned();
         let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
@@ -2578,20 +2574,22 @@ mod tests {
             "why": "agent:h/s/dv-7 READY o/r#12 at 01234567; profile devin has review = \"sonnet\""
         }))
         .unwrap();
-        let sp = Spawn {
+        let sp = crate::state::Spawn::requested(
             request,
-            by: "host:h".into(),
-            project: "r".into(),
-            result: Some(crate::event::SpawnResult {
+            "host:h".into(),
+            "r".into(),
+            chrono::Utc::now(),
+        )
+        .with_answer_for_test(
+            Some(crate::event::SpawnResult {
                 agent: "agent:h/s/s-rv12-01234567".into(),
                 ok: true,
                 pane: None,
                 worktree: Some(wt.clone()),
                 error: None,
             }),
-            since: chrono::Utc::now(),
-            answered: None,
-        };
+            None,
+        );
         assert!(crate::review::borrowed(
             &crate::state::State::default(),
             &sp
@@ -2621,7 +2619,7 @@ mod tests {
         assert!(tree.path().exists(), "the author's tree stays");
         // Not answered yet: its pane may still come up, so it is not called retired.
         let mut flight = sp.clone();
-        flight.result = None;
+        flight.set_result_for_test(None);
         let d = run_here(&Here {
             sp: &flight,
             ..here
@@ -2632,20 +2630,18 @@ mod tests {
     }
 
     fn standing_in_place(level: crate::event::Level) -> (crate::state::Spawn, crate::state::State) {
-        use crate::state::{Role, Spawn, State};
+        use crate::state::{Role, State};
         let request: crate::event::SpawnRequested = serde_json::from_value(serde_json::json!({
             "name": "lead", "agent": "agent:h/s/lead", "host": "h", "session": "s", "repo": "o/r",
             "branch": "lead", "profile": "p", "brief": "x", "why": "t", "in_place": true
         }))
         .unwrap();
-        let sp = Spawn {
+        let sp = crate::state::Spawn::requested(
             request,
-            by: "agent:h/s/me".into(),
-            project: "p".into(),
-            result: None,
-            since: chrono::Utc::now(),
-            answered: None,
-        };
+            "agent:h/s/me".into(),
+            "p".into(),
+            chrono::Utc::now(),
+        );
         let mut state = State::default();
         state.roles.insert(
             sp.request.agent.clone(),
@@ -2752,8 +2748,8 @@ mod tests {
         add("old", "kir", 60, false);
         state.spawns.insert(
             "sp".into(),
-            crate::state::Spawn {
-                request: crate::event::SpawnRequested {
+            crate::state::Spawn::requested(
+                crate::event::SpawnRequested {
                     expect: None,
                     name: "a".into(),
                     agent: "agent:kir/s/a".into(),
@@ -2771,12 +2767,10 @@ mod tests {
                     in_place: false,
                     why: String::new(),
                 },
-                by: "x".into(),
-                project: "p".into(),
-                result: None,
-                since: now,
-                answered: None,
-            },
+                "x".into(),
+                "p".into(),
+                now,
+            ),
         );
         let mut seen = std::collections::HashSet::new();
         // "old" is due too: `serve` answers it `expired` instead of running it.
@@ -2898,20 +2892,22 @@ mod tests {
             "replaces": "agent:h/s/t-3"
         }))
         .unwrap();
-        let sp = crate::state::Spawn {
+        let sp = crate::state::Spawn::requested(
             request,
-            by: "agent:h/s/me".into(),
-            project: "p".into(),
-            result: Some(crate::event::SpawnResult {
+            "agent:h/s/me".into(),
+            "p".into(),
+            chrono::Utc::now(),
+        )
+        .with_answer_for_test(
+            Some(crate::event::SpawnResult {
                 agent: id.into(),
                 ok: true,
                 pane: Some("p1".into()),
                 worktree: Some(f.wt().into()),
                 error: None,
             }),
-            since: chrono::Utc::now(),
-            answered: None,
-        };
+            None,
+        );
         s.spawns.insert("e1".into(), sp);
         let u = unrecorded(&s, id, "h")
             .unwrap()
@@ -2921,14 +2917,14 @@ mod tests {
         let mut next = s.spawns["e1"].clone();
         next.request.agent = "agent:h/s/t-5".into();
         next.since += chrono::Duration::seconds(1);
-        next.result.as_mut().unwrap().ok = false;
+        next.result_mut_for_test().unwrap().ok = false;
         s.spawns.insert("e2".into(), next);
         assert!(unrecorded(&s, id, "h").unwrap().is_some());
-        s.spawns.get_mut("e2").unwrap().result = None;
+        s.spawns.get_mut("e2").unwrap().set_result_for_test(None);
         assert!(unrecorded(&s, id, "h").unwrap().is_none());
         // One that succeeded took the tree with it: it is no longer this agent's.
-        let ok = s.spawns["e1"].result.clone();
-        s.spawns.get_mut("e2").unwrap().result = ok;
+        let ok = s.spawns["e1"].result().cloned();
+        s.spawns.get_mut("e2").unwrap().set_result_for_test(ok);
         assert!(unrecorded(&s, id, "h").unwrap().is_none());
         s.spawns.remove("e2");
         // Without the handoff the marker's name still has to match.
@@ -2937,7 +2933,12 @@ mod tests {
         assert!(unrecorded(&plain, id, "h").unwrap().is_none());
         // A handoff record naming another tree proves nothing about this one.
         let mut other = s.clone();
-        let r = other.spawns.get_mut("e1").unwrap().result.as_mut().unwrap();
+        let r = other
+            .spawns
+            .get_mut("e1")
+            .unwrap()
+            .result_mut_for_test()
+            .unwrap();
         r.worktree = Some(f.co.to_string_lossy().into_owned());
         assert!(unrecorded(&other, id, "h").unwrap().is_none());
         // With no marker the record alone proves nothing, and in place hands on no tree.
@@ -2955,7 +2956,7 @@ mod tests {
         rv.request.why = format!("{id} READY o/r#1 at 01234567; profile p has review = \"sonnet\"");
         rv.by = "host:h".into();
         rv.since += chrono::Duration::seconds(5);
-        rv.answered = Some(rv.since);
+        rv.set_answered_for_test(Some(rv.since));
         assert!(crate::review::borrowed(&s, &rv));
         s.spawns.insert("rv".into(), rv);
         assert!(unrecorded(&s, id, "h").unwrap().is_none(), "not down yet");
@@ -2968,7 +2969,7 @@ mod tests {
         first.request.agent = "agent:h/s/t-1".into();
         first.request.replaces = None;
         first.since -= chrono::Duration::hours(1);
-        first.answered = Some(first.since);
+        first.set_answered_for_test(Some(first.since));
         s.spawns.insert("e0".into(), first);
         s.agents
             .insert_away("agent:h/s/t-1".into(), chrono::Utc::now());
@@ -3052,20 +3053,22 @@ mod tests {
             "branch": "feat", "profile": "p", "brief": "x", "why": "t"
         }))
         .unwrap();
-        let sp = crate::state::Spawn {
+        let sp = crate::state::Spawn::requested(
             request,
-            by: "agent:h/s/me".into(),
-            project: "p".into(),
-            result: Some(crate::event::SpawnResult {
+            "agent:h/s/me".into(),
+            "p".into(),
+            chrono::Utc::now(),
+        )
+        .with_answer_for_test(
+            Some(crate::event::SpawnResult {
                 agent: id.into(),
                 ok: true,
                 pane: Some("p1".into()),
                 worktree: Some(f.wt().into()),
                 error: None,
             }),
-            since: chrono::Utc::now(),
-            answered: None,
-        };
+            None,
+        );
         let mut s = s;
         s.spawns.insert("e1".into(), sp.clone());
         (s, sp)
@@ -3236,7 +3239,7 @@ profile = "p"
             kind: crate::event::ActorKind::Host,
             id: "host:h".into(),
         };
-        let result = crate::event::Known::SpawnResult(sp.result.clone().unwrap());
+        let result = crate::event::Known::SpawnResult(sp.result().cloned().unwrap());
         let mut e = Envelope::new(actor, "p", result).re(&re).into_event();
         e.ts = chrono::Utc::now() - chrono::Duration::minutes(89);
         store.append(&e).unwrap();
@@ -3403,8 +3406,8 @@ profile = "p"
             );
             sp.since = now;
             match ok {
-                Some(ok) => sp.result.as_mut().unwrap().ok = ok,
-                None => sp.result = None,
+                Some(ok) => sp.result_mut_for_test().unwrap().ok = ok,
+                None => sp.set_result_for_test(None),
             }
             s.spawns.insert("e2".into(), sp);
             s.retires.insert("r".into(), r);
@@ -4079,7 +4082,7 @@ profile = "p"
             "another agent's marked tree, or one a down agent's name claims too"
         );
         sp.request.agent = "agent:h/s/dv-1".into();
-        sp.result = None;
+        sp.set_result_for_test(None);
         s.spawns.insert("b".into(), sp);
         assert!(
             extras(&s, std::slice::from_ref(&f.co), f.wt(), "agent:h/s/dv-1").is_empty(),
@@ -4479,20 +4482,22 @@ profile = "p"
             "branch": "feat", "profile": "p", "brief": "x", "why": "t", "worktree": f.wt()
         }))
         .unwrap();
-        let sp = crate::state::Spawn {
+        let sp = crate::state::Spawn::requested(
             request,
-            by: "agent:h/s/me".into(),
-            project: "p".into(),
-            result: Some(crate::event::SpawnResult {
+            "agent:h/s/me".into(),
+            "p".into(),
+            chrono::Utc::now(),
+        )
+        .with_answer_for_test(
+            Some(crate::event::SpawnResult {
                 agent: id.into(),
                 ok: true,
                 pane: Some("p1".into()),
                 worktree: Some(f.wt().into()),
                 error: None,
             }),
-            since: chrono::Utc::now(),
-            answered: None,
-        };
+            None,
+        );
         s.spawns.insert("e1".into(), sp.clone());
         assert!(s.retire_target(id, "h").is_none());
         let here = |s, sock| Here {
@@ -4582,8 +4587,8 @@ profile = "p"
         let (agent, error) = ("agent:h/s/t-1".to_string(), Some("boom".to_string()));
         s.spawns.insert(
             "e1".into(),
-            crate::state::Spawn {
-                request: crate::event::SpawnRequested {
+            crate::state::Spawn::requested(
+                crate::event::SpawnRequested {
                     expect: None,
                     name: "t-1".into(),
                     agent: agent.clone(),
@@ -4601,18 +4606,20 @@ profile = "p"
                     replaces: None,
                     why: String::new(),
                 },
-                by: "x".into(),
-                project: "p".into(),
-                result: Some(crate::event::SpawnResult {
+                "x".into(),
+                "p".into(),
+                chrono::Utc::now(),
+            )
+            .with_answer_for_test(
+                Some(crate::event::SpawnResult {
                     agent,
                     ok: false,
                     pane: None,
                     worktree: Some(f.wt().to_string()),
                     error,
                 }),
-                since: chrono::Utc::now(),
-                answered: None,
-            },
+                None,
+            ),
         );
         let done = run_path(&PathArgs {
             state: &s,
@@ -4644,8 +4651,8 @@ profile = "p"
             let agent = "agent:h/s/t-rv7-01234567".to_string();
             s.spawns.insert(
                 "e1".into(),
-                crate::state::Spawn {
-                    request: crate::event::SpawnRequested {
+                crate::state::Spawn::requested(
+                    crate::event::SpawnRequested {
                         expect: None,
                         name: "t-rv7-01234567".into(),
                         agent: agent.clone(),
@@ -4663,18 +4670,20 @@ profile = "p"
                         replaces: None,
                         why: why.into(),
                     },
-                    by: by.into(),
-                    project: "p".into(),
-                    result: Some(crate::event::SpawnResult {
+                    by.into(),
+                    "p".into(),
+                    chrono::Utc::now(),
+                )
+                .with_answer_for_test(
+                    Some(crate::event::SpawnResult {
                         agent,
                         ok: false,
                         pane: None,
                         worktree: Some(f.wt().to_string()),
                         error: Some("boom".into()),
                     }),
-                    since: chrono::Utc::now(),
-                    answered: None,
-                },
+                    None,
+                ),
             );
             let done = run_path(&PathArgs {
                 state: &s,
@@ -4699,8 +4708,8 @@ profile = "p"
         let mut s = crate::state::State::default();
         let spawn = |name: &str, by: &str, why: &str, worktree: Option<String>, secs: i64| {
             let agent = format!("agent:h/s/{name}");
-            crate::state::Spawn {
-                request: crate::event::SpawnRequested {
+            crate::state::Spawn::requested(
+                crate::event::SpawnRequested {
                     expect: None,
                     name: name.into(),
                     agent: agent.clone(),
@@ -4718,18 +4727,20 @@ profile = "p"
                     replaces: None,
                     why: why.into(),
                 },
-                by: by.into(),
-                project: "p".into(),
-                result: Some(crate::event::SpawnResult {
+                by.into(),
+                "p".into(),
+                chrono::Utc::now() + chrono::Duration::seconds(secs),
+            )
+            .with_answer_for_test(
+                Some(crate::event::SpawnResult {
                     agent,
                     ok: true,
                     pane: None,
                     worktree: Some(f.wt().to_string()),
                     error: None,
                 }),
-                since: chrono::Utc::now() + chrono::Duration::seconds(secs),
-                answered: Some(chrono::Utc::now()),
-            }
+                Some(chrono::Utc::now()),
+            )
         };
         s.spawns.insert(
             "e1".into(),
@@ -4819,13 +4830,9 @@ profile = "p"
             in_place: false,
             why: String::new(),
         };
-        let spawn = |request, result| crate::state::Spawn {
-            request,
-            by: "x".into(),
-            project: "p".into(),
-            result,
-            since: chrono::Utc::now(),
-            answered: None,
+        let spawn = |request, result| {
+            crate::state::Spawn::requested(request, "x".into(), "p".into(), chrono::Utc::now())
+                .with_answer_for_test(result, None)
         };
         macro_rules! run {
             () => {
@@ -4860,13 +4867,16 @@ profile = "p"
             done.text
         );
         // Answered ok but the agent is not up yet: still landing.
-        s.spawns.get_mut("e1").unwrap().result = Some(crate::event::SpawnResult {
-            agent: "agent:h/s/dv-9".into(),
-            ok: true,
-            pane: Some("p".into()),
-            worktree: Some(f.wt().to_string()),
-            error: None,
-        });
+        s.spawns
+            .get_mut("e1")
+            .unwrap()
+            .set_result_for_test(Some(crate::event::SpawnResult {
+                agent: "agent:h/s/dv-9".into(),
+                ok: true,
+                pane: Some("p".into()),
+                worktree: Some(f.wt().to_string()),
+                error: None,
+            }));
         let done = run!();
         assert!(
             !done.ok && done.text.contains("spawn in flight"),
@@ -4874,13 +4884,16 @@ profile = "p"
             done.text
         );
         // A failed spawn claims nothing: the tree is free to retire.
-        s.spawns.get_mut("e1").unwrap().result = Some(crate::event::SpawnResult {
-            agent: "agent:h/s/dv-9".into(),
-            ok: false,
-            pane: None,
-            worktree: Some(f.wt().to_string()),
-            error: Some("boom".into()),
-        });
+        s.spawns
+            .get_mut("e1")
+            .unwrap()
+            .set_result_for_test(Some(crate::event::SpawnResult {
+                agent: "agent:h/s/dv-9".into(),
+                ok: false,
+                pane: None,
+                worktree: Some(f.wt().to_string()),
+                error: Some("boom".into()),
+            }));
         let done = run!();
         assert!(done.ok, "{}", done.text);
     }
@@ -4909,8 +4922,8 @@ profile = "p"
             };
             s.spawns.insert(
                 "e1".into(),
-                crate::state::Spawn {
-                    request: crate::event::SpawnRequested {
+                crate::state::Spawn::requested(
+                    crate::event::SpawnRequested {
                         expect: None,
                         name: "dv-9".into(),
                         agent: "agent:h/s/dv-9".into(),
@@ -4928,12 +4941,11 @@ profile = "p"
                         in_place: false,
                         why: String::new(),
                     },
-                    by: "x".into(),
-                    project: "p".into(),
-                    result,
-                    since: chrono::Utc::now(),
-                    answered: None,
-                },
+                    "x".into(),
+                    "p".into(),
+                    chrono::Utc::now(),
+                )
+                .with_answer_for_test(result, None),
             );
             s.agents
                 .insert_away("agent:h/s/dv-9".into(), chrono::Utc::now());
@@ -4956,8 +4968,8 @@ profile = "p"
         let mut s = crate::state::State::default();
         s.spawns.insert(
             "e1".into(),
-            crate::state::Spawn {
-                request: crate::event::SpawnRequested {
+            crate::state::Spawn::requested(
+                crate::event::SpawnRequested {
                     expect: None,
                     name: "dv-9".into(),
                     agent: "agent:h/s/dv-9".into(),
@@ -4975,12 +4987,10 @@ profile = "p"
                     in_place: false,
                     why: String::new(),
                 },
-                by: "x".into(),
-                project: "p".into(),
-                result: None,
-                since: chrono::Utc::now(),
-                answered: None,
-            },
+                "x".into(),
+                "p".into(),
+                chrono::Utc::now(),
+            ),
         );
         s.agents.insert_away(
             "agent:h/s/dv-9".into(),
@@ -5787,24 +5797,26 @@ profile = "p"
         // The stray's cwd is a tree the agent ran in: its spawn's result records it.
         s.spawns.insert(
             "e1".into(),
-            crate::state::Spawn {
-                request: serde_json::from_value(serde_json::json!({
+            crate::state::Spawn::requested(
+                serde_json::from_value(serde_json::json!({
                     "name": "r-1", "agent": "agent:h/s/r-1", "host": "h", "session": "s",
                     "repo": "o/r", "branch": "b", "profile": "p", "brief": "x", "why": "t"
                 }))
                 .unwrap(),
-                by: "agent:h/s/lead".into(),
-                project: "p".into(),
-                result: Some(crate::event::SpawnResult {
+                "agent:h/s/lead".into(),
+                "p".into(),
+                chrono::Utc::now(),
+            )
+            .with_answer_for_test(
+                Some(crate::event::SpawnResult {
                     agent: "agent:h/s/r-1".into(),
                     ok: true,
                     pane: None,
                     worktree: Some(wt.path().to_string_lossy().into_owned()),
                     error: None,
                 }),
-                since: chrono::Utc::now(),
-                answered: Some(chrono::Utc::now()),
-            },
+                Some(chrono::Utc::now()),
+            ),
         );
         // The leader and the marked stray read `AGENT_FLEET_JOB` of the agent: the record
         // is honored only while the leader's env carries it.

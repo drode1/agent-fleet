@@ -2570,7 +2570,7 @@ pub fn marks_context(s: &crate::state::State, host: &str) -> (PaneOwners, PaneSp
         .filter_map(|sp| {
             Some((
                 session(&sp.request.agent)?,
-                sp.result.as_ref()?.pane.clone()?,
+                sp.result()?.pane.clone()?,
                 sp.request.agent.clone(),
                 sp.since,
                 s.agents.away_since(&sp.request.agent),
@@ -2645,7 +2645,7 @@ impl<'a> Attrib<'a> {
             if sp.request.host != host {
                 continue;
             }
-            let Some(w) = sp.result.as_ref().and_then(|r| r.worktree.as_deref()) else {
+            let Some(w) = sp.result().and_then(|r| r.worktree.as_deref()) else {
                 continue;
             };
             let w = real(w);

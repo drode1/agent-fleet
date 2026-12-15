@@ -224,7 +224,7 @@ pub fn holders(s: &State, now: DateTime<Utc>) -> Vec<&crate::state::Spawn> {
     let mut out: Vec<&crate::state::Spawn> =
         s.agents.keys().filter_map(|id| s.spawn_of(id)).collect();
     for sp in s.spawns.values() {
-        if sp.result.is_none()
+        if sp.result().is_none()
             && now - sp.since <= crate::spawn::REQUEST_MAX_AGE
             && !out.iter().any(|o| o.request.agent == sp.request.agent)
         {
@@ -264,7 +264,7 @@ pub fn issue_sets(s: &State, now: DateTime<Utc>) -> (HashSet<String>, HashSet<St
 pub fn cooling(s: &State, now: DateTime<Utc>) -> HashSet<String> {
     s.spawns
         .values()
-        .filter(|sp| match (&sp.result, sp.answered) {
+        .filter(|sp| match (sp.result(), sp.answered()) {
             (Some(_), Some(t)) => now - t < COOLDOWN,
             (None, _) => {
                 let over = now - (sp.since + crate::spawn::REQUEST_MAX_AGE);
@@ -368,8 +368,8 @@ fn settle(slots: &mut Slots, s: &State, now: DateTime<Utc>) -> Vec<String> {
             Slot::Requested { spawn, .. } => s.spawns.get(spawn).and_then(|sp| {
                 Some(Move::Answered {
                     re: spawn,
-                    ok: sp.result.as_ref()?.ok,
-                    at: sp.answered?,
+                    ok: sp.result()?.ok,
+                    at: sp.answered()?,
                 })
             }),
             Slot::Cooling { .. } => None,
@@ -1164,14 +1164,12 @@ mod tests {
         for (id, host, age) in [("fresh", "h", 1), ("stale", "h", 30), ("other", "x", 1)] {
             st.spawns.insert(
                 id.into(),
-                crate::state::Spawn {
-                    request: req(id, host),
-                    by: String::new(),
-                    project: String::new(),
-                    result: None,
-                    since: t(-age),
-                    answered: None,
-                },
+                crate::state::Spawn::requested(
+                    req(id, host),
+                    String::new(),
+                    String::new(),
+                    t(-age),
+                ),
             );
         }
         let h = holders(&st, t(0));
@@ -1244,20 +1242,17 @@ mod tests {
                 in_place: false,
                 why: String::new(),
             };
-            crate::state::Spawn {
-                request: req,
-                by: String::new(),
-                project: String::new(),
-                result: result.map(|ok| crate::event::SpawnResult {
-                    agent: agent.into(),
-                    ok,
-                    pane: None,
-                    worktree: None,
-                    error: None,
-                }),
-                since: t(since),
-                answered: result.map(|_| t(since + 1)),
-            }
+            crate::state::Spawn::requested(req, String::new(), String::new(), t(since))
+                .with_answer_for_test(
+                    result.map(|ok| crate::event::SpawnResult {
+                        agent: agent.into(),
+                        ok,
+                        pane: None,
+                        worktree: None,
+                        error: None,
+                    }),
+                    result.map(|_| t(since + 1)),
+                )
         };
         let mut st = State::default();
         for (k, sp) in [
