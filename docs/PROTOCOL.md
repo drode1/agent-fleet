@@ -1048,7 +1048,8 @@ A project's fleet.toml `[slow]` sets `k` (positive and increasing; default `[1, 
 a domain-lead nor the root coordinator, the owner's host measures its age from the current `task.assigned`. Strictly past
 `k[0] x expect` it sends the owner one `SLOW` tell whose `ref` is the task id; past `k[1] x` the
 owner's lead hears, and past `k[2] x` the up root coordinator. Each recipient is rung at most once
-per task; the log's `msg.sent` events are the memory, so a host restart does not ring twice. The
+per assignment: only a `SLOW` tell logged since the current `task.assigned` counts, so a reassigned
+task climbs the ladder again, and a host restart does not ring twice. The
 text carries the age, the expected time and its source (`flag`, `profile p90` or `default`), the
 owner's state and its last report. In this section "lead" means `escalate` (a dead lead is
 passed up its chain) and "root" is the newest up root coordinator. `SLOW` is not a status-report

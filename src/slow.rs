@@ -135,9 +135,49 @@ fn text(
     )
 }
 
+/// How high up the ladder an assignment has climbed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rung {
+    Owner,
+    Lead,
+    Root,
+}
+
+/// The ladder of one assignment, derived from its age: nothing is stored, and a reassignment
+/// is a new assignment with a new age, so it starts at `OnTime`. Who was already rung is the
+/// log since `assigned_at` (`due`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ladder {
+    OnTime,
+    Rung(Rung),
+}
+
+impl Ladder {
+    /// The one transition table: each rung is entered strictly past its multiplier, one step
+    /// at a time and never backwards. `None`: no move.
+    fn next(self, over: f64, k: &[f64; 3]) -> Option<Ladder> {
+        match self {
+            Ladder::OnTime if over > k[0] => Some(Ladder::Rung(Rung::Owner)),
+            Ladder::Rung(Rung::Owner) if over > k[1] => Some(Ladder::Rung(Rung::Lead)),
+            Ladder::Rung(Rung::Lead) if over > k[2] => Some(Ladder::Rung(Rung::Root)),
+            _ => None,
+        }
+    }
+
+    /// The position of an assignment `over` times its expected duration old.
+    fn at(over: f64, k: &[f64; 3]) -> Ladder {
+        let mut at = Ladder::OnTime;
+        while let Some(next) = at.next(over, k) {
+            at = next;
+        }
+        at
+    }
+}
+
 /// The slow-task notices due now. Pure: no I/O, no clock past the `now` it is given. `cfg`
-/// gives a task's project config. Every recipient rung fires at most once per task: `unsent`
-/// over the log is the memory.
+/// gives a task's project config. Every recipient rung fires at most once per assignment:
+/// `unsent` over the log since `assigned_at` is the memory, so a reassigned task starts its
+/// ladder again.
 pub fn due(
     s: &State,
     events: &[crate::event::Event],
@@ -178,13 +218,10 @@ pub fn due(
         }
         let age_s = (now - assigned_at).num_seconds().max(0) as f64;
         let over = age_s / expect.seconds as f64;
-        let rung =
-            c.k.iter()
-                .enumerate()
-                .rev()
-                .find(|(_, k)| over > **k)
-                .map(|(i, _)| i);
-        let Some(rung) = rung else { continue };
+        let Ladder::Rung(reached) = Ladder::at(over, &c.k) else {
+            continue;
+        };
+        let rung = reached as usize;
         // A role lead goes through `escalate`, which passes a dead one up its chain.
         let lead = lead_of(s, owner, t);
         // An owner — and an escalation — outside the fleet tree is never rung.
@@ -200,14 +237,8 @@ pub fn due(
             if !seen.insert(to.clone()) {
                 continue;
             }
-            if crate::watch::unsent(
-                events,
-                vec![to.clone()],
-                "SLOW",
-                task_id,
-                DateTime::<Utc>::MIN_UTC,
-            )
-            .is_empty()
+            if crate::watch::unsent(events, vec![to.clone()], "SLOW", task_id, assigned_at)
+                .is_empty()
             {
                 continue;
             }
@@ -1072,7 +1103,117 @@ mod tests {
 
         events.push(slow_msg("slow-root", 121, ROOT));
         let s = fold(&events);
-        assert!(due_at(&s, &events, 240).is_empty(), "once per task");
+        assert!(due_at(&s, &events, 240).is_empty(), "once per assignment");
+    }
+
+    #[test]
+    fn the_ladder_climbs_one_rung_per_multiplier_and_never_back() {
+        let k = [1.0, 1.5, 2.0];
+        let at = |over| Ladder::at(over, &k);
+        assert_eq!(at(1.0), Ladder::OnTime, "strictly past");
+        assert_eq!(at(1.1), Ladder::Rung(Rung::Owner));
+        assert_eq!(at(1.6), Ladder::Rung(Rung::Lead));
+        assert_eq!(at(2.1), Ladder::Rung(Rung::Root));
+        assert_eq!(at(99.0), Ladder::Rung(Rung::Root));
+        for from in [
+            Ladder::OnTime,
+            Ladder::Rung(Rung::Owner),
+            Ladder::Rung(Rung::Lead),
+            Ladder::Rung(Rung::Root),
+        ] {
+            assert_eq!(
+                from.next(0.0, &k),
+                None,
+                "a younger age never moves {from:?}"
+            );
+        }
+        assert_eq!(
+            Ladder::Rung(Rung::Root).next(99.0, &k),
+            None,
+            "the top is final"
+        );
+    }
+
+    #[test]
+    fn a_ring_for_an_earlier_assignment_does_not_satisfy_the_next_one() {
+        let mut events = fixture();
+        for (i, to) in [WORKER, LEAD, ROOT].into_iter().enumerate() {
+            events.push(slow_msg(&format!("old-{i}"), 121, to));
+        }
+        let mut unassign = event(
+            "unassign",
+            130,
+            "r",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        );
+        unassign.actor = Actor {
+            kind: ActorKind::Agent,
+            id: WORKER.into(),
+        };
+        unassign.task = Some(TASK.into());
+        unassign.re = Some("assign".into());
+        events.push(unassign);
+        let mut again = assigned_with_expect(140, None);
+        again.id = "assign-again".into();
+        events.push(again);
+        let s = fold(&events);
+        let got = due_at(&s, &events, 140 + 121);
+        assert_eq!(
+            got.iter().map(|n| n.to.as_str()).collect::<Vec<_>>(),
+            vec![WORKER, LEAD, ROOT],
+            "the second assignment rings the whole ladder again"
+        );
+        let mut sent = events.clone();
+        sent.push(slow_msg("new-lead", 140 + 121, LEAD));
+        let s = fold(&sent);
+        assert_eq!(
+            due_at(&s, &sent, 140 + 122)
+                .iter()
+                .map(|n| n.to.as_str())
+                .collect::<Vec<_>>(),
+            vec![WORKER, ROOT],
+            "a ring of this assignment still dedupes"
+        );
+    }
+
+    #[test]
+    fn only_a_ring_since_the_current_assignment_counts() {
+        let mut events = fixture();
+        events.push(slow_msg("old-worker", 121, WORKER));
+        let mut unassign = event(
+            "unassign",
+            130,
+            "r",
+            Known::TaskUnassigned(TaskUnassigned { reason: None }),
+        );
+        unassign.actor = Actor {
+            kind: ActorKind::Agent,
+            id: WORKER.into(),
+        };
+        unassign.task = Some(TASK.into());
+        unassign.re = Some("assign".into());
+        events.push(unassign);
+        events.push(slow_msg("gap-lead", 135, LEAD));
+        let mut again = assigned_with_expect(140, None);
+        again.id = "assign-again".into();
+        events.push(again);
+        let all = |events: &[Event]| {
+            due_at(&fold(events), events, 140 + 121)
+                .iter()
+                .map(|n| n.to.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            all(&events),
+            vec![WORKER, LEAD, ROOT],
+            "a partial earlier ring and one in the gap before the reassignment do not count"
+        );
+        events.push(slow_msg("at-assign", 140, WORKER));
+        assert_eq!(
+            all(&events),
+            vec![LEAD, ROOT],
+            "a ring stamped at the assignment instant counts for it"
+        );
     }
 
     #[test]
