@@ -2954,19 +2954,16 @@ mod tests {
     /// A fake `docker` answering the context `endpoint`, each prune with `prune_out` and exit
     /// `rc`, logging every prune argv to `<root>/calls`.
     fn fake_docker(root: &Path, endpoint: &str, prune_out: &str, rc: u8) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let bin = root.join("docker");
-        std::fs::write(
+        crate::write_script(
             &bin,
-            format!(
+            &format!(
                 "#!/bin/sh\nif [ \"$1\" = context ]; then echo '{endpoint}'; exit 0; fi\n\
                  if [ \"$1\" = info ]; then echo /data/docker; exit 0; fi\n\
                  echo \"$@\" >> '{}'\necho '{prune_out}'; echo '{prune_out}' >&2; exit {rc}\n",
                 root.join("calls").display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         bin.to_string_lossy().into_owned()
     }
 
@@ -3066,7 +3063,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_pr_head_is_proved_only_by_a_gh_that_answers_a_count() {
-        use std::os::unix::fs::PermissionsExt;
         let root = tmp("ghfake");
         let (repo, tree) = repo_with_tree(&root, "t", false);
         sh(
@@ -3075,8 +3071,7 @@ mod tests {
         );
         let gh = |name: &str, body: &str| {
             let f = root.join(name);
-            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::write_script(&f, &format!("#!/bin/sh\n{body}\n"));
             f.to_string_lossy().into_owned()
         };
         let sha = "abc";
@@ -3851,10 +3846,7 @@ mod tests {
 
     /// An executable `sh` script in `dir`; returns the argv word that runs it.
     fn script(dir: &Path, name: &str, body: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
-        let p = dir.join(name);
-        std::fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
-        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_script(&dir.join(name), &format!("#!/bin/sh\n{body}"));
         format!("./{name}")
     }
 

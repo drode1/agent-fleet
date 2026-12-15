@@ -3966,7 +3966,12 @@ mod tests {
         let dir = std::fs::canonicalize(tmp.path()).unwrap();
         // Named `sleep`: a multicall coreutils picks its program from argv[0] and exits otherwise.
         let bin = dir.join("sleep");
-        std::fs::copy("/bin/sleep", &bin).unwrap();
+        // A child copies it, never this process: see `write_script`.
+        let cp = std::process::Command::new("cp")
+            .arg("/bin/sleep")
+            .arg(&bin)
+            .status();
+        assert!(cp.unwrap().success());
         let mut child = std::process::Command::new(&bin)
             .arg("30")
             .current_dir("/")
