@@ -626,6 +626,10 @@ retries with backoff instead of misreading events; replica sync and delivery kee
   no longer has are marked `agent.down`.
 - `events.subscribe` to `pane.agent_detected` drives `agent.up`, always a birth; `pane.closed`, `pane.exited`
   and `workspace.closed` drive `agent.down`.
+- The host keeps one state per pane — an agent running, left (the program exited, the shell is
+  alive), at its shell after a herdr restart, or nothing. One ordered writer applies every herdr
+  report whole before the next begins; every report carries a sequence, so an older inventory,
+  adoption or watcher answer cannot move a newer state.
 - One `pane.agent_status_changed` subscription per agent drives `agent.state`, on change only.
   Right after subscribing it reads the agent's current state, so a change made before the
   subscription existed is not missed. A dropped subscription is re-armed with backoff.
