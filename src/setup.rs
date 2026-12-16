@@ -543,12 +543,23 @@ pub fn set_repo(src: &str, slug: &str, dir: Option<&Path>) -> Result<String> {
     Ok(out)
 }
 
-/// `owner/repo`: two non-empty parts.
-fn check_slug(slug: &str) -> Result<()> {
-    match slug.split_once('/') {
-        Some((o, r)) if !o.is_empty() && !r.is_empty() && !r.contains('/') => Ok(()),
-        _ => bail!("{slug:?} is not owner/repo"),
+/// Validate a repository identifier before it can be used in paths or commands.
+pub(crate) fn check_slug(slug: &str) -> Result<()> {
+    let parts: Vec<_> = slug.split('/').collect();
+    if parts.len() < 2
+        || parts.iter().any(|p| {
+            p.is_empty()
+                || *p == "."
+                || *p == ".."
+                || p.starts_with('-')
+                || !p
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        })
+    {
+        bail!("invalid repository identifier {slug:?}");
     }
+    Ok(())
 }
 
 /// The toplevel of the git checkout holding `dir`.
@@ -575,11 +586,41 @@ fn read_machine(cfg_dir: &Path) -> Result<(PathBuf, String)> {
     }
 }
 
+fn registry_lock(dir: &Path) -> Result<crate::client::Held> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !dir.is_dir() {
+        read_machine(dir)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(dir.join(".registry.lock"))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)?;
+    Ok(crate::client::Held(file))
+}
+
 /// Write through a temp file and a rename: a reader never sees half a file.
 fn replace(p: &Path, body: &str) -> Result<()> {
-    let tmp = p.with_extension("toml.tmp");
-    std::fs::write(&tmp, body).with_context(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, p).with_context(|| format!("replace {}", p.display()))
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = p.with_extension(format!("toml.{}.tmp", crate::event::new_id()));
+    let mut file = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(body.as_bytes())?;
+        file.set_permissions(std::fs::metadata(p)?.permissions())?;
+        std::fs::rename(&tmp, p).with_context(|| format!("replace {}", p.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
 }
 
 /// Records `dir`'s checkout as `slug`'s. Refuses a directory outside a git checkout, and a
@@ -595,6 +636,9 @@ pub fn add(cfg_dir: &Path, slug: &str, dir: &Path) -> Result<(PathBuf, bool)> {
     };
     match crate::spawn::slug_of(&top) {
         Some(o) if o.eq_ignore_ascii_case(slug) => {}
+        Some(o) if o.starts_with("local/") => {
+            bail!("{} has no GitHub origin remote", top.display())
+        }
         Some(o) => bail!(
             "{}'s origin is {o}, not {slug}: the host would make {o}'s worktrees and branches for {slug}'s issues",
             top.display()
@@ -604,6 +648,7 @@ pub fn add(cfg_dir: &Path, slug: &str, dir: &Path) -> Result<(PathBuf, bool)> {
             top.display()
         ),
     }
+    let _lock = registry_lock(cfg_dir)?;
     let (p, src) = read_machine(cfg_dir)?;
     install_coordinator(cfg_dir)?;
     let new = set_repo(&src, slug, Some(&top)).with_context(|| format!("{}", p.display()))?;
@@ -612,6 +657,64 @@ pub fn add(cfg_dir: &Path, slug: &str, dir: &Path) -> Result<(PathBuf, bool)> {
     }
     replace(&p, &new)?;
     Ok((top, true))
+}
+
+/// Connect the checkout containing an existing file or directory.
+pub fn connect(cfg_dir: &Path, path: &Path) -> Result<(String, PathBuf, bool)> {
+    let path =
+        std::fs::canonicalize(path).with_context(|| format!("resolve {}", path.display()))?;
+    let dir = if path.is_file() {
+        path.parent().context("file has no parent")?
+    } else {
+        &path
+    };
+    if !dir.is_dir() || dir.to_str().is_none_or(|s| s.chars().any(char::is_control)) {
+        bail!("expected a file or directory with a printable path");
+    }
+    let _lock = registry_lock(cfg_dir)?;
+    let (file, src) = read_machine(cfg_dir)?;
+    let repos = repos_of(&src)?;
+    let git_top = toplevel(dir);
+    let top = git_top.clone().unwrap_or_else(|| {
+        dir.ancestors()
+            .find(|p| {
+                p.join(".agent-fleet/fleet.toml").is_file()
+                    || repos
+                        .iter()
+                        .any(|(slug, root)| slug.starts_with("local/") && root == p)
+            })
+            .unwrap_or(dir)
+            .to_path_buf()
+    });
+    if top.parent().is_none() {
+        bail!("cannot register filesystem root");
+    }
+    let slug = if git_top.is_some() {
+        crate::spawn::slug_of(&top).context("unsupported or invalid origin remote")?
+    } else {
+        crate::spawn::local_slug(&top)?
+    };
+    check_slug(&slug)?;
+    for (existing, checkout) in repos {
+        if existing.eq_ignore_ascii_case(&slug) {
+            let same = std::fs::canonicalize(&checkout).ok() == std::fs::canonicalize(&top).ok();
+            if !same || existing != slug {
+                bail!(
+                    "repository identifier {slug} is already connected to {}",
+                    checkout.display()
+                );
+            }
+        } else if std::fs::canonicalize(&checkout).ok() == std::fs::canonicalize(&top).ok() {
+            bail!("{} is already connected as {existing}", top.display());
+        }
+    }
+    let new = set_repo(&src, &slug, Some(&top))?;
+    install_coordinator(cfg_dir)?;
+    let added = new != src;
+    if added {
+        replace(&file, &new)?;
+    }
+    Ok((slug, top, added))
 }
 
 /// Writes the machine's `coordinator.md` unless one is there (a config older than the file).
@@ -679,6 +782,7 @@ pub fn brief_for(level: crate::event::Level, brief: String, cfg_dir: &Path) -> R
 
 /// Drops `slug` from `[repos]`; the checkout itself is left alone.
 pub fn rm(cfg_dir: &Path, slug: &str) -> Result<()> {
+    let _lock = registry_lock(cfg_dir)?;
     let (p, src) = read_machine(cfg_dir)?;
     if !repos_of(&src)
         .with_context(|| format!("{}", p.display()))?
@@ -1176,6 +1280,97 @@ digest_sec = 0
         assert!(e.contains("no GitHub origin"), "{e}");
         assert!(add(cfg.path(), "nope", co.path()).is_err());
         assert!(registered(cfg.path()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn connect_paths_for_forges_local_git_and_plain_directories() {
+        let cfg = tempfile::tempdir().unwrap();
+        init(cfg.path(), &[]).unwrap();
+        for (url, expected) in [
+            ("git@github.com:org/repo.git", "org/repo"),
+            (
+                "https://gitlab.com/group/sub/repo.git",
+                "gitlab.com/group/sub/repo",
+            ),
+            (
+                "ssh://git@forge.example:2222/group/repo.git",
+                "forge.example_p2222/group/repo",
+            ),
+        ] {
+            let co = checkout(url);
+            let file = co.path().join("file");
+            std::fs::write(&file, "x").unwrap();
+            let (slug, root, added) = connect(cfg.path(), &file).unwrap();
+            assert_eq!(slug, expected);
+            assert_eq!(root, top(&co));
+            assert!(added);
+            assert!(!connect(cfg.path(), co.path()).unwrap().2);
+            assert_eq!(crate::spawn::slug_of(&root).as_deref(), Some(expected));
+        }
+        let one = checkout("");
+        let two = checkout("");
+        let (a, root, _) = connect(cfg.path(), one.path()).unwrap();
+        let (b, _, _) = connect(cfg.path(), two.path()).unwrap();
+        assert!(a.starts_with("local/") && a != b);
+        assert_eq!(crate::spawn::slug_of(&root).as_deref(), Some(a.as_str()));
+        let plain = tempfile::tempdir().unwrap();
+        let project = plain.path().join("project");
+        let sub = project.join("sub");
+        std::fs::create_dir_all(project.join(".agent-fleet")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(project.join(".agent-fleet/fleet.toml"), FLEET).unwrap();
+        let file = sub.join("file");
+        std::fs::write(&file, "x").unwrap();
+        let (slug, root, _) = connect(cfg.path(), &file).unwrap();
+        assert!(slug.starts_with("local/"));
+        assert_eq!(root, std::fs::canonicalize(&project).unwrap());
+        assert!(!root.join(".git").exists());
+        assert_eq!(
+            crate::spawn::load_in(&root, Some(cfg.path())).unwrap().1,
+            root.join(".agent-fleet")
+        );
+        let plain2 = tempfile::tempdir().unwrap();
+        assert_eq!(
+            connect(cfg.path(), plain2.path()).unwrap().1,
+            std::fs::canonicalize(plain2.path()).unwrap()
+        );
+    }
+
+    #[test]
+    fn concurrent_connect_preserves_private_registry_and_nested_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg = tempfile::tempdir().unwrap();
+        init(cfg.path(), &[]).unwrap();
+        let file = cfg.path().join("fleet.toml");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let projects: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+        std::thread::scope(|scope| {
+            for project in &projects {
+                scope.spawn(|| connect(cfg.path(), project.path()).unwrap());
+            }
+        });
+        assert_eq!(registered(cfg.path()).unwrap().len(), projects.len());
+        assert_eq!(
+            std::fs::metadata(file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let sub = projects[0].path().join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(!connect(cfg.path(), &sub).unwrap().2);
+        assert!(connect(cfg.path(), Path::new("/")).is_err());
+    }
+
+    #[test]
+    fn connect_refuses_slug_collisions_and_bad_identifiers() {
+        let cfg = tempfile::tempdir().unwrap();
+        init(cfg.path(), &[]).unwrap();
+        let a = checkout("https://github.com/org/repo");
+        let b = checkout("https://github.com/org/repo");
+        connect(cfg.path(), a.path()).unwrap();
+        assert!(connect(cfg.path(), b.path()).is_err());
+        for bad in ["../x", "x/..", "x/-option", "x/a#b", "x//y", "x/a\\b"] {
+            assert!(check_slug(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -24,6 +24,7 @@ mod orphanpr;
 mod pane;
 mod pr_lifecycle;
 mod presence;
+mod project;
 mod proof;
 mod prs;
 mod queued;
@@ -237,6 +238,11 @@ enum Cmd {
         /// Return after writing the spawn request.
         #[arg(long, requires = "program")]
         no_wait: bool,
+    },
+    /// Route work to the lead responsible for a project.
+    Project {
+        #[command(subcommand)]
+        cmd: ProjectCmd,
     },
     /// Connect a repository to the fleet on this machine: `add` records its checkout in the
     /// machine's fleet.toml, `ls` lists, `rm` disconnects. The host picks changes up without a
@@ -808,7 +814,22 @@ enum CoordinatorCmd {
 }
 
 #[derive(Subcommand)]
+enum ProjectCmd {
+    /// Connect the project containing PATH, start its lead or give that lead another task.
+    Route {
+        path: PathBuf,
+        #[arg(long)]
+        task: String,
+        /// Override the model role when creating a new lead.
+        #[arg(long)]
+        role: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum RepoCmd {
+    /// Connect a project by an existing directory or file path, without starting a model.
+    Connect { path: PathBuf },
     /// Record `<dir>`'s checkout (default: the one holding the current directory) as
     /// `<owner/repo>`'s. Refuses a directory outside a git checkout and a checkout whose
     /// `origin` remote is another repository. Lists the checkout's Claude and Codex skills that
@@ -975,9 +996,13 @@ fn parse_lock(s: &str) -> Result<(String, PathBuf), String> {
     }
 }
 
-/// `owner/repo` exactly: one slash, two non-empty parts, not a path.
 fn is_repo_slug(s: &str) -> bool {
-    !s.starts_with('/') && s.split('/').count() == 2 && s.split('/').all(|p| !p.is_empty())
+    setup::check_slug(s).is_ok()
+}
+
+/// Only the legacy two-component GitHub keys can be passed to gh.
+fn github_repo(slug: &str) -> bool {
+    !slug.starts_with("local/") && slug.split('/').count() == 2 && is_repo_slug(slug)
 }
 
 /// `<owner/repo>=<checkout>` (watched and spawnable) or a bare `<dir>` (watched only). An `=`
@@ -1516,6 +1541,17 @@ fn machine_config(cmd: &Cmd, instance: &str) -> Result<()> {
         Cmd::Coordinator { program: None, .. } => {
             print!("{}", setup::coordinator_prompt(&dir)?);
         }
+        Cmd::Repo {
+            cmd: RepoCmd::Connect { path },
+        } => {
+            let (slug, root, added) = setup::connect(&dir, path)?;
+            let status = if added {
+                "connected"
+            } else {
+                "already connected"
+            };
+            println!("{status}: {slug} {}", root.display());
+        }
         Cmd::Repo { cmd: RepoCmd::Ls } => {
             for (repo, co) in setup::registered(&dir)? {
                 let gone = if co.is_dir() { "" } else { "  (missing)" };
@@ -1737,6 +1773,11 @@ async fn main() -> Result<()> {
     let now = Utc::now();
     match &ctx.cli.cmd {
         Cmd::Chat { cmd } => chat::run(&ctx, cmd).await?,
+        Cmd::Project {
+            cmd: ProjectCmd::Route { path, task, role },
+        } => {
+            project::route(&ctx, path, task, role.as_deref()).await?;
+        }
         Cmd::Api { cmd: ApiCmd::State } => {
             println!("{}", serde_json::to_string(&ctx.client()?.state().await?)?);
         }
@@ -1856,7 +1897,10 @@ async fn main() -> Result<()> {
             let mut snap = tick::Snapshot::fleet_with_limits(&state, &limits);
             if cfg.prs {
                 let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
-                let slugs: Vec<String> = setup::registered(&dir)?.keys().cloned().collect();
+                let slugs: Vec<String> = setup::registered(&dir)?
+                    .into_keys()
+                    .filter(|key| github_repo(key))
+                    .collect();
                 let results = futures_util::future::join_all(slugs.into_iter().map(|slug| {
                     let gh = gh.clone();
                     async move { (slug.clone(), tick::open_prs(&gh, &slug).await) }
@@ -2306,7 +2350,7 @@ async fn main() -> Result<()> {
             let _fence = rotate::rotation_lock(&dir).await?;
             let server = std::env::var("AGENT_FLEET_SERVER").unwrap_or_else(|_| "local".into());
             let url = std::env::var("OPENCODE_SERVER_URL").context("set OPENCODE_SERVER_URL")?;
-            let oc = opencode::Oc::configured(url, ctx.cli.instance.clone(), &server)?;
+            let oc = opencode::Oc::for_cli(&ctx, url, &server)?;
             let session = oc.get(pane).await?.context("OpenCode session not found")?;
             let meta = session
                 .fleet
@@ -2380,7 +2424,7 @@ async fn main() -> Result<()> {
             let mut f = doctor::findings(&state, now);
             if let Ok(url) = std::env::var("OPENCODE_SERVER_URL") {
                 let server = std::env::var("AGENT_FLEET_SERVER").unwrap_or_else(|_| "local".into());
-                let oc = opencode::Oc::configured(url, ctx.cli.instance.clone(), &server)?;
+                let oc = opencode::Oc::for_cli(&ctx, url, &server)?;
                 match oc.list().await {
                     Ok(sessions) => f.extend(doctor::unknown_sessions(
                         &state,
@@ -2988,7 +3032,7 @@ async fn main() -> Result<()> {
                     .context("invalid agent ID")?;
                 let url = std::env::var("OPENCODE_SERVER_URL")
                     .context("set OPENCODE_SERVER_URL to select a model role")?;
-                let oc = opencode::Oc::configured(url, ctx.cli.instance.clone(), server)?;
+                let oc = opencode::Oc::for_cli(&ctx, url, server)?;
                 let session = oc.get(sid).await?.context("OpenCode session not found")?;
                 if session.archived
                     || !session.fleet.as_ref().is_some_and(|f| {
@@ -3067,6 +3111,11 @@ async fn main() -> Result<()> {
             queued,
         } => {
             let (repo, issue_n) = spawn::parse_target(target)?;
+            if issue_n.is_some() && !github_repo(&repo) {
+                bail!(
+                    "issue lookup requires GitHub; use a project path and --task or spawn --title"
+                );
+            }
             let issue = match (issue_n, title) {
                 (Some(_), Some(_)) => bail!("--title is for a target with no issue"),
                 (Some(n), None) => spawn::gh_issue(&repo, n).await?,
@@ -3583,6 +3632,9 @@ async fn main() -> Result<()> {
             let (repo, Some(pr)) = spawn::parse_target(target)? else {
                 bail!("not <owner/repo>#<pr>: {target}");
             };
+            if !github_repo(&repo) {
+                bail!("this pull-request operation requires GitHub");
+            }
             let v = match verdict.to_ascii_lowercase().as_str() {
                 "ready" => event::Verdict::Ready,
                 "changes" => event::Verdict::Changes,
@@ -3652,6 +3704,9 @@ async fn main() -> Result<()> {
             let (repo, Some(pr)) = spawn::parse_target(target)? else {
                 bail!("not <owner/repo>#<pr>: {target}");
             };
+            if !github_repo(&repo) {
+                bail!("this pull-request operation requires GitHub");
+            }
             if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
                 bail!("{sha:?} is not the head's full sha (40 hex digits)");
             }
@@ -3685,6 +3740,9 @@ async fn main() -> Result<()> {
             let (repo, Some(pr)) = spawn::parse_target(target)? else {
                 bail!("not <owner/repo>#<pr>: {target}");
             };
+            if !github_repo(&repo) {
+                bail!("this pull-request operation requires GitHub");
+            }
             let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
             let cfg = merge::plan(&gh, &repo, pr).await?;
             let host = ctx.host_name();

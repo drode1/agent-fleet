@@ -608,7 +608,9 @@ pub fn real_pr_head<'a>(
 /// `real_pr_head` with the `gh` to run. Only a closed PR whose head is `sha` is proof; no
 /// GitHub slug, a `gh` that fails, hangs past `GH_LIMIT` or prints no count is `Err`.
 async fn pr_head_with(gh: &str, tree: &Path, sha: &str) -> Result<bool, String> {
-    let slug = crate::spawn::slug_of(tree).ok_or("no GitHub slug")?;
+    let slug = crate::spawn::slug_of(tree)
+        .filter(|s| crate::github_repo(s))
+        .ok_or("no GitHub slug")?;
     let jq = format!(r#"[.[] | select(.head.sha == "{sha}" and .state == "closed")] | length"#);
     let mut c = tokio::process::Command::new(gh);
     c.args([

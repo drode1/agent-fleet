@@ -944,7 +944,7 @@ fn missing_tasks(
             task.clone(),
             title,
             assigned,
-            task_project(&spawn.request.repo).to_string(),
+            task_project(&spawn.request.repo),
         ));
     }
     out
@@ -1114,7 +1114,7 @@ pub async fn serve(
             }
         };
         crate::spawn::canonicalize_worktree_at_writer(&mut w.request, &host.cfg.host);
-        let project = task_project(&w.request.repo).to_string();
+        let project = task_project(&w.request.repo);
         let ev = |body| crate::event::Envelope::new(host.actor(), project.clone(), body);
         let (agent, lead, why) = (
             w.request.agent.clone(),

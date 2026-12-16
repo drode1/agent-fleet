@@ -2340,11 +2340,13 @@ impl Host {
             .filter(|b| !b.is_empty());
         let mut list: &[crate::worktree::Pr] = &[];
         if ahead > 0 {
-            let Some(slug) = crate::spawn::slug_of(Path::new(repo)) else {
+            let Some(slug) =
+                crate::spawn::slug_of(Path::new(repo)).filter(|slug| !slug.starts_with("local/"))
+            else {
                 keep(
                     rep,
                     Some(ahead),
-                    "unproven: commits on no remote and its repo's slug is unknown".into(),
+                    "unproven: commits on no remote and no usable origin".into(),
                 );
                 return;
             };
@@ -3975,7 +3977,7 @@ impl Host {
                         client: &self.client,
                         actor: self.actor(),
                         project: &job.project,
-                        session_project: crate::spawn::task_project(&job.spawn.repo),
+                        session_project: &crate::spawn::task_project(&job.spawn.repo),
                         data_dir: &self.cfg.data_dir,
                         config_dir: dir,
                         attempt: job.attempt,
@@ -5560,6 +5562,15 @@ pub async fn run(cfg: Config, client: Client) -> Result<()> {
         &cfg.host,
         &client.state().await?,
         &sessions,
+    )?;
+    // Keep only the file reference in the local replica, never the password or a hub event.
+    let auth = std::env::var_os("AGENT_FLEET_OPENCODE_PASSWORD_FILE")
+        .map(std::path::absolute)
+        .transpose()?
+        .map(|path| (&cfg.oc.instance, cfg.oc.endpoint(), path));
+    replica.set_meta(
+        &format!("opencode.auth/{}/{}", cfg.host, cfg.session),
+        &serde_json::to_string(&auth)?,
     )?;
     load_unseen(&cfg.data_dir).context("validate durable Fleet mail intents")?;
     // Every hook this host spawns (ready, retire, the merge gate) inherits this PATH, so one place

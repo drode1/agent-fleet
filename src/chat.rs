@@ -26,6 +26,8 @@ pub enum ChatCmd {
         #[arg(long)]
         transfer_from: Option<String>,
     },
+    /// Queue refreshed routing instructions for the current idle coordinator without starting a turn.
+    Refresh { session: String },
     /// Unbind a conversation without deleting it.
     Detach {
         session: String,
@@ -102,7 +104,7 @@ pub async fn session_identity(ctx: &Ctx, session: &str) -> Result<Actor> {
     let server = std::env::var("AGENT_FLEET_SERVER").unwrap_or_else(|_| "local".into());
     let url = std::env::var("OPENCODE_SERVER_URL")
         .context("set OPENCODE_SERVER_URL to resolve this chat")?;
-    let oc = Oc::configured(url, ctx.cli.instance.clone(), &server)?;
+    let oc = Oc::for_cli(ctx, url, &server)?;
     let client = ctx.client()?;
     let state = client.state().await?;
     let (id, live) = session_binding(&state, session, &host, &server)?;
@@ -304,7 +306,7 @@ pub async fn run(ctx: &Ctx, cmd: &ChatCmd) -> Result<()> {
     let host = ctx.host_name();
     let server = std::env::var("AGENT_FLEET_SERVER").unwrap_or_else(|_| "local".into());
     let url = std::env::var("OPENCODE_SERVER_URL").context("set OPENCODE_SERVER_URL")?;
-    let oc = Oc::configured(url, ctx.cli.instance.clone(), &server)?;
+    let oc = Oc::for_cli(ctx, url, &server)?;
     let cfg = crate::spawn::machine_dir(&ctx.cli.instance).context("no Fleet config directory")?;
     std::fs::create_dir_all(&cfg).context("create Fleet config directory")?;
     let _lock = crate::rotate::rotation_lock(&cfg).await?;
@@ -312,6 +314,35 @@ pub async fn run(ctx: &Ctx, cmd: &ChatCmd) -> Result<()> {
     let actor = ctx.me().await?;
 
     match cmd {
+        ChatCmd::Refresh { session } => {
+            let state = client.state().await?;
+            let id = state.coordinator().context("no active coordinator")?;
+            let generation = &binding(&state, session, id)?.session;
+            let info = oc.get(session).await?.context("session not found")?;
+            if !meta_matches(&info, &ctx.cli.instance, &host, &server, id)
+                || oc.status(session).await? != Status::Idle
+            {
+                bail!("coordinator session changed or is busy");
+            }
+            let command = command_prefix(ctx, &cfg, &host, &server, id)?;
+            let rules = crate::setup::coordinator_prompt(&cfg)?;
+            let latest = client.state().await?;
+            if latest.coordinator() != Some(id)
+                || binding(&latest, session, id)?.session != *generation
+            {
+                bail!("coordinator generation changed");
+            }
+            let text = format!(
+                "Updated Fleet instructions for {id}. Keep using the following prefix for every Fleet command:\n{command}\n{rules}"
+            );
+            let key = format!(
+                "fleet-refresh-{}",
+                crate::event::new_id().to_ascii_lowercase()
+            );
+            oc.synthetic_deferred(session, &key, &text, "Fleet routing instructions")
+                .await?;
+            println!("queued updated instructions for {id}");
+        }
         ChatCmd::Stop { session, agent } | ChatCmd::Restart { session, agent } => {
             let state = client.state().await?;
             let live = binding(&state, session, agent)?;

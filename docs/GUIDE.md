@@ -63,6 +63,10 @@ accessible to the host.
 
 ## Connect a repository
 
+Use `agent-fleet repo connect <path>` for a file or directory. A root coordinator can use
+`agent-fleet project route <path> --task "Check the build"` to register the project and
+start or reuse its domain lead. See [project routing](OPENCODE.md#project-routing).
+
 `agent-fleet repo add <owner/repo> <checkout>` records a local checkout. `repo ls` lists it and
 `repo rm` disconnects it without deleting the checkout. A repository's own
 `.agent-fleet/fleet.toml` replaces the machine routing configuration for that repository.
@@ -244,6 +248,7 @@ Run `agent-fleet --help` and `agent-fleet <command> --help` for the authoritativ
 | Command | Purpose |
 |---|---|
 | `init`, `hub`, `host`, `repo` | Configure and run a fleet, then connect checkouts. |
+| `project route`, `repo connect` | Delegate by path or connect a project without launching an agent. |
 | `coordinator`, `coordinator opencode` | Print the layered prompt, or request a managed coordinator session. |
 | `coordinator tick`, `coordinator rotate` | Wake on a snapshot change, or queue a checked handover. |
 | `spawn`, `handoff`, `retire` | Start, replace or retire an agent through the host. |

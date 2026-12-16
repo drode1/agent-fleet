@@ -403,7 +403,7 @@ pub async fn scan(
 ) -> (Vec<Orphan>, Vec<(String, String)>) {
     let (live, unknown) = live_branches(s);
     let (mut found, mut errs) = (Vec::new(), Vec::new());
-    for repo in cfg.repos() {
+    for repo in cfg.repos().iter().filter(|s| crate::github_repo(s)) {
         match fetch(bin, repo).await {
             Ok(snap) => found.extend(classify(&snap, &live, cfg, now)),
             Err(e) => errs.push((repo.clone(), format!("{e:#}"))),
@@ -446,7 +446,12 @@ pub fn config_in(
                     Some(m) => crate::setup::registered(m)?,
                     None => BTreeMap::new(),
                 };
-                c.orphan_pr.repos = Some(connected.into_keys().collect());
+                c.orphan_pr.repos = Some(
+                    connected
+                        .into_keys()
+                        .filter(|s| crate::github_repo(s))
+                        .collect(),
+                );
             }
             Ok(Some(c.orphan_pr))
         }
@@ -519,19 +524,9 @@ pub fn acts(
     out
 }
 
-/// `owner/repo` of a git remote URL (`git@host:o/r.git`, `https://host/o/r`, `ssh://git@host/o/r`).
-pub fn slug_of(url: &str) -> Option<String> {
-    let path = url.trim().trim_end_matches('/').trim_end_matches(".git");
-    let path = path.rsplit_once(':').map_or(path, |(h, p)| {
-        if p.contains('/') && !h.ends_with("http") && !h.ends_with("https") && !h.ends_with("ssh") {
-            p
-        } else {
-            path
-        }
-    });
-    let mut parts = path.rsplit('/');
-    let (r, o) = (parts.next()?, parts.next()?);
-    (!r.is_empty() && !o.is_empty() && !o.contains(':')).then(|| format!("{o}/{r}"))
+/// Only a GitHub origin can be checked with gh.
+fn slug_of(url: &str) -> Option<String> {
+    crate::spawn::slug_from_url(url).filter(|slug| crate::github_repo(slug))
 }
 
 /// The note a retire adds to its outcome line when the branch it retired still has an open PR:
@@ -564,8 +559,13 @@ async fn retire_note_inner(bin: &str, repo: &str, branch: &str) -> Result<Option
     if !url.status.success() {
         bail!("{repo} has no origin remote");
     }
-    let slug =
-        slug_of(&String::from_utf8_lossy(&url.stdout)).context("origin is not owner/repo")?;
+    let origin = String::from_utf8_lossy(&url.stdout);
+    let Some(slug) = slug_of(&origin) else {
+        if crate::spawn::slug_from_url(&origin).is_some() {
+            return Ok(None);
+        }
+        bail!("unrecognized origin remote");
+    };
     let v = gh(
         bin,
         &[
@@ -759,14 +759,16 @@ mod tests {
         let c: Config = toml::from_str("repos = [\"o/r\"]\napply = true").unwrap();
         assert!(c.apply);
         for u in [
-            "git@host.example:o/r.git\n",
-            "https://host.example/o/r",
-            "https://host.example/o/r.git/",
-            "ssh://git@host.example/o/r.git",
+            "git@github.com:o/r.git\n",
+            "https://github.com/o/r",
+            "https://github.com/o/r.git/",
+            "ssh://git@github.com/o/r.git",
         ] {
             assert_eq!(slug_of(u).as_deref(), Some("o/r"), "{u}");
         }
         assert_eq!(slug_of("r"), None);
+        assert_eq!(slug_of("git@forge.example:o/r.git"), None);
+        assert_eq!(slug_of("https://gitlab.com/org/group/repo"), None);
     }
 
     #[test]
@@ -815,7 +817,7 @@ mod tests {
             && std::process::Command::new("git")
                 .arg("-C")
                 .arg(&repo)
-                .args(["remote", "add", "origin", "https://host.example/o/r"])
+                .args(["remote", "add", "origin", "https://github.com/o/r"])
                 .status()
                 .unwrap()
                 .success();
@@ -971,7 +973,7 @@ mod tests {
             )
         };
         git(&["init", "-q"]);
-        git(&["remote", "add", "origin", "git@host.example:o/r.git"]);
+        git(&["remote", "add", "origin", "git@github.com:o/r.git"]);
         let bin = dir.path().join("gh");
         crate::write_script(
             &bin,
@@ -984,6 +986,13 @@ mod tests {
         assert!(retire_note(gh, repo, "s-2").await.unwrap().is_none());
         assert!(retire_note("/nonexistent/gh", repo, "s-1").await.is_err());
         assert!(retire_note(gh, "/nonexistent", "s-1").await.is_err());
+        git(&["remote", "set-url", "origin", "git@forge.example:o/r.git"]);
+        assert!(
+            retire_note("/nonexistent/gh", repo, "s-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

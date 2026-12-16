@@ -137,3 +137,9 @@ When Rune returns `log.synced` with a sequence but no event payloads, the waterm
 not prove inactivity. Fleet still processes a separately received signal bound to the current
 agent generation while the session is stopped. It will not escalate an existing stall when the
 live status cannot be reconciled, a permission or form is pending, or progress is unknown.
+
+## Project routing
+
+Use `agent-fleet repo connect <path>` to register a trusted directory or file without launching an agent. From the root coordinator use `agent-fleet project route <path> --task "assignment"` to register and start or reuse the project's domain lead. Pass `--role` to select a new lead's model role. Keep the coordinator's command prefix. Use `agent-fleet chat refresh <session>` after updating an idle coordinator's instructions.
+
+GitHub uses owner/repo. GitLab, Forgejo and Gitea use host/group/.../repo (explicit ports use host_pPORT). Offline repositories and plain directories use a stable local identifier. A project's .agent-fleet/fleet.toml replaces the machine routing profile. For a directory without Git, spawn workers with --in-place. Use title tasks outside GitHub; gh issue and pull request operations are GitHub-only.

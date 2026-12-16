@@ -759,12 +759,16 @@ pub fn checkout_for(
 /// profile from another repo's file (#249). With no checkout of `repo` here, the current
 /// checkout's, and a note that the host routes by its own.
 pub fn find_for(instance: &str, repo: &str) -> Result<(FleetConfig, PathBuf)> {
-    let top = toplevel()?;
+    let top = toplevel();
     let machine = machine_dir(instance);
     let registered = match &machine {
         Some(m) => crate::setup::registered(m)?,
         None => BTreeMap::new(),
     };
+    if let Some(dir) = registered.get(repo) {
+        return with_session(load_in(dir, machine.as_deref())?);
+    }
+    let top = top?;
     let found = match checkout_for(repo, &registered, &top, slug_of(&top).as_deref()) {
         Some(c) => load_in(&c, machine.as_deref())?,
         None => {
@@ -831,9 +835,7 @@ pub fn parse_target(s: &str) -> Result<(String, Option<u64>)> {
         Some((repo, n)) => (repo, Some(n)),
         None => (s, None),
     };
-    if repo.split('/').count() != 2 || repo.split('/').any(str::is_empty) {
-        bail!("not <owner/repo>#<issue> or <owner/repo>: {s}");
-    }
+    crate::setup::check_slug(repo).with_context(|| format!("invalid target: {s}"))?;
     let n = n
         .map(|n| {
             n.parse::<u64>()
@@ -886,32 +888,109 @@ pub fn title_slug(title: &str, max: usize) -> String {
     out.trim_end_matches('-').to_string()
 }
 
-/// `owner/repo` from a git remote URL, or `None` when it isn't a GitHub remote.
-fn slug_from_url(url: &str) -> Option<String> {
-    let rest = url.trim().strip_suffix(".git").unwrap_or(url.trim());
-    let rest = rest
-        .strip_prefix("git@github.com:")
-        .or_else(|| rest.strip_prefix("https://github.com/"))
-        .or_else(|| rest.strip_prefix("http://github.com/"))
-        .or_else(|| rest.strip_prefix("ssh://git@github.com/"))?;
-    let mut parts = rest.split('/');
-    let (owner, repo) = (parts.next()?, parts.next()?);
-    if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
+/// A remote identity: GitHub keeps its historical short form; all other hosts are qualified.
+pub(crate) fn slug_from_url(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/');
+    let (authority, path) = if let Some((scheme, rest)) = url.split_once("://") {
+        if !matches!(scheme, "http" | "https" | "ssh" | "git") {
+            return None;
+        }
+        rest.split_once('/')?
+    } else {
+        let (host, path) = url.split_once(':')?;
+        if host.contains('/') {
+            return None;
+        }
+        (host, path)
+    };
+    let authority = authority.rsplit('@').next()?;
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p))
+            if !p.is_empty()
+                && p.bytes().all(|c| c.is_ascii_digit())
+                && p.parse::<u16>().ok()? > 0 =>
+        {
+            (h, Some(p))
+        }
+        Some(_) => return None,
+        None => (authority, None),
+    };
+    if host.is_empty()
+        || !host
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'.' || c == b'-')
+    {
         return None;
     }
-    Some(format!("{owner}/{repo}"))
+    let host = host.to_ascii_lowercase();
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    if path.split('/').count() < 2 {
+        return None;
+    }
+    let slug = if host == "github.com" && port.is_none() {
+        if path.split('/').count() != 2 {
+            return None;
+        }
+        path.to_string()
+    } else {
+        let host = match port {
+            Some(p) => format!("{host}_p{p}"),
+            None => host,
+        };
+        format!("{host}/{path}")
+    };
+    crate::setup::check_slug(&slug).ok()?;
+    Some(slug)
 }
 
-/// The `owner/repo` slug of a checkout's `origin` remote, for `--repo <dir>` without `slug=`.
+/// Identity of the origin, or of the Git common directory for an origin-less checkout.
 pub fn slug_of(dir: &Path) -> Option<String> {
     let out = std::process::Command::new("git")
-        .args(["-C", &dir.to_string_lossy(), "remote", "get-url", "origin"])
+        .arg("-C")
+        .arg(dir)
+        .args(["remote", "get-url", "origin"])
         .output()
         .ok()?;
-    out.status
-        .success()
-        .then(|| slug_from_url(&String::from_utf8_lossy(&out.stdout)))
-        .flatten()
+    if out.status.success() {
+        return slug_from_url(std::str::from_utf8(&out.stdout).ok()?);
+    }
+    // Only absence of origin is local: do not silently identify a broken remote as local.
+    let remotes = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .arg("remote")
+        .output()
+        .ok()?;
+    if !remotes.status.success()
+        || String::from_utf8_lossy(&remotes.stdout)
+            .lines()
+            .any(|r| r == "origin")
+    {
+        return None;
+    }
+    let common = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--git-common-dir"])
+        .output()
+        .ok()?;
+    if !common.status.success() {
+        return None;
+    }
+    let common = std::str::from_utf8(&common.stdout).ok()?.trim();
+    let common = std::fs::canonicalize(dir.join(common)).ok()?;
+    local_slug(&common).ok()
+}
+
+/// Stable, path-private identity for a local directory or Git common directory.
+pub(crate) fn local_slug(path: &Path) -> Result<String> {
+    let path = std::fs::canonicalize(path)?;
+    use std::os::unix::ffi::OsStrExt;
+    let mut hash = 0xcbf29ce484222325u64;
+    for b in path.as_os_str().as_bytes() {
+        hash = (hash ^ u64::from(*b)).wrapping_mul(0x100000001b3);
+    }
+    Ok(format!("local/{hash:016x}"))
 }
 
 /// `word` occurs in `text` case-insensitively and not as part of a longer word.
@@ -1442,9 +1521,18 @@ pub fn render(template: &str, vals: &BTreeMap<String, String>) -> Result<String>
     Ok(out)
 }
 
-/// The project an `owner/repo` issue's task lives in: the repo's name.
-pub fn task_project(repo: &str) -> &str {
-    repo.rsplit('/').next().unwrap_or(repo)
+/// Preserve GitHub task names; namespace forge and local projects by the complete identity.
+pub fn task_project(repo: &str) -> String {
+    if repo.starts_with("local/") || repo.matches('/').count() >= 2 {
+        use std::fmt::Write;
+        let mut project = String::from("fleet-");
+        for byte in repo.bytes() {
+            write!(&mut project, "{byte:02x}").expect("writing to a String cannot fail");
+        }
+        project
+    } else {
+        repo.rsplit('/').next().unwrap_or(repo).to_string()
+    }
 }
 
 /// `task:<repo name>/<issue>`: the one id an issue has, whether a spawn assigns it or the agent
@@ -2002,7 +2090,7 @@ pub(crate) fn session_environment(
             server: &host.cfg.session,
             host: &host.cfg.host,
             instance: &host.cfg.oc.instance,
-            project: task_project(&r.repo),
+            project: &task_project(&r.repo),
             data_dir: &host.cfg.data_dir,
             config_dir: host.cfg.config_dir.as_deref(),
         },
@@ -2087,7 +2175,10 @@ async fn run_opencode_spawn(
                 .open(exclude)?;
             writeln!(file, "\n/.worktree/")?;
         }
-        if let Err(err) = git(checkout, &["fetch", "origin"]).await {
+        let has_origin = git(checkout, &["remote", "get-url", "origin"])
+            .await
+            .is_ok();
+        if has_origin && let Err(err) = git(checkout, &["fetch", "origin"]).await {
             eprintln!(
                 "agent-fleet host: spawn {}: git fetch origin: {err:#}",
                 r.name
@@ -2108,9 +2199,18 @@ async fn run_opencode_spawn(
         if branch_exists {
             git(checkout, &["worktree", "add", path_str, &r.branch]).await?;
         } else {
+            let base = if cfg.base == "origin/main"
+                && git(checkout, &["rev-parse", "--verify", "origin/main^{commit}"])
+                    .await
+                    .is_err()
+            {
+                "HEAD"
+            } else {
+                &cfg.base
+            };
             git(
                 checkout,
-                &["worktree", "add", "-b", &r.branch, path_str, &cfg.base],
+                &["worktree", "add", "-b", &r.branch, path_str, base],
             )
             .await?;
             made.branch = r.branch.clone();
@@ -2570,6 +2670,21 @@ async fn run_spawn(
         .checkouts_now()?
         .remove(&r.repo)
         .ok_or_else(|| no_checkout(&r.repo))?;
+    if crate::setup::toplevel(&checkout).is_none() {
+        if !r.in_place {
+            bail!(
+                "{} is not a git checkout; use --in-place",
+                checkout.display()
+            );
+        }
+        if let Some(worktree) = &r.worktree {
+            let requested =
+                std::fs::canonicalize(worktree).context("resolve in-place directory")?;
+            if requested != std::fs::canonicalize(&checkout)? {
+                bail!("in-place directory must be the registered project root");
+            }
+        }
+    }
     let (cfg, prof) = host_profile(&checkout, host.cfg.config_dir.as_deref(), r)?;
     ulid::Ulid::from_string(id).context("spawn request id is not a ULID")?;
     if prof.kind != "opencode" {
@@ -3522,7 +3637,7 @@ async fn slow(host: &Host, state: &State, events: &[Event]) {
         .into_iter()
         .filter_map(|(repo, dir)| {
             let (fc, _) = load_in(&dir, host.cfg.config_dir.as_deref()).ok()?;
-            Some((task_project(&repo).to_string(), fc.slow))
+            Some((task_project(&repo), fc.slow))
         })
         .collect();
     // The fleet-wide checks take the most sensitive value any repository sets.
@@ -4198,6 +4313,11 @@ mod tests {
     fn a_target_with_no_issue_parses_and_a_title_makes_a_name() {
         assert_eq!(parse_target("o/r#12").unwrap(), ("o/r".into(), Some(12)));
         assert_eq!(parse_target("o/r").unwrap(), ("o/r".into(), None));
+        assert_eq!(
+            parse_target("gitlab.com/group/sub/repo#12").unwrap(),
+            ("gitlab.com/group/sub/repo".into(), Some(12))
+        );
+        assert!(parse_target("host/group/../repo").is_err());
         assert!(parse_target("o/r#x").is_err());
         assert!(parse_target("just-a-name").is_err());
         assert_eq!(
@@ -4284,7 +4404,10 @@ mod tests {
         ] {
             assert_eq!(slug_from_url(url).as_deref(), Some("acme/thing"), "{url}");
         }
-        assert_eq!(slug_from_url("git@example.org:acme/thing"), None);
+        assert_eq!(
+            slug_from_url("git@example.org:acme/thing").as_deref(),
+            Some("example.org/acme/thing")
+        );
         assert_eq!(slug_from_url("/local/path"), None);
     }
 
@@ -7782,6 +7905,55 @@ profile = "devin"
         assert_eq!(fake.lock().unwrap().prompts, [brief_id(&id)]);
     }
 
+    #[tokio::test]
+    async fn plain_directory_only_spawns_in_place() {
+        for in_place in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut request = req(None);
+            request.in_place = in_place;
+            let (mut host, fake, id) = v2_launch_rig(dir.path(), request).await;
+            let plain = dir.path().join("plain");
+            std::fs::create_dir_all(plain.join(".agent-fleet")).unwrap();
+            std::fs::copy(
+                dir.path().join("co/.agent-fleet/fleet.toml"),
+                plain.join(".agent-fleet/fleet.toml"),
+            )
+            .unwrap();
+            Arc::get_mut(&mut host)
+                .unwrap()
+                .cfg
+                .checkouts
+                .insert("o/r".into(), plain.clone());
+            let state = host.client.state().await.unwrap();
+            execute(&host, &id, &state.spawns[&id], &state, busy(&host)).await;
+            let state = host.client.state().await.unwrap();
+            let result = state.spawns[&id].result().unwrap();
+            assert_eq!(result.ok, in_place, "{:?}", result.error);
+            assert_eq!(fake.lock().unwrap().session.is_some(), in_place);
+            assert!(!plain.join(".git").exists());
+            assert!(!plain.join(".worktree").exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn originless_worktree_uses_head_and_skips_untrusted_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _, id) = v2_launch_rig(dir.path(), req(None)).await;
+        let co = dir.path().join("co");
+        git(&co, &["update-ref", "-d", "refs/remotes/origin/main"])
+            .await
+            .unwrap();
+        let head = git(&co, &["rev-parse", "HEAD"]).await.unwrap();
+        let state = host.client.state().await.unwrap();
+        execute(&host, &id, &state.spawns[&id], &state, busy(&host)).await;
+        let state = host.client.state().await.unwrap();
+        let result = state.spawns[&id].result().unwrap();
+        assert!(result.ok, "{:?}", result.error);
+        let wt = co.join(".worktree/dv-7");
+        assert_eq!(git(&wt, &["rev-parse", "HEAD"]).await.unwrap(), head);
+        assert!(!repo_ready(&wt).await);
+    }
+
     #[test]
     fn an_in_place_spawn_is_never_a_retire_target() {
         let mut r = req(None);
@@ -9124,6 +9296,21 @@ profile = "devin"
     fn an_issue_has_one_task_id() {
         assert_eq!(task_id("owner/repo", 7), "task:repo/7");
         assert_eq!(task_project("owner/repo"), "repo");
+        let a = task_project("forge.example/group/repo");
+        let b = task_project("other.example/group/repo");
+        let local = task_project("local/0123456789abcdef");
+        assert!(a.starts_with("fleet-") && !a.contains('/'));
+        assert_ne!(a, b);
+        assert_ne!(a, local);
+        assert_ne!(local, "0123456789abcdef");
+        assert_eq!(
+            title_task_id("forge.example/group/repo", "fix"),
+            format!("task:{a}/fix")
+        );
+        assert_eq!(
+            task_id("forge.example/group/repo", 7),
+            format!("task:{a}/7")
+        );
     }
 
     #[test]

@@ -247,6 +247,9 @@ fn ancestor(dir: &Path, tip: &str, of: &str) -> bool {
 
 /// Your PRs in `slug`: one `gh pr list`. `AGENT_FLEET_GH` names the binary.
 pub fn prs(slug: &str) -> Result<Vec<Pr>> {
+    if !crate::github_repo(slug) {
+        bail!("GitHub PR lookup is unavailable for this project");
+    }
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
     let out = std::process::Command::new(&gh)
         .args([

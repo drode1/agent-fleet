@@ -104,7 +104,7 @@ pub(crate) fn materialize(
                     .or_else(|| is_agent_id(&sp.by).then(|| sp.by.clone())),
                 expect: r.expect,
             });
-            command.project = task_project(&r.repo).to_string();
+            command.project = task_project(&r.repo);
             command.task = Some(task);
             command.re = None;
         }

@@ -238,6 +238,39 @@ impl Oc {
         let path = std::env::var_os("AGENT_FLEET_OPENCODE_PASSWORD_FILE").map(PathBuf::from);
         Self::new(base, instance, server).with_credentials(path.as_deref())
     }
+    /// A session shell has no credential variables. Only reuse a host's private
+    /// file reference for the exact local endpoint verified during its startup.
+    pub(crate) fn for_cli(ctx: &crate::Ctx, base: String, server: &str) -> Result<Self, OcError> {
+        let oc = Self::configured(base, ctx.cli.instance.clone(), server)?;
+        if oc.password.is_some() {
+            return Ok(oc);
+        }
+        let Ok(replica) = crate::store::Store::open_readonly(&ctx.paths.replica()) else {
+            return Ok(oc);
+        };
+        oc.with_host_binding(&replica, &ctx.host_name())
+    }
+
+    fn with_host_binding(self, replica: &crate::store::Store, host: &str) -> Result<Self, OcError> {
+        let key = format!("opencode.auth/{host}/{}", self.server);
+        let binding = replica
+            .meta(&key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<(String, String, PathBuf)>(&raw).ok());
+        let Some((instance, base, path)) = binding else {
+            return Ok(self);
+        };
+        if instance != self.instance
+            || base != self.base
+            || !path.is_absolute()
+            || !self.base.starts_with("http://127.0.0.1:")
+        {
+            return Ok(self);
+        }
+        self.with_credentials(Some(&path))
+    }
+
     fn with_credentials(mut self, path: Option<&Path>) -> Result<Self, OcError> {
         use std::os::unix::fs::PermissionsExt;
         let invalid = || {
@@ -1499,6 +1532,33 @@ mod tests {
         assert_eq!(requests[0]["delivery"], "queue");
         assert_eq!(requests[1]["resume"], true);
         server.abort();
+    }
+    #[test]
+    fn automatic_credentials_match_only_the_registered_loopback_endpoint() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("password");
+        std::fs::write(&file, "fixture").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let db = crate::store::Store::memory().unwrap();
+        let url = "http://127.0.0.1:1234";
+        db.set_meta(
+            "opencode.auth/box/app",
+            &json!(["i", url, file]).to_string(),
+        )
+        .unwrap();
+        for (base, instance, server, host, expected) in [
+            (url, "i", "app", "box", true),
+            (url, "i", "app", "other", false),
+            (url, "i", "other", "box", false),
+            (url, "j", "app", "box", false),
+            ("http://127.0.0.1:1235", "i", "app", "box", false),
+        ] {
+            let oc = Oc::new(base, instance, server)
+                .with_host_binding(&db, host)
+                .unwrap();
+            assert_eq!(oc.password.is_some(), expected);
+        }
     }
     #[tokio::test]
     async fn credentials_are_private_and_cover_both_transports() {

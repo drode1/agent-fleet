@@ -115,6 +115,9 @@ fn cell(pr: Option<&OpenPr>, width: usize, colour: bool) -> String {
 /// The open PRs of `slug` (only yours when `mine`): one `gh pr list`. `AGENT_FLEET_GH` names the
 /// binary.
 pub fn open_prs(slug: &str, mine: bool) -> Result<Vec<OpenPr>> {
+    if !crate::github_repo(slug) {
+        bail!("GitHub PR lookup is unavailable for this project");
+    }
     let gh = std::env::var("AGENT_FLEET_GH").unwrap_or_else(|_| "gh".into());
     let mut c = std::process::Command::new(&gh);
     c.args([
