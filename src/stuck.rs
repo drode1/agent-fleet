@@ -832,22 +832,10 @@ pub(crate) async fn observe_v2(
     {
         bail!("session ownership changed");
     }
-    if let Some(meta) = &session.fleet
-        && let Some(spawn) = &meta.spawn
-    {
-        let sp = current
-            .spawns
-            .get(spawn)
-            .context("session spawn is not in the hub")?;
-        if sp.request.agent != id
-            || sp.request.host != host.cfg.host
-            || !sp
-                .result()
-                .is_some_and(|result| result.ok && result.pane.as_deref() == Some(sid))
-            || sp.start().map(|start| start.run.as_str()) != meta.run.as_deref()
-        {
-            bail!("session spawn identity mismatch");
-        }
+    if session.fleet.as_ref().is_some_and(|meta| {
+        meta.spawn.is_some() || meta.run.is_some() || meta.rotated_from.is_some()
+    }) {
+        host.confirmed_spawn(&current, &session, &current.agents[id])?;
     }
     Ok(Observation {
         status,

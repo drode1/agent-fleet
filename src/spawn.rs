@@ -1733,6 +1733,27 @@ pub(crate) fn v2_environment(
             *value = expand_tilde(value, home);
         }
     }
+    // Rune's execute tool can start with no system search path even when
+    // session.shell inherits one. Use the host's absolute directories only;
+    // a profile may deliberately restrict PATH and must win unchanged.
+    if !env.contains_key("PATH") {
+        let exe = std::env::current_exe()?;
+        let mut paths = Vec::new();
+        if let Some(dir) = exe.parent() {
+            paths.push(dir.to_path_buf());
+        }
+        for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .chain(std::env::split_paths("/usr/bin:/bin:/usr/sbin:/sbin"))
+        {
+            if dir.is_absolute() && !paths.contains(&dir) {
+                paths.push(dir);
+            }
+        }
+        let path = std::env::join_paths(paths)?
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("session PATH is not UTF-8"))?;
+        env.insert("PATH".into(), path);
+    }
     if ["TMPDIR", "TMP", "TEMP"]
         .iter()
         .any(|key| !env.contains_key(*key))
@@ -4017,6 +4038,14 @@ mod tests {
             .join("custom tmp");
         assert_eq!(result["TMP"], home.to_str().unwrap());
         assert_eq!(result["SPECIAL"], "literal ; $()");
+        let paths: Vec<_> = std::env::split_paths(&result["PATH"]).collect();
+        assert!(paths.iter().all(|p| p.is_absolute()));
+        assert!(paths.contains(&PathBuf::from("/usr/bin")));
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(paths[0], exe.parent().unwrap());
+        let restricted = BTreeMap::from([("PATH".into(), "/only".into())]);
+        let restricted = v2_environment(restricted, d.path(), &name).unwrap();
+        assert_eq!(restricted["PATH"], "/only");
         assert_eq!(result["CARGO_PROFILE_DEV_SPLIT_DEBUGINFO"], "off");
         crate::tmpdir::remove(scratch).unwrap();
     }
@@ -7153,6 +7182,22 @@ profile = "devin"
                 .unwrap();
         }
         (host, fake, id)
+    }
+
+    #[tokio::test]
+    async fn monitoring_checks_the_retained_attempt_of_a_completed_spawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, _fake, id) = v2_handoff_rig(dir.path()).await;
+        let mut info = host.cfg.oc.get(&session_id(&id)).await.unwrap().unwrap();
+        let mut state = host.client.state().await.unwrap();
+        let birth = &state.agents["agent:h/s/dv-7"];
+        assert!(state.spawns[&id].start().is_none());
+        assert!(host.confirmed_spawn(&state, &info, birth).is_ok());
+        let run = info.fleet.as_mut().unwrap().run.replace("different".into());
+        assert!(host.confirmed_spawn(&state, &info, birth).is_err());
+        info.fleet.as_mut().unwrap().run = run;
+        state.spawn_started.remove(&id);
+        assert!(host.confirmed_spawn(&state, &info, birth).is_err());
     }
 
     #[tokio::test]

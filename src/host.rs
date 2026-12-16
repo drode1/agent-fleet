@@ -3115,6 +3115,53 @@ impl Host {
         ready.clear();
     }
 
+    /// A successful spawn no longer has a Running phase. Its attempt is retained
+    /// in spawn_started, including after the hub state crosses the wire.
+    pub(crate) fn confirmed_spawn<'a>(
+        &self,
+        state: &'a State,
+        session: &crate::opencode::SessionInfo,
+        birth: &crate::state::Agent,
+    ) -> Result<&'a SpawnRequested> {
+        let meta = session.fleet.as_ref().context("missing Fleet metadata")?;
+        let (spawn, original) = match &meta.rotated_from {
+            None => (
+                meta.spawn.clone().context("missing spawn")?,
+                session.id.clone(),
+            ),
+            Some(_) => crate::rotate::original_spawn(
+                self.cfg
+                    .config_dir
+                    .as_deref()
+                    .context("missing rotation directory")?,
+                session,
+                &birth.life,
+            )?,
+        };
+        let record = state.spawns.get(&spawn).context("unknown spawn")?;
+        let r = &record.request;
+        let answer = record.result().context("unconfirmed spawn")?;
+        let run = state
+            .spawn_started
+            .get(&spawn)
+            .context("missing spawn attempt")?;
+        if !answer.ok
+            || r.agent != meta.agent
+            || r.host != meta.host
+            || r.name != meta.name
+            || r.session != meta.server
+            || answer.agent != r.agent
+            || meta.run.as_deref() != Some(&run.run)
+            || crate::spawn::session_id(&spawn) != original
+            || answer.pane.as_deref() != Some(&original)
+            || answer.worktree.as_deref().map(Path::new) != Some(session.directory.as_path())
+            || std::fs::canonicalize(&session.directory)? != session.directory
+        {
+            bail!("spawn identity or worktree changed");
+        }
+        Ok(r)
+    }
+
     /// Rune persists the session, but its process owns the environment. Rebuild
     /// it from the local profile, never from server-provided variables or paths.
     pub(crate) async fn ensure_environment(
@@ -3165,41 +3212,7 @@ impl Host {
         {
             bail!("generation changed");
         }
-        let (spawn, original) = match &meta.rotated_from {
-            None => (
-                meta.spawn.clone().context("missing spawn")?,
-                session.id.clone(),
-            ),
-            Some(_) => crate::rotate::original_spawn(
-                self.cfg
-                    .config_dir
-                    .as_deref()
-                    .context("missing rotation directory")?,
-                session,
-                &birth.life,
-            )?,
-        };
-        let record = state.spawns.get(&spawn).context("unknown spawn")?;
-        let r = &record.request;
-        let answer = record.result().context("unconfirmed spawn")?;
-        let run = state
-            .spawn_started
-            .get(&spawn)
-            .context("missing spawn attempt")?;
-        if !answer.ok
-            || r.agent != meta.agent
-            || r.host != meta.host
-            || r.name != meta.name
-            || r.session != meta.server
-            || answer.agent != r.agent
-            || meta.run.as_deref() != Some(&run.run)
-            || crate::spawn::session_id(&spawn) != original
-            || answer.pane.as_deref() != Some(&original)
-            || answer.worktree.as_deref().map(Path::new) != Some(session.directory.as_path())
-            || std::fs::canonicalize(&session.directory)? != session.directory
-        {
-            bail!("spawn identity or worktree changed");
-        }
+        let r = self.confirmed_spawn(&state, session, birth)?;
         let checkout = self
             .cfg
             .checkouts_now()?

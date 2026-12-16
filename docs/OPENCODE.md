@@ -49,7 +49,10 @@ archive it. It leaves uncertain resources for inspection.
 `profile.env` and the Fleet identity are sent as one complete session environment replacement.
 The host supplies its absolute Fleet data and machine configuration directories as well:
 nested CLI commands must resolve the same repository registry, rules and brief even when
-the Rune server was started separately. Make the Fleet CLI available on the server's PATH.
+the Rune server was started separately. The host supplies a default session
+`PATH` with its executable directory, absolute host search directories and standard system
+directories. An explicit profile `PATH` takes precedence and must include the tools needed
+by that agent, including Git and Fleet. The server plugin needs its own `fleetBin` or PATH.
 Rune loses this environment when its server process exits. On startup and after an
 event-stream reconnect, the host rebuilds it from the current local profile and the
 confirmed spawn. A rotated coordinator also needs its local rotation journals. The host

@@ -1101,6 +1101,7 @@ struct TurnEvidence {
     prior_work: bool,
     idle_boundary: bool,
     candidate: bool,
+    saw_reset: bool,
 }
 impl TurnEvidence {
     fn observe(&mut self, message: &Value, wanted: &str) -> bool {
@@ -1126,7 +1127,20 @@ impl TurnEvidence {
                     && message["metadata"]["shellID"]
                         .as_str()
                         .is_some_and(|id| self.completed_shells.remove(id)) => {}
+            // After a restart Rune adds one Code Mode reset notice to the
+            // pending input. It is context, never evidence of a turn by itself.
+            Some("synthetic")
+                if self.candidate
+                    && !self.saw_reset
+                    && message["metadata"]["notice"] == "repl-reset"
+                    && message["id"].as_str().is_some_and(|id| {
+                        id.starts_with("msg_") && !id.starts_with("msg_fleet") && id != wanted
+                    }) =>
+            {
+                self.saw_reset = true;
+            }
             Some("user" | "synthetic") => {
+                self.saw_reset = false;
                 self.candidate = message["id"].as_str() == Some(wanted)
                     && (!self.prior_work || self.idle_boundary);
                 self.prior_work = true;
@@ -1536,6 +1550,23 @@ mod tests {
         assert!(!proven(&[
             ours.clone(),
             json!({"type":"assistant","finish":"error","error":{}})
+        ]));
+        let reset =
+            json!({"type":"synthetic","id":"msg_notice","metadata":{"notice":"repl-reset"}});
+        assert!(proven(&[ours.clone(), reset.clone(), assistant.clone()]));
+        assert!(!proven(&[reset.clone(), assistant.clone()]));
+        for foreign in [
+            json!({"type":"synthetic","id":"msg_notice","metadata":{"notice":"other"}}),
+            json!({"type":"synthetic","id":"msg_fleet-ring-x","metadata":{"notice":"repl-reset"}}),
+            json!({"type":"user","id":"msg_notice","metadata":{"notice":"repl-reset"}}),
+        ] {
+            assert!(!proven(&[ours.clone(), foreign, assistant.clone()]));
+        }
+        assert!(!proven(&[
+            ours.clone(),
+            reset.clone(),
+            reset,
+            assistant.clone()
         ]));
         let shell = json!({"type":"shell","shellID":"sh_1","status":"exited"});
         let context = json!({"type":"synthetic","id":"msg_context",
