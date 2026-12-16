@@ -2922,6 +2922,9 @@ pub async fn execute(host: &Host, id: &str, sp: &Spawn, state: &State, _busy: Bu
     };
     match run_spawn(host, id, &run, r, &mut made, state).await {
         Ok(done) => {
+            // The creation event can precede proof of the brief. Recheck now, even
+            // when the session produces no more events after its first answer.
+            host.presence_wake.notify_one();
             let result = || {
                 host.presence(Known::SpawnResult(SpawnResult {
                     agent: r.agent.clone(),

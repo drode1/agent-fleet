@@ -586,6 +586,134 @@ impl Oc {
         .await
         .map(|_| ())
     }
+    async fn snapshot(&self, id: &str) -> Result<(SessionInfo, Value), OcError> {
+        let response = self
+            .request(reqwest::Method::GET, &Self::path(id, "")?, &[], None)
+            .await?;
+        let session = Self::info(&response["data"])?;
+        if session.id != id {
+            return Err(OcError::Conflict(
+                "session response identity mismatch".into(),
+            ));
+        }
+        Ok((session, response["data"]["metadata"].clone()))
+    }
+    /// Sets (Some) or removes (None) metadata.fleet. PATCH replaces the whole metadata
+    /// object, so the other plugins' keys are carried over. Compare-and-swap on the
+    /// Fleet value: the session must still match expected. Repeating a completed change
+    /// succeeds without a write, and a lost reply is verified by reading the session.
+    pub async fn patch_fleet(
+        &self,
+        expected: &SessionInfo,
+        fleet: Option<&FleetMeta>,
+    ) -> Result<(), OcError> {
+        let path = Self::path(&expected.id, "")?;
+        if fleet.is_some_and(|f| f.instance != self.instance || f.server != self.server) {
+            return Err(OcError::Conflict(
+                "Fleet metadata belongs to another instance or server".into(),
+            ));
+        }
+        let same_session = |s: &SessionInfo| {
+            s.id == expected.id
+                && !s.archived
+                && s.directory == expected.directory
+                && s.agent == expected.agent
+        };
+        let (current, metadata) = self.snapshot(&expected.id).await?;
+        if !same_session(&current) {
+            return Err(OcError::Conflict(
+                "session changed before Fleet metadata update".into(),
+            ));
+        }
+        if current
+            .fleet
+            .as_ref()
+            .is_some_and(|f| f.instance != self.instance || f.server != self.server)
+        {
+            return Err(OcError::Conflict(
+                "invalid or foreign Fleet metadata".into(),
+            ));
+        }
+        if current.fleet.as_ref() == fleet {
+            return Ok(());
+        }
+        if current.fleet != expected.fleet {
+            return Err(OcError::Conflict(
+                "Fleet metadata changed since it was read".into(),
+            ));
+        }
+        let mut next = match metadata.clone() {
+            Value::Object(map) => map,
+            Value::Null => Default::default(),
+            _ => {
+                return Err(OcError::Conflict(
+                    "session metadata is not an object".into(),
+                ));
+            }
+        };
+        match fleet {
+            Some(f) => {
+                next.insert(
+                    "fleet".into(),
+                    serde_json::to_value(f).map_err(|e| OcError::Unknown(e.to_string()))?,
+                );
+            }
+            None => {
+                next.remove("fleet");
+            }
+        }
+        match self
+            .request(
+                reqwest::Method::PATCH,
+                &path,
+                &[],
+                Some(json!({"metadata":next})),
+            )
+            .await
+        {
+            Ok(_) | Err(OcError::Unknown(_)) => {}
+            Err(e) => return Err(e),
+        }
+        let (after, after_metadata) = self.snapshot(&expected.id).await?;
+        let others = |m: &Value| {
+            let mut m = m.as_object().cloned().unwrap_or_default();
+            m.remove("fleet");
+            m
+        };
+        if same_session(&after)
+            && after.fleet.as_ref() == fleet
+            && others(&after_metadata) == others(&metadata)
+        {
+            Ok(())
+        } else {
+            Err(OcError::Conflict(
+                "Fleet metadata update not confirmed".into(),
+            ))
+        }
+    }
+    /// Newest history messages first, at most limit.
+    pub(crate) async fn recent_messages(
+        &self,
+        id: &str,
+        limit: usize,
+    ) -> Result<Vec<Value>, OcError> {
+        let q = [("order", "desc".to_owned()), ("limit", limit.to_string())];
+        let v = self
+            .request(reqwest::Method::GET, &Self::path(id, "/message")?, &q, None)
+            .await?;
+        let list = v["data"]
+            .as_array()
+            .ok_or_else(|| OcError::Unknown("invalid messages".into()))?;
+        if list
+            .iter()
+            .any(|m| m.get("sessionID").is_some_and(|x| x != id))
+        {
+            return Err(OcError::Unknown(
+                "history response identity mismatch".into(),
+            ));
+        }
+        Ok(list.clone())
+    }
     pub async fn set_model(&self, id: &str, m: &ModelRef) -> Result<(), OcError> {
         self.request(
             reqwest::Method::POST,
@@ -750,6 +878,22 @@ impl Oc {
         d: Delivery,
     ) -> Result<String, OcError> {
         self.enqueue(id,"/synthetic",json!({"id":wire_message_id(msg_id)?,"text":text,"description":label,"delivery":match d {Delivery::Steer=>"steer",Delivery::Queue=>"queue"},"resume":true})).await
+    }
+    /// Queue context for the next turn without starting a turn now.
+    pub async fn synthetic_deferred(
+        &self,
+        id: &str,
+        msg_id: &str,
+        text: &str,
+        label: &str,
+    ) -> Result<String, OcError> {
+        self.enqueue(
+            id,
+            "/synthetic",
+            json!({"id":wire_message_id(msg_id)?, "text":text,
+            "description":label, "delivery":"queue", "resume":false}),
+        )
+        .await
     }
     async fn enqueue(&self, id: &str, suffix: &str, body: Value) -> Result<String, OcError> {
         let expected = body["id"].as_str().unwrap_or("").to_owned();
@@ -1322,6 +1466,41 @@ fn parse_event(v: Value) -> OcEvent {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn deferred_synthetic_queues_without_resuming_and_regular_synthetic_resumes() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::{Arc, Mutex};
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let capture = received.clone();
+        let app = Router::new().route(
+            "/api/session/ses_a/synthetic",
+            post(move |Json(body): Json<Value>| {
+                let capture = capture.clone();
+                async move {
+                    capture.lock().unwrap().push(body.clone());
+                    Json(json!({"data":{"id":body["id"],"sessionID":"ses_a"}}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oc = Oc::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "i",
+            "s",
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        oc.synthetic_deferred("ses_a", "detach", "old", "detach")
+            .await
+            .unwrap();
+        oc.synthetic("ses_a", "attach", "new", "attach", Delivery::Queue)
+            .await
+            .unwrap();
+        let requests = received.lock().unwrap();
+        assert_eq!(requests[0]["resume"], false);
+        assert_eq!(requests[0]["delivery"], "queue");
+        assert_eq!(requests[1]["resume"], true);
+        server.abort();
+    }
+    #[tokio::test]
     async fn credentials_are_private_and_cover_both_transports() {
         use axum::{Router, http::HeaderMap, routing::get};
         use std::os::unix::fs::PermissionsExt;
@@ -1604,6 +1783,77 @@ mod tests {
         assert_eq!(reopened.get("remote", "ses_one").unwrap(), Some(3));
         assert_eq!(reopened.get("local", "ses_two").unwrap(), Some(5));
         assert_eq!(reopened.get("remote", "ses_two").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn patch_fleet_keeps_foreign_keys_is_idempotent_and_checks_identity() {
+        use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+        use std::sync::{Arc, Mutex};
+        type Session = Arc<Mutex<(Value, usize)>>;
+        async fn snapshot(State(s): State<Session>) -> Json<Value> {
+            Json(json!({"data":s.lock().unwrap().0.clone()}))
+        }
+        async fn patch(State(s): State<Session>, Json(body): Json<Value>) -> StatusCode {
+            let mut s = s.lock().unwrap();
+            assert_eq!(body.as_object().unwrap().len(), 1);
+            s.0["metadata"] = body["metadata"].clone();
+            s.1 += 1;
+            StatusCode::BAD_GATEWAY
+        }
+        let fleet = json!({"instance":"i","server":"local","host":"h","name":"a",
+            "agent":"agent:h/local/a","spawn":null,"run":null,"level":null,"lead":null,"role":null});
+        let s: Session = Arc::new(Mutex::new((
+            json!({"id":"ses_one","agent":"build","location":{"directory":"/repo"},
+                "metadata":{"other":{"k":1}}}),
+            0,
+        )));
+        let app = Router::new()
+            .route("/api/session/ses_one", get(snapshot).patch(patch))
+            .with_state(s.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let oc = Oc::new(
+            format!("http://{}", listener.local_addr().unwrap()),
+            "i",
+            "local",
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let bare = oc.get("ses_one").await.unwrap().unwrap();
+        let meta: FleetMeta = serde_json::from_value(fleet).unwrap();
+        s.lock().unwrap().0["metadata"]["fleet"] = json!({"unknown":true});
+        assert!(matches!(
+            oc.patch_fleet(&bare, Some(&meta)).await,
+            Err(OcError::Unknown(message)) if message.contains("missing field")
+        ));
+        assert_eq!(s.lock().unwrap().1, 0);
+        s.lock().unwrap().0["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("fleet");
+        oc.patch_fleet(&bare, Some(&meta)).await.unwrap();
+        assert_eq!(s.lock().unwrap().1, 1);
+        assert_eq!(s.lock().unwrap().0["metadata"]["other"]["k"], 1);
+        oc.patch_fleet(&bare, Some(&meta)).await.unwrap();
+        assert_eq!(s.lock().unwrap().1, 1, "already applied: no second write");
+        let attached = oc.get("ses_one").await.unwrap().unwrap();
+        let mut stale = attached.clone();
+        stale.fleet.as_mut().unwrap().name = "x".into();
+        let mut changed = meta.clone();
+        changed.role = Some("r".into());
+        assert!(matches!(
+            oc.patch_fleet(&stale, Some(&changed)).await,
+            Err(OcError::Conflict(_))
+        ));
+        let mut foreign = meta.clone();
+        foreign.server = "elsewhere".into();
+        assert!(matches!(
+            oc.patch_fleet(&attached, Some(&foreign)).await,
+            Err(OcError::Conflict(_))
+        ));
+        oc.patch_fleet(&attached, None).await.unwrap();
+        let m = s.lock().unwrap().0["metadata"].clone();
+        assert!(m.get("fleet").is_none());
+        assert_eq!(m["other"]["k"], 1);
+        server.abort();
     }
 
     #[test]

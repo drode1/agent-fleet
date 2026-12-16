@@ -7,7 +7,7 @@ provide the URL. Without it the host asks `opencode-cli api GET /api/info` for a
 for an accessible server URL in this build.
 
 For password-protected Rune servers, set `AGENT_FLEET_OPENCODE_PASSWORD_FILE` for the
-Fleet host and the operator's role/adopt commands. The file must be private (mode 0600),
+Fleet host and the operator's chat, role and adopt commands. The file must be private (mode 0600),
 with just the server password. The client uses Basic authentication as `opencode` for
 requests and streams. Use loopback HTTP or HTTPS. Never put credentials into the URL,
 Fleet profile, session metadata or agent environment. Restart the host after a password change.
@@ -21,6 +21,24 @@ Register a checkout with `agent-fleet repo add <owner/repo> <checkout>`. `agent-
 creates a machine configuration only when no file is present. The example config contains an
 OpenCode profile and routing rule. Review its model and roles before using it: the example model
 is a placeholder, not a guaranteed provider or model.
+
+## Manage existing chats
+
+Set the host and server label to match the host process. As an authorized operator, run
+`agent-fleet --as <operator> chat attach <session> --directory <directory> --level root-coordinator`
+for an idle chat. Use `--level implementer` for a worker. Add `--role <role>` to override
+the Roles plugin's agent default. Without a usable role the chat keeps its current model.
+Attachment adds instructions and starts a model turn. To transfer coordination, add
+`--transfer-from <old-session>` to the new coordinator's attach command. Both chats must
+be idle. The former coordinator becomes an implementer. An already attached recipient
+keeps its model role. Use `spawn --lead <live-agent>` to choose a new worker's lead.
+
+Use `chat stop <session> --agent <agent>` to interrupt or `chat restart <session> --agent <agent>`
+to request continuation in the same history. For idle manually attached chats, `chat detach
+<session> --agent <agent>` removes membership without archiving. Managed spawns and rotated
+sessions require their own retirement workflow. Manual attachment, recovery and detachment
+leave the chat environment alone. Use the supplied CLI prefix with explicit `--as` when
+the server does not export session identity to shell tools.
 
 ## Model roles
 

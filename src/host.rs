@@ -271,6 +271,8 @@ pub(crate) struct Host {
     pub(crate) fs: crate::sweep::FsReader,
     /// Wakes the delivery loop.
     pub(crate) wake: Notify,
+    /// A created session may not have started its brief when SSE first reports it.
+    pub(crate) presence_wake: Notify,
     started: Instant,
     n: Counters,
     /// The run mode (serving, draining for a replaced binary, exiting) with the work in flight
@@ -930,6 +932,7 @@ impl Host {
                 crate::sweep::real_fs
             },
             wake: Notify::new(),
+            presence_wake: Notify::new(),
             started: Instant::now(),
             n: Counters::default(),
             run: Mutex::default(),
@@ -3195,8 +3198,7 @@ impl Host {
             }
             return Ok(());
         }
-        // A manually attached session has no profile to restore. Never write
-        // Fleet variables into it on the strength of its name alone.
+        // Manual attachments retain their existing environment unchanged.
         if meta.spawn.is_none() && meta.run.is_none() && meta.rotated_from.is_none() {
             return Ok(());
         }
@@ -3688,8 +3690,10 @@ impl Host {
                 }
                 bail!("OpenCode event stream ended")
             };
-            if let Ok(result) = tokio::time::timeout(Duration::from_secs(30), next_change).await {
-                result?;
+            tokio::select! {
+                result = next_change => result?,
+                _ = self.presence_wake.notified() => {},
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {},
             }
         }
     }

@@ -5674,13 +5674,12 @@ impl State {
                 }
             }
             Known::AgentRole(d)
-                if d.model_role.is_some()
-                    && e.re.as_deref().is_some_and(|generation| {
-                        !self
-                            .agents
-                            .get(&d.agent)
-                            .is_some_and(|a| a.session == generation)
-                    }) => {}
+                if e.re.as_deref().is_some_and(|generation| {
+                    !self
+                        .agents
+                        .get(&d.agent)
+                        .is_some_and(|a| a.session == generation)
+                }) => {}
             Known::AgentRole(d) => {
                 if let Some(level) = d.level {
                     let model_role = d

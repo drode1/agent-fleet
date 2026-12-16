@@ -2,6 +2,8 @@ mod adopt;
 mod bench;
 mod broadcast;
 mod cache;
+mod chat;
+mod chat_control;
 mod chores;
 mod client;
 mod dev;
@@ -109,6 +111,11 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Manage an existing OpenCode chat without deleting its history.
+    Chat {
+        #[command(subcommand)]
+        cmd: chat::ChatCmd,
+    },
     /// Record an OpenCode session event for its current Fleet generation.
     Signal {
         /// OpenCode session ID. The event payload is read as JSON from stdin.
@@ -418,6 +425,9 @@ enum Cmd {
         /// The agent.role level [default: the rule's, else implementer].
         #[arg(long, value_parser = parse_level)]
         level: Option<Level>,
+        /// Live agent to report to [default: the caller].
+        #[arg(long)]
+        lead: Option<String>,
         /// How long the task is expected to stay open (`30m`, `2h`, `1d`) before `SLOW` rings.
         #[arg(long, value_parser = parse_expect)]
         expect: Option<i64>,
@@ -1082,6 +1092,11 @@ impl Ctx {
                 id,
             });
         }
+        if let Ok(session) = std::env::var("OPENCODE_SESSION_ID")
+            && !session.is_empty()
+        {
+            return chat::session_identity(self, &session).await;
+        }
         bail!("who is writing? pass --as agent:<host>/<server>/<name> or set AGENT_FLEET_AGENT")
     }
 
@@ -1687,6 +1702,7 @@ async fn main() -> Result<()> {
             role: role.clone(),
             host: host.clone(),
             level: Some(Level::RootCoordinator),
+            lead: None,
             expect: None,
             set: Vec::new(),
             dry_run: *dry_run,
@@ -1720,6 +1736,7 @@ async fn main() -> Result<()> {
     };
     let now = Utc::now();
     match &ctx.cli.cmd {
+        Cmd::Chat { cmd } => chat::run(&ctx, cmd).await?,
         Cmd::Api { cmd: ApiCmd::State } => {
             println!("{}", serde_json::to_string(&ctx.client()?.state().await?)?);
         }
@@ -3041,6 +3058,7 @@ async fn main() -> Result<()> {
             role,
             host,
             level,
+            lead: requested_lead,
             expect,
             set,
             dry_run,
@@ -3072,6 +3090,25 @@ async fn main() -> Result<()> {
             if let Some(n) = note {
                 eprintln!("agent-fleet: {n}");
             }
+            // An explicit lead must be live at the hub, even when this request
+            // is queued or the ordinary spawn snapshot fell back to a replica.
+            let explicit_lead = if let Some(name) = requested_lead {
+                let current = ctx
+                    .client()?
+                    .state()
+                    .await
+                    .context("cannot verify --lead at the hub")?;
+                Some(if name.starts_with("agent:") {
+                    if !current.agents.contains_key(name) {
+                        bail!("lead {name} is not a live agent");
+                    }
+                    name.clone()
+                } else {
+                    up_named(&current, name)?
+                })
+            } else {
+                None
+            };
             let d = match spawn::decide(
                 &cfg,
                 &issue,
@@ -3179,10 +3216,16 @@ async fn main() -> Result<()> {
                 bail!("a spawn for {agent} is already pending");
             }
             let me = ctx.me().await;
-            let lead = match &me {
-                Ok(a) => a.id.clone(),
-                Err(_) if *dry_run => "?".into(),
-                Err(e) => return Err(anyhow::anyhow!("{e:#}")),
+            let lead = match (explicit_lead, &me) {
+                (Some(id), _) => {
+                    if d.level == Level::RootCoordinator {
+                        bail!("a root-coordinator cannot have --lead");
+                    }
+                    id
+                }
+                (None, Ok(a)) => a.id.clone(),
+                (None, Err(_)) if *dry_run => "?".into(),
+                (None, Err(e)) => return Err(anyhow::anyhow!("{e:#}")),
             };
             let task = match issue_n {
                 Some(n) => spawn::task_id(&repo, n),
