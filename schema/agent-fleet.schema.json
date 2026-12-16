@@ -1245,10 +1245,10 @@
         },
         "ProcessDetached": {
           "additionalProperties": false,
-          "description": "A job `agent` started on `host` with `agent-fleet run --detach`: `pid` is the leader,\nwhich `run` made its own process group, so `pid` is also the group id. While the\nleader lives the group is `agent`'s however it reparents — never an orphan, the watch\ncovers it like the agent's own, and `agent`'s retire stops it by process group.\n`started` pins the leader against pid reuse; `started` absent clears the record — the\nhost's scan found the leader gone — and only that host may clear it.",
+          "description": "A job `agent` started on `host` with `agent-fleet run --detach`: `pid` is the leader,\nwhich `run` made its own process group, so `pid` is also the group id. While the\nleader lives the group is `agent`'s however it reparents — never an orphan, the watch\ncovers it like the agent's own. Retire reports remaining jobs without stopping them.\n`started` pins the leader against pid reuse; `started` absent clears the record — the\nhost's scan found the leader gone — and only that host may clear it.",
           "properties": {
             "agent": {
-              "description": "The agent the job belongs to; its retire stops the group.",
+              "description": "The agent the job belongs to. Retire leaves the group running.",
               "type": "string"
             },
             "cmd": {
@@ -4385,7 +4385,7 @@
           "type": "object"
         },
         "Detached": {
-          "description": "A `proc.detached` fold: a `run --detach` group — its leader's pid is the group id —\nand the agent whose retire stops it. `started` pins the leader against pid reuse.",
+          "description": "A `proc.detached` fold: a `run --detach` group — its leader's pid is the group id —\nand the agent that owns it. `started` pins the leader against pid reuse.",
           "properties": {
             "agent": {
               "type": "string"

@@ -1140,7 +1140,7 @@ pub struct ProcessUnkept {
 /// A job `agent` started on `host` with `agent-fleet run --detach`: `pid` is the leader,
 /// which `run` made its own process group, so `pid` is also the group id. While the
 /// leader lives the group is `agent`'s however it reparents — never an orphan, the watch
-/// covers it like the agent's own, and `agent`'s retire stops it by process group.
+/// covers it like the agent's own. Retire reports remaining jobs without stopping them.
 /// `started` pins the leader against pid reuse; `started` absent clears the record — the
 /// host's scan found the leader gone — and only that host may clear it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1149,7 +1149,7 @@ pub struct ProcessDetached {
     pub host: String,
     /// The leader's pid — also its process-group id.
     pub pid: u32,
-    /// The agent the job belongs to; its retire stops the group.
+    /// The agent the job belongs to. Retire leaves the group running.
     pub agent: String,
     /// The command line it started, for `ps` to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]

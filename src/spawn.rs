@@ -1966,6 +1966,28 @@ async fn submit_brief_once(
     Ok(())
 }
 
+pub(crate) fn session_environment(
+    host: &Host,
+    r: &SpawnRequested,
+    sid: &str,
+    wt: &Path,
+    profile_env: BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>> {
+    host.client.session_environment(
+        v2_environment(profile_env, wt, &r.agent)?,
+        crate::client::SessionIdentity {
+            agent: &r.agent,
+            session: sid,
+            server: &host.cfg.session,
+            host: &host.cfg.host,
+            instance: &host.cfg.oc.instance,
+            project: task_project(&r.repo),
+            data_dir: &host.cfg.data_dir,
+            config_dir: host.cfg.config_dir.as_deref(),
+        },
+    )
+}
+
 async fn run_opencode_spawn(
     host: &Host,
     (id, run): (&str, &str),
@@ -2087,19 +2109,7 @@ async fn run_opencode_spawn(
         path
     };
     let wt = std::fs::canonicalize(&wt).with_context(|| format!("worktree {}", wt.display()))?;
-    let env = host.client.session_environment(
-        v2_environment(prof.env.clone(), &wt, &r.agent)?,
-        crate::client::SessionIdentity {
-            agent: &r.agent,
-            session: &session_id(id),
-            server: &host.cfg.session,
-            host: &host.cfg.host,
-            instance: &host.cfg.oc.instance,
-            project: task_project(&r.repo),
-            data_dir: &host.cfg.data_dir,
-            config_dir: host.cfg.config_dir.as_deref(),
-        },
-    )?;
+    let env = session_environment(host, r, &session_id(id), &wt, prof.env.clone())?;
     let sid = session_id(id);
     let agent = prof.agent.as_deref().unwrap_or("build");
     let mut warning = None;
@@ -6885,6 +6895,8 @@ profile = "devin"
 
     #[derive(Default)]
     struct V2LaunchState {
+        env_writes: Vec<Value>,
+        reject_env: bool,
         session: Option<Value>,
         sessions: BTreeMap<String, Value>,
         prompts: Vec<String>,
@@ -6987,7 +6999,15 @@ profile = "devin"
                 json!({"data": if s.active_after_archive && !s.archived.is_empty() { json!({"ses_old":{}}) } else { json!({}) }}),
             )
         }
-        async fn environment() -> axum::http::StatusCode {
+        async fn environment(
+            AxumState(s): AxumState<Shared>,
+            Json(v): Json<Value>,
+        ) -> axum::http::StatusCode {
+            let mut state = s.lock().unwrap();
+            if state.reject_env {
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE;
+            }
+            state.env_writes.push(v);
             axum::http::StatusCode::NO_CONTENT
         }
         async fn prompt(
@@ -7133,6 +7153,45 @@ profile = "devin"
                 .unwrap();
         }
         (host, fake, id)
+    }
+
+    #[tokio::test]
+    async fn reconnect_restores_current_spawn_once_and_rejects_changed_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, fake, id) = v2_handoff_rig(dir.path()).await;
+        let sid = session_id(&id);
+        let info = host.cfg.oc.get(&sid).await.unwrap().unwrap();
+        let state = host.client.state().await.unwrap();
+        let generation = &state.agents.get("agent:h/s/dv-7").unwrap().session;
+        let writes = || fake.lock().unwrap().env_writes.clone();
+        let initial = writes();
+        assert_eq!(initial.len(), 1);
+        assert!(host.ensure_environment(&info, "wrong").await.is_err());
+        for field in ["run", "spawn", "instance", "server", "host", "agent"] {
+            let mut changed = info.clone();
+            let mut meta = serde_json::to_value(changed.fleet.unwrap()).unwrap();
+            meta[field] = json!("wrong");
+            changed.fleet = Some(serde_json::from_value(meta).unwrap());
+            assert!(
+                host.ensure_environment(&changed, generation).await.is_err(),
+                "{field}"
+            );
+        }
+        assert_eq!(writes(), initial);
+        fake.lock().unwrap().reject_env = true;
+        assert!(host.ensure_environment(&info, generation).await.is_err());
+        fake.lock().unwrap().reject_env = false;
+        host.ensure_environment(&info, generation).await.unwrap();
+        host.ensure_environment(&info, generation).await.unwrap();
+        assert_eq!(writes().len(), 2);
+        assert_eq!(writes()[1], initial[0]);
+        let mut changed = info.clone();
+        changed.directory = dir.path().to_path_buf();
+        assert!(host.ensure_environment(&changed, generation).await.is_err());
+        host.invalidate_environments();
+        host.ensure_environment(&info, generation).await.unwrap();
+        assert_eq!(writes().len(), 3);
+        assert_eq!(fake.lock().unwrap().prompts.len(), 1);
     }
 
     async fn v2_recovery_session(host: &Host, id: &str, path: &Path, agent: &str) {

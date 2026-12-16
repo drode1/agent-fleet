@@ -3004,7 +3004,7 @@ pub fn own_session_job(
 }
 
 /// The leftovers `attrib` proves `agent`'s anywhere — its fleet-marked or group-recorded
-/// processes and the subtrees under them — that a retire stops like the tree's own
+/// processes and the subtrees under them — that retire reports alongside the tree's own
 /// (`occupants` covers the in-tree ones). Only `signal_owner` names them: a pane marker's
 /// leaked daemon the mark alone names stays the human's. Same bar as `occupants`:
 /// reparented, or under a reparented root `attrib` gives to `agent`; the fleet's, a

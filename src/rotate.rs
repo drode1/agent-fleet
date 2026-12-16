@@ -644,6 +644,57 @@ pub(crate) async fn presence_allowed(
         .await?)
 }
 
+/// Resolve a replacement through the host's journals, not through a role name
+/// or the latest spawn of an agent that may have been reused.
+pub(crate) fn original_spawn(
+    dir: &Path,
+    session: &crate::opencode::SessionInfo,
+    life: &str,
+) -> Result<(String, String)> {
+    let mut id = session.id.clone();
+    let mut meta = session.fleet.clone().context("missing rotation metadata")?;
+    let mut seen = std::collections::HashSet::new();
+    while let Some(old) = &meta.rotated_from {
+        let label = meta.spawn.as_deref().context("missing rotation id")?;
+        let (attempt, generation) = label
+            .strip_prefix("rotate-")
+            .and_then(|s| s.split_once('-'))
+            .context("invalid rotation id")?;
+        let attempt: u32 = attempt.parse()?;
+        if !seen.insert(attempt) {
+            bail!("cyclic rotation journal");
+        }
+        let j: V2Journal = serde_json::from_slice(&std::fs::read(v2_journal_path(dir, attempt))?)?;
+        if j.attempt != attempt
+            || j.old_generation != generation
+            || j.old_session != *old
+            || j.replacement != id
+            || j.agent != meta.agent
+            || j.instance != meta.instance
+            || j.server != meta.server
+            || j.directory != session.directory
+            || j.oc_agent != session.agent
+            || j.permissions != session.permissions
+            || j.old_fleet.agent != meta.agent
+            || j.old_fleet.run != meta.run
+            || j.old_fleet.instance != meta.instance
+            || j.old_fleet.host != meta.host
+            || j.old_fleet.server != meta.server
+            || j.old_fleet.name != meta.name
+            || (id == session.id && j.up.id != life)
+            || !matches!(
+                j.phase,
+                V2Phase::Proven | V2Phase::Activated | V2Phase::Archived
+            )
+        {
+            bail!("rotation journal does not prove this session");
+        }
+        id = j.old_session;
+        meta = j.old_fleet;
+    }
+    Ok((meta.spawn.context("missing original spawn")?, id))
+}
+
 fn save_v2(path: &Path, journal: &V2Journal) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
@@ -868,8 +919,12 @@ pub async fn rotate_v2(r: V2RotationRequest<'_>) -> Result<V2RotationResult> {
         }
     }
     let mut configured_here = false;
-    if j.phase == V2Phase::Created {
+    // A persisted Configured/Enqueued phase is not proof the Rune process
+    // still has the environment. Reapply it without resubmitting the brief.
+    if !matches!(j.phase, V2Phase::Activated | V2Phase::Archived) {
         r.oc.set_env(&j.replacement, env).await?;
+    }
+    if j.phase == V2Phase::Created {
         if let Some(role) = &meta.role {
             match r.oc.select_role(&j.replacement, role, &old.directory).await {
                 Ok(RoleOutcome::Applied { .. }) => {}
@@ -2197,6 +2252,29 @@ mod v2_integration_tests {
         })
         .await
     }
+    #[tokio::test]
+    async fn environment_recovery_requires_the_rotated_generation_and_its_original_spawn() {
+        let (fake, dir, oc, client, actor, generation, server) = rig(true).await;
+        {
+            let mut state = fake.lock().unwrap();
+            let meta = &mut state.sessions.get_mut("ses_old").unwrap()["metadata"]["fleet"];
+            meta["spawn"] = json!("original");
+            meta["run"] = json!("first");
+        }
+        let result = run(&oc, &client, &actor, dir.path(), &generation)
+            .await
+            .unwrap();
+        let mut session = oc.get(&result.session).await.unwrap().unwrap();
+        assert_eq!(
+            original_spawn(dir.path(), &session, &result.generation).unwrap(),
+            ("original".into(), "ses_old".into())
+        );
+        assert!(original_spawn(dir.path(), &session, &generation).is_err());
+        session.fleet.as_mut().unwrap().rotated_from = Some("ses_other".into());
+        assert!(original_spawn(dir.path(), &session, &result.generation).is_err());
+        server.abort();
+    }
+
     #[tokio::test]
     async fn rotation_drops_a_stale_coordinator_lead() {
         let (fake, dir, oc, client, actor, generation, server) = rig(true).await;

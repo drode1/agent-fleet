@@ -318,8 +318,8 @@ enum Cmd {
     /// `AGENT_FLEET_JOB` env marker plus a `proc.detached` record (the leader's pid is the
     /// group id; its start time pins the record against pid reuse) attribute it and its whole
     /// subtree to you however it reparents — never an orphan, `ps` lists it, the watch covers
-    /// it, and your retire stops the group. For long jobs — dev stacks, release gates — that
-    /// must outlive the shell that started them. Output goes to <data dir>/run/<pid>.log.
+    /// it, and retire reports remaining jobs without stopping them. Stop long-running jobs
+    /// separately. Output goes to <data dir>/run/<pid>.log.
     Run {
         /// Detach the job from this shell (required; it is the only mode).
         #[arg(long, required = true)]
@@ -399,8 +399,8 @@ enum Cmd {
         /// The new worktree's branch [default: the name].
         #[arg(long, conflicts_with = "in_place")]
         branch: Option<String>,
-        /// Run in the host's own checkout of the repo: no worktree, no branch. Retire closes the
-        /// pane and never touches the checkout.
+        /// Run in the host's own checkout of the repo: no worktree, no branch. Retire archives the
+        /// session and never touches the checkout.
         #[arg(long)]
         in_place: bool,
         /// Send this file as the brief, as written, instead of rendering `.agent-fleet/brief.md`.
@@ -446,7 +446,7 @@ enum Cmd {
         id: String,
     },
     /// Hand an agent's issue, branch and existing worktree to a new agent of `--to`
-    /// (default: its profile's fallback), then close the replaced agent's pane and workspace.
+    /// (default: its profile's fallback), then archive the old session after transfer.
     Handoff {
         /// The agent: a name or full id with a spawn record.
         agent: String,
@@ -463,8 +463,8 @@ enum Cmd {
     /// (ignored files such as `target/` go with it). Run it on any host: it asks the agent's host
     /// through the hub, so the request and the host's result are in the log.
     /// `--worktree <path>` asks its live host to retire exactly that linked worktree — one a spawn's
-    /// record or the marker spawn left in its git dir proves the fleet made. A live pane the hub
-    /// has no agent for must be closed by hand first. A domain-lead or root-coordinator is a
+    /// record or the marker spawn left in its git dir proves the fleet made. A live session the hub
+    /// has no agent for must be archived manually first. A domain-lead or root-coordinator is a
     /// standing lead and is refused unless `--replace-lead <reason>` replaces it.
     Retire {
         /// The agent: a name or full id with a spawn record.

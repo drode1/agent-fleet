@@ -1671,7 +1671,7 @@ pub(crate) fn next_episode(from: &StopState, input: &EpisodeInput) -> Option<Sto
 }
 
 /// A `proc.detached` fold: a `run --detach` group — its leader's pid is the group id —
-/// and the agent whose retire stops it. `started` pins the leader against pid reuse.
+/// and the agent that owns it. `started` pins the leader against pid reuse.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Detached {
     pub host: String,

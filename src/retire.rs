@@ -1531,10 +1531,8 @@ pub(crate) async fn finish(
     Ok((stashed.map_or(Outcome::Retired, Outcome::Stashed), clean))
 }
 
-/// The retiring agent's attributed leftovers beyond the tree — its detached jobs (#449):
-/// every `run --detach` group it owns, TERM then KILL by pgid, and its other marked strays
-/// (an env marker or a marked ancestor) by identity. For an in-place agent these are its
-/// only stops: marked processes only, never an unmarked main-checkout one.
+/// Report the retiring agent's detached groups and marked processes without
+/// signalling them. An OpenCode server may serve multiple agents.
 async fn stop_detached(state: &crate::state::State, host: &str, agent: &str) -> Vec<String> {
     stop_detached_in(state, host, agent, &crate::scan::env_mark).await
 }

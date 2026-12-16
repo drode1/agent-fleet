@@ -50,6 +50,14 @@ archive it. It leaves uncertain resources for inspection.
 The host supplies its absolute Fleet data and machine configuration directories as well:
 nested CLI commands must resolve the same repository registry, rules and brief even when
 the Rune server was started separately. Make the Fleet CLI available on the server's PATH.
+Rune loses this environment when its server process exits. On startup and after an
+event-stream reconnect, the host rebuilds it from the current local profile and the
+confirmed spawn. A rotated coordinator also needs its local rotation journals. The host
+checks the generation, directory, agent and permissions before applying the environment.
+Until that succeeds, new mail stays queued. Manually attached sessions without a Fleet
+spawn do not receive a profile. If the server password changes, update the private file
+and restart the host. Do not submit work directly to Rune during recovery.
+
 OpenCode cannot implement `unset_env` through this interface, so profiles using it are refused.
 `browser = false` is also refused: the V2 permission schema does not specify an exhaustive
 mapping of browser and MCP tools to permission actions, so Fleet cannot guarantee the requested

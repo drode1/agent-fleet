@@ -263,6 +263,8 @@ pub(crate) struct Host {
     /// Sequences inventory reports. Every row of one inventory carries its sequence; a detection
     /// applied after it carries a newer one, so the older list cannot remove it.
     next_report: AtomicU64,
+    connection: AtomicU64,
+    environments: Mutex<HashMap<String, (String, crate::opencode::SessionInfo)>>,
     /// Agents that left their pane since the delivery loop's last pass.
     incarnations: Mutex<Incarnations>,
     /// Reads a filesystem's free space (#577): `real_fs`; a test's never short.
@@ -919,6 +921,8 @@ impl Host {
             panes: PaneStore::default(),
             next_epoch: AtomicU64::new(1),
             next_report: AtomicU64::new(1),
+            connection: AtomicU64::new(0),
+            environments: Mutex::default(),
             incarnations: Default::default(),
             fs: if cfg!(test) {
                 crate::sweep::roomy_fs
@@ -3105,6 +3109,164 @@ impl Host {
         }
     }
 
+    pub(crate) fn invalidate_environments(&self) {
+        let mut ready = self.environments.lock().unwrap();
+        self.connection.fetch_add(1, Ordering::AcqRel);
+        ready.clear();
+    }
+
+    /// Rune persists the session, but its process owns the environment. Rebuild
+    /// it from the local profile, never from server-provided variables or paths.
+    pub(crate) async fn ensure_environment(
+        &self,
+        session: &crate::opencode::SessionInfo,
+        generation: &str,
+    ) -> Result<()> {
+        let meta = session.fleet.as_ref().context("missing Fleet metadata")?;
+        if session.archived
+            || meta.host != self.cfg.host
+            || meta.server != self.cfg.session
+            || meta.instance != self.cfg.oc.instance
+            || meta.agent != self.agent_id(&meta.name)
+            || generation.is_empty()
+        {
+            bail!("session identity mismatch");
+        }
+        if let Some((previous, bound)) = self.environments.lock().unwrap().get(&session.id)
+            && previous == generation
+        {
+            let expected = bound.fleet.as_ref().context("unbound session")?;
+            if bound.directory != session.directory
+                || bound.permissions != session.permissions
+                || bound.agent != session.agent
+                || expected.agent != meta.agent
+                || expected.spawn != meta.spawn
+                || expected.run != meta.run
+                || expected.rotated_from != meta.rotated_from
+            {
+                bail!("session identity changed after recovery");
+            }
+            return Ok(());
+        }
+        // A manually attached session has no profile to restore. Never write
+        // Fleet variables into it on the strength of its name alone.
+        if meta.spawn.is_none() && meta.run.is_none() && meta.rotated_from.is_none() {
+            return Ok(());
+        }
+        let connection = self.connection.load(Ordering::Acquire);
+        let state = self.client.state().await?;
+        let birth = state
+            .agents
+            .get(&meta.agent)
+            .context("agent no longer present")?;
+        if birth.session != generation
+            || birth.host != self.cfg.host
+            || birth.pane.as_deref() != Some(&session.id)
+        {
+            bail!("generation changed");
+        }
+        let (spawn, original) = match &meta.rotated_from {
+            None => (
+                meta.spawn.clone().context("missing spawn")?,
+                session.id.clone(),
+            ),
+            Some(_) => crate::rotate::original_spawn(
+                self.cfg
+                    .config_dir
+                    .as_deref()
+                    .context("missing rotation directory")?,
+                session,
+                &birth.life,
+            )?,
+        };
+        let record = state.spawns.get(&spawn).context("unknown spawn")?;
+        let r = &record.request;
+        let answer = record.result().context("unconfirmed spawn")?;
+        let run = state
+            .spawn_started
+            .get(&spawn)
+            .context("missing spawn attempt")?;
+        if !answer.ok
+            || r.agent != meta.agent
+            || r.host != meta.host
+            || r.name != meta.name
+            || r.session != meta.server
+            || answer.agent != r.agent
+            || meta.run.as_deref() != Some(&run.run)
+            || crate::spawn::session_id(&spawn) != original
+            || answer.pane.as_deref() != Some(&original)
+            || answer.worktree.as_deref().map(Path::new) != Some(session.directory.as_path())
+            || std::fs::canonicalize(&session.directory)? != session.directory
+        {
+            bail!("spawn identity or worktree changed");
+        }
+        let checkout = self
+            .cfg
+            .checkouts_now()?
+            .remove(&r.repo)
+            .ok_or_else(|| crate::spawn::no_checkout(&r.repo))?;
+        let (_, profile) =
+            crate::spawn::host_profile(&checkout, self.cfg.config_dir.as_deref(), r)?;
+        let rules = crate::spawn::v2_permissions(
+            profile.browser,
+            profile
+                .permissions
+                .as_ref()
+                .map(serde_json::to_value)
+                .transpose()?,
+        )?;
+        if profile.kind != "opencode"
+            || !profile.unset_env.is_empty()
+            || session.agent.as_deref() != Some(profile.agent.as_deref().unwrap_or("build"))
+            || rules != session.permissions
+        {
+            bail!("agent or permission profile changed");
+        }
+        let env = crate::spawn::session_environment(
+            self,
+            r,
+            &session.id,
+            &session.directory,
+            profile.env,
+        )?;
+        let live = self
+            .cfg
+            .oc
+            .get(&session.id)
+            .await?
+            .context("session disappeared")?;
+        if live.archived
+            || live.fleet != session.fleet
+            || live.directory != session.directory
+            || live.permissions != rules
+            || live.agent != session.agent
+        {
+            bail!("session changed during environment recovery");
+        }
+        if self.connection.load(Ordering::Acquire) != connection
+            || !self
+                .client
+                .state()
+                .await?
+                .agents
+                .get(&meta.agent)
+                .is_some_and(|a| {
+                    a.session == generation
+                        && a.pane.as_deref() == Some(&session.id)
+                        && a.life == birth.life
+                })
+        {
+            bail!("generation changed during recovery");
+        }
+        self.cfg.oc.set_env(&session.id, env).await?;
+        let mut ready = self.environments.lock().unwrap();
+        if self.connection.load(Ordering::Acquire) != connection {
+            bail!("OpenCode reconnected during environment recovery");
+        }
+        ready.insert(session.id.clone(), (generation.to_owned(), live));
+        Ok(())
+    }
+
     /// Reconcile only sessions owned by this host. An incomplete list, a failed
     /// lookup or a failed status read never proves that an agent disappeared.
     async fn inventory(self: &Arc<Self>) -> Result<Vec<(String, u64)>> {
@@ -3118,6 +3280,10 @@ impl Host {
             .or_else(|| self.view().ok().map(|v| v.state.clone()));
         let sessions = self.cfg.oc.list().await?;
         let listed: HashSet<String> = sessions.iter().map(|s| s.id.clone()).collect();
+        self.environments
+            .lock()
+            .unwrap()
+            .retain(|id, _| listed.contains(id));
         let mut rows = Vec::new();
         for session in sessions {
             let Some(meta) = session.fleet.as_ref() else {
@@ -3134,6 +3300,16 @@ impl Host {
                 .as_ref()
                 .and_then(|h| h.agents.get(&meta.agent))
                 .is_some_and(|agent| agent.pane.as_deref() == Some(session.id.as_str()));
+            if registered
+                && let Some(birth) = hub.as_ref().and_then(|s| s.agents.get(&meta.agent))
+                && let Err(err) = self.ensure_environment(&session, &birth.session).await
+            {
+                eprintln!(
+                    "agent-fleet host: cannot restore environment for {}: {err}",
+                    session.id
+                );
+                continue;
+            }
             if !registered {
                 // Creation alone is not presence. Bind the first generation to the
                 // recorded spawn and its actual brief before publishing agent.up.
@@ -3460,6 +3636,7 @@ impl Host {
         loop {
             let started = Instant::now();
             if let Err(err) = self.presence_once().await {
+                self.invalidate_environments();
                 bump(&self.n.opencode_errors);
                 eprintln!("agent-fleet host: presence: {err:#}; again in {wait:?}");
             }
@@ -3476,6 +3653,7 @@ impl Host {
         let cursors = crate::opencode::CursorStore::open(&self.cfg.data_dir)?;
         // Subscribe before inventory so a change during the snapshot wakes a second pass.
         let mut events = self.cfg.oc.events().await?;
+        self.invalidate_environments();
         loop {
             for (pane, epoch) in self.inventory().await? {
                 if let Err(err) = self.reconcile_oc_log(&pane, epoch, &cursors).await {
@@ -4810,18 +4988,11 @@ impl Host {
                         };
                         // Metadata can be replaced between two inventories. Do not send
                         // even a single doorbell to an archived or reassigned session.
-                        let owned = self.cfg.oc.get(&pane).await.is_ok_and(|info| {
-                            info.is_some_and(|s| {
-                                !s.archived
-                                    && s.fleet.is_some_and(|meta| {
-                                        meta.instance == self.cfg.oc.instance
-                                            && meta.server == self.cfg.session
-                                            && meta.host == self.cfg.host
-                                            && meta.agent == to
-                                            && self.agent_id(&meta.name) == to
-                                    })
-                            })
-                        });
+                        let Ok(Some(info)) = self.cfg.oc.get(&pane).await else {
+                            continue;
+                        };
+                        let owned = info.fleet.as_ref().is_some_and(|m| m.agent == to)
+                            && self.ensure_environment(&info, &generation).await.is_ok();
                         if !owned || !current() || limited() {
                             continue;
                         }
